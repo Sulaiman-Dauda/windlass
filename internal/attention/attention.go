@@ -65,6 +65,9 @@ type Item struct {
 	Action  string `json:"action,omitempty"`
 	// Command is a shell command that fixes the item, run on the server.
 	Command string `json:"command,omitempty"`
+	// Group holds the per-project rows a grouped item stands for, each with
+	// its own project, detail and link. Only Group sets it.
+	Group []Item `json:"group,omitempty"`
 }
 
 // List is the result of one check.
@@ -215,6 +218,51 @@ func (s *Service) build(ctx context.Context) (List, error) {
 		return rank[list.Items[i].Tone] < rank[list.Items[j].Tone]
 	})
 	return list, nil
+}
+
+// groupedKinds are the per-project info rows Group folds together, with
+// the title for n of them.
+var groupedKinds = map[string]func(n int) string{
+	KindNoBackup: func(n int) string { return fmt.Sprintf("%d projects have volumes and no backup schedule", n) },
+	KindDrift:    func(n int) string { return fmt.Sprintf("%d projects differ from their files", n) },
+}
+
+// groupedDetail is the detail of a grouped row, the part of each member's
+// detail that is the same for every project.
+var groupedDetail = map[string]string{
+	KindNoBackup: "A scheduled backup keeps the project files and a dump of each database it finds.",
+	KindDrift:    "A deploy brings each project's containers in line with its files.",
+}
+
+// Group folds two or more no backup rows into one, and the same for drift,
+// in the place of the first, so a server with many projects gets a short
+// list. The rows it replaces are kept in the new row's Group. It does not
+// change the list it is given. Alerts read the list before grouping, since
+// they track each project on its own.
+func Group(items []Item) []Item {
+	count := map[string]int{}
+	for _, it := range items {
+		if groupedKinds[it.Kind] != nil {
+			count[it.Kind]++
+		}
+	}
+	out := make([]Item, 0, len(items))
+	at := map[string]int{}
+	for _, it := range items {
+		if count[it.Kind] < 2 {
+			out = append(out, it)
+			continue
+		}
+		i, ok := at[it.Kind]
+		if !ok {
+			at[it.Kind] = len(out)
+			out = append(out, Item{Kind: it.Kind, Tone: it.Tone, Title: groupedKinds[it.Kind](count[it.Kind]),
+				Detail: groupedDetail[it.Kind]})
+			i = len(out) - 1
+		}
+		out[i].Group = append(out[i].Group, it)
+	}
+	return out
 }
 
 // stepWords turns a deploy step into the words after "failed".

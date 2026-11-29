@@ -390,3 +390,43 @@ func TestBinaryOwnerItem(t *testing.T) {
 		t.Fatalf("items = %+v", items)
 	}
 }
+
+// Two or more backup rows become one, and two or more drift rows another,
+// each in the place of its first row and keeping the rows it replaced. A
+// single row of a kind and every other kind pass through unchanged.
+func TestGroupFoldsBackupAndDriftRows(t *testing.T) {
+	in := []Item{
+		{Kind: KindDeployFailed, Tone: ToneError, Project: "shop", Title: "shop: deploy #3 failed"},
+		{Kind: KindNoBackup, Tone: ToneInfo, Project: "a", Title: "a has a volume and no backup schedule", Link: "/projects/a/backups"},
+		{Kind: KindDrift, Tone: ToneInfo, Project: "c", Title: "c differs from its files"},
+		{Kind: KindNoBackup, Tone: ToneInfo, Project: "b", Title: "b has volumes and no backup schedule", Link: "/projects/b/backups"},
+		{Kind: KindUpdate, Tone: ToneInfo, Title: "Windlass v1 is available"},
+	}
+	before := len(in)
+	got := Group(in)
+	if len(in) != before || in[1].Group != nil {
+		t.Fatal("Group changed the list it was given")
+	}
+	if len(got) != 4 {
+		t.Fatalf("got %d rows, want 4: %+v", len(got), got)
+	}
+	if got[0].Kind != KindDeployFailed || got[2].Kind != KindDrift || got[2].Group != nil || got[3].Kind != KindUpdate {
+		t.Errorf("other rows moved or changed: %+v", got)
+	}
+	b := got[1]
+	if b.Kind != KindNoBackup || b.Tone != ToneInfo || b.Project != "" || b.Link != "" {
+		t.Errorf("grouped row = %+v", b)
+	}
+	if b.Title != "2 projects have volumes and no backup schedule" {
+		t.Errorf("title = %q", b.Title)
+	}
+	if len(b.Group) != 2 || b.Group[0].Project != "a" || b.Group[1].Project != "b" || b.Group[1].Link != "/projects/b/backups" {
+		t.Errorf("group = %+v", b.Group)
+	}
+
+	in = append(in, Item{Kind: KindDrift, Tone: ToneInfo, Project: "d", Title: "d differs from its files"})
+	got = Group(in)
+	if len(got) != 4 || got[2].Title != "2 projects differ from their files" || len(got[2].Group) != 2 {
+		t.Errorf("drift not grouped: %+v", got)
+	}
+}
