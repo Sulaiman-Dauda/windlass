@@ -62,7 +62,7 @@ func TestUserSetupOnBusybox(t *testing.T) {
 	var block []string
 	in := false
 	for _, line := range strings.Split(string(src), "\n") {
-		if strings.HasPrefix(line, "if ! id windlass") {
+		if strings.HasPrefix(line, "if ! getent group windlass") {
 			in = true
 		}
 		if in {
@@ -119,14 +119,30 @@ func TestUserSetupOnBusybox(t *testing.T) {
 	// A second run must succeed too: the user and group already exist.
 	run()
 
-	// A rerun after the user was lost (group still there) must reach addgroup,
-	// find the group in use, and carry on without it.
+	// A rerun after the user was lost reuses the existing group and recreates
+	// the user with windlass as its primary group.
 	if err := os.Remove(filepath.Join(state, "users", "windlass")); err != nil {
 		t.Fatal(err)
 	}
 	run()
 	if _, err := os.Stat(filepath.Join(state, "users", "windlass")); err != nil {
 		t.Fatalf("windlass user was not recreated on rerun: %v", err)
+	}
+
+	// Older installers could leave the user in nogroup without creating the
+	// windlass group. A rerun must create the missing group before chown runs.
+	if err := os.RemoveAll(filepath.Join(state, "groups")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(state, "groups"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "users", "windlass"), []byte("nogroup\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if _, err := os.Stat(filepath.Join(state, "groups", "windlass")); err != nil {
+		t.Fatalf("windlass group was not created for an existing user: %v", err)
 	}
 
 	// A real addgroup failure on a fresh system must stop the installer, not
