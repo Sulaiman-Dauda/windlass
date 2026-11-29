@@ -493,7 +493,11 @@ func (s *Service) tick(ctx context.Context) {
 			continue
 		}
 		if _, err := s.Run(ctx, sched.ProjectName, "scheduled", sched.Destination); err != nil {
-			continue // already logged
+			// A failed backup is logged by Run; a held lock is not.
+			if errors.Is(err, ErrBackupInProgress) {
+				s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
+			}
+			continue
 		}
 		s.prune(ctx, sched.ProjectID, sched.Destination, sched.RetentionCount)
 	}

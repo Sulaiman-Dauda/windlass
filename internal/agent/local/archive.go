@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -299,6 +301,10 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		return err
 	}
 	defer os.RemoveAll(staging)
+	// Checked before a long extraction as well as just before the swap.
+	if err := checkRemovable(ctx, dir); err != nil {
+		return err
+	}
 	if err := extractArchive(ctx, clean, staging); err != nil {
 		return err
 	}
@@ -325,7 +331,7 @@ func extractArchive(ctx context.Context, src, dst string) error {
 	}
 	defer root.Close()
 
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(ctxReader{ctx, gz})
 	var links []*tar.Header
 	for {
 		if ctx.Err() != nil {
@@ -363,6 +369,24 @@ func extractArchive(ctx context.Context, src, dst string) error {
 			// holds no data; neither is created.
 		}
 	}
+	// A link under another link of the archive would be made through it,
+	// and two links of one name would leave the last; neither comes from
+	// ArchiveProject, so either means the archive is not ours.
+	names := map[string]bool{}
+	for _, hdr := range links {
+		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if names[rel] {
+			return fmt.Errorf("archive has two links at %q", hdr.Name)
+		}
+		names[rel] = true
+	}
+	for _, hdr := range links {
+		for up := filepath.Dir(filepath.Clean(filepath.FromSlash(hdr.Name))); up != "."; up = filepath.Dir(up) {
+			if names[up] {
+				return fmt.Errorf("archive has link %q inside link %q", hdr.Name, filepath.ToSlash(up))
+			}
+		}
+	}
 	for _, hdr := range links {
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
@@ -396,7 +420,7 @@ func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error 
 // only deleted once staging is in place, so a failure part way leaves the
 // project as it was rather than half deleted.
 func swapDir(staging, dir string) error {
-	if err := checkRemovable(dir); err != nil {
+	if err := checkRemovable(context.Background(), dir); err != nil {
 		return err
 	}
 	var hold, old string
@@ -430,36 +454,135 @@ func swapDir(staging, dir string) error {
 	return nil
 }
 
+// mountsUnder returns the mount points inside dir, from /proc/self/mountinfo.
+func mountsUnder(dir string) (map[string]bool, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, fmt.Errorf("read mounts: %w", err)
+	}
+	mounts := map[string]bool{}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		mp := unescapeMountPath(f[4])
+		if strings.HasPrefix(mp, dir+"/") {
+			mounts[mp] = true
+		}
+	}
+	return mounts, nil
+}
+
+// unescapeMountPath undoes the octal escapes (\040 for a space) mountinfo
+// uses in paths.
+func unescapeMountPath(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // checkRemovable refuses a restore before anything moves when the project
 // holds files this process cannot delete, such as a database directory a
 // container owns. Moving such a directory aside would let the next deploy
-// start that database on an empty directory.
-func checkRemovable(dir string) error {
+// start that database on an empty directory. It catches a directory it
+// cannot write, another user's file in a sticky directory, and a mount
+// point; an immutable file still gets past it, to ErrRestoreLeftover.
+func checkRemovable(ctx context.Context, dir string) error {
+	var top unix.Stat_t
+	if err := unix.Lstat(dir, &top); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	mounts, err := mountsUnder(dir)
+	if err != nil {
+		return err
+	}
+	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid fits in 32 bits
 	var stuck []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			err = unix.Access(path, unix.R_OK|unix.W_OK|unix.X_OK)
+	note := func(path string) error {
+		rel, _ := filepath.Rel(dir, path)
+		stuck = append(stuck, rel)
+		if len(stuck) == 3 {
+			return filepath.SkipAll
+		}
+		return nil
+	}
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if err != nil {
-			if os.IsNotExist(err) && path == dir {
-				return filepath.SkipAll
-			}
-			rel, _ := filepath.Rel(dir, path)
-			stuck = append(stuck, rel)
-			if len(stuck) == 3 {
-				return filepath.SkipAll
+			if e := note(path); e != nil {
+				return e
 			}
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return note(path)
+		}
+		// Deleting through a mount would empty its source, outside the
+		// project, and still fail on the mount point. A bind mount of the
+		// same filesystem keeps the device, so mountinfo is read as well.
+		if st.Dev != top.Dev || mounts[path] {
+			if e := note(path); e != nil {
+				return e
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if unix.Access(path, unix.R_OK|unix.W_OK|unix.X_OK) != nil {
+				if e := note(path); e != nil {
+					return e
+				}
+				return filepath.SkipDir
+			}
+			// In a sticky directory only the owner of an entry, or of the
+			// directory, may delete it.
+			if euid != 0 && st.Mode&unix.S_ISVTX != 0 && st.Uid != euid {
+				entries, err := os.ReadDir(path)
+				if err != nil {
+					return note(path)
+				}
+				for _, e := range entries {
+					var es unix.Stat_t
+					child := filepath.Join(path, e.Name())
+					if unix.Lstat(child, &es) == nil && es.Uid != euid {
+						if err := note(child); err != nil {
+							return err
+						}
+					}
+				}
+			}
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, filepath.SkipAll) {
 		return err
 	}
 	if len(stuck) > 0 {
-		return fmt.Errorf("stopped before changing anything: Windlass cannot delete %s in the project, so it is likely owned by a container", strings.Join(stuck, ", "))
+		return fmt.Errorf("stopped before changing anything: Windlass cannot delete %s in the project; a container may own it, or it is a mount", strings.Join(stuck, ", "))
 	}
 	return nil
 }

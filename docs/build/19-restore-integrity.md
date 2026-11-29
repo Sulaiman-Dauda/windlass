@@ -30,12 +30,20 @@ targets and dropped, and a restore that could not delete a file left the project
   is written through one. The staging copy (10) skips outside links because a staging copy
   must not reach live data; a restore gives back what was there.
 - Undeletable files stop the restore rather than being moved aside: the next deploy would
-  start that database on an empty directory. U0 (#174) makes them restorable.
+  start that database on an empty directory. U0 (#174) makes them restorable. The check
+  covers directories it cannot write, another user's file in a sticky directory, and mounts
+  (from mountinfo, since a bind mount of the same filesystem keeps its device). An immutable
+  file gets past it and is logged as `ErrRestoreLeftover`; the API still answers 204.
+- A tampered archive with a link inside another link, or two links of one name, is refused,
+  so links come back exactly as archived.
+- A scheduled backup skipped because a restore holds the lock is logged.
 - Restore still leaves running containers alone (backups-and-restore.md promises it).
 - `.windlass/volumes` and a manifest version wait for U1, which creates them.
 
 ## Done means
 
 `make test`, `make lint`, `make test-integration`; each new test fails on main's code apart
-from the short-file and link-escape guards; a 2,148,532,224-byte file round trips whole
-(main returns 2,147,483,648 bytes and no error). Rule 12 review before it leaves draft.
+from the short-file, link-escape and duplicate-link guards; a 2,148,532,224-byte file
+round trips whole (main returns 2,147,483,648 bytes and no error), run by hand since it
+needs 4 GiB of disk; the sticky and mount checks proven by hand under `podman unshare`.
+Rule 12 review before it leaves draft.

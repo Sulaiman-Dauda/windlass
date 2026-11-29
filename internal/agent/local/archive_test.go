@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Real tar.gz round trip on the actual filesystem, pure Go, runs anywhere.
@@ -387,7 +389,9 @@ func TestRestoreNeverWritesThroughALink(t *testing.T) {
 		{tar.Header{Name: "out", Typeflag: tar.TypeSymlink, Linkname: outside}, ""},
 		{tar.Header{Name: "out/pwned", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2}, "hi"},
 	})
-	_ = f.RestoreProject(ctx, "app", path)
+	if err := f.RestoreProject(ctx, "app", path); err == nil {
+		t.Fatal("restore of a file under a link entry succeeded")
+	}
 	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
 		t.Fatalf("restore wrote %d entries outside the project", len(entries))
 	}
@@ -469,5 +473,136 @@ func TestRestoreRefusesUndeletableFilesBeforeChangingAnything(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 1 {
 		t.Fatalf("projects dir holds %d entries, want only app", len(entries))
+	}
+}
+
+// Links come back exactly as archived or not at all: a link under another
+// link of the same archive, or two of one name, is refused. Neither comes
+// from ArchiveProject.
+func TestRestoreRefusesLinksInsideLinks(t *testing.T) {
+	for name, entries := range map[string][]tarEntry{
+		"inside": {
+			{tar.Header{Name: "b", Typeflag: tar.TypeDir, Mode: 0o755}, ""},
+			{tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "b"}, ""},
+			{tar.Header{Name: "a/c", Typeflag: tar.TypeSymlink, Linkname: "x"}, ""},
+		},
+		"inside, listed first": {
+			{tar.Header{Name: "a/c", Typeflag: tar.TypeSymlink, Linkname: "x"}, ""},
+			{tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "b"}, ""},
+		},
+		"twice": {
+			{tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "x"}, ""},
+			{tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "y"}, ""},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _ := newFS(t)
+			ctx := context.Background()
+			if _, err := f.EnsureProject(ctx, "app"); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("live"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.RestoreProject(ctx, "app", writeArchive(t, f, entries)); err == nil {
+				t.Fatal("restore succeeded")
+			}
+			if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
+				t.Fatalf("compose.yaml = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// An archive from before v0.64 holds links with empty targets, and pipes
+// or devices from any archive are not made; the rest restores.
+func TestRestoreSkipsEmptyLinksPipesAndDevices(t *testing.T) {
+	f, _ := newFS(t)
+	ctx := context.Background()
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writeArchive(t, f, []tarEntry{
+		{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644, Size: 8}, "restored"},
+		{tar.Header{Name: "old-link", Typeflag: tar.TypeSymlink}, ""},
+		{tar.Header{Name: "fifo", Typeflag: tar.TypeFifo, Mode: 0o644}, ""},
+		{tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0o666, Devmajor: 1, Devminor: 3}, ""},
+		{tar.Header{Name: "disk", Typeflag: tar.TypeBlock, Mode: 0o660, Devmajor: 8}, ""},
+	})
+	if err := f.RestoreProject(ctx, "app", path); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "restored" {
+		t.Fatalf("compose.yaml = %q, %v", got, err)
+	}
+	for _, name := range []string{"old-link", "fifo", "null", "disk"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s was created: %v", name, err)
+		}
+	}
+}
+
+// A named pipe in the project holds no data and does not stop a backup.
+func TestArchiveSkipsPipes(t *testing.T) {
+	f, _ := newFS(t)
+	ctx := context.Background()
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", nil)
+	if err != nil {
+		t.Fatalf("backup of a project holding a pipe: %v", err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "pipe")); !os.IsNotExist(err) {
+		t.Fatalf("pipe restored: %v", err)
+	}
+}
+
+// A restore stops when its context ends, leaving the project as it was.
+func TestRestoreStopsOnCancel(t *testing.T) {
+	f, _ := newFS(t)
+	ctx := context.Background()
+	if _, err := f.EnsureProject(ctx, "app"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := f.RestoreProject(cancelled, "app", info.Path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("restore = %v, want context.Canceled", err)
+	}
+	if got, _ := f.ReadFile(ctx, "app", "compose.yaml"); string(got) != "live" {
+		t.Fatalf("compose.yaml = %q", got)
+	}
+}
+
+func TestUnescapeMountPath(t *testing.T) {
+	for in, want := range map[string]string{
+		`/srv/app`:            "/srv/app",
+		`/srv/my\040app/data`: "/srv/my app/data",
+		`/srv/tab\011x`:       "/srv/tab\tx",
+		`/srv/a\0`:            `/srv/a\0`,
+		`/srv/a\999`:          `/srv/a\999`,
+	} {
+		if got := unescapeMountPath(in); got != want {
+			t.Errorf("unescapeMountPath(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
