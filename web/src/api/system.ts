@@ -30,6 +30,8 @@ export interface AttentionItem {
   action?: string;
   /** A shell command that fixes the item, run on the server. */
   command?: string;
+  /** The per-project rows a grouped backup or drift row stands for. */
+  group?: AttentionItem[];
 }
 
 export interface AttentionList {

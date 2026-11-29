@@ -14,6 +14,7 @@ import (
 
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/attention"
+	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
 )
 
@@ -51,6 +52,36 @@ func TestAttentionAPI(t *testing.T) {
 	}
 	if rec := e.do(t, http.MethodGet, "/api/v1/system/attention", nil, sessionCookie(t, login)); rec.Code != http.StatusOK {
 		t.Fatalf("viewer = %d", rec.Code)
+	}
+}
+
+// The endpoint groups the per-project backup rows; the service list the
+// alerts read keeps one row per project.
+func TestAttentionAPIGroupsBackupRows(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	ctx := context.Background()
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		if _, err := e.queries.CreateProject(ctx, db.CreateProjectParams{Name: name, Source: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		e.agent.Containers = append(e.agent.Containers, agent.Container{ComposeProject: name, Volumes: []string{name + "_data"}})
+	}
+	rec := e.do(t, http.MethodGet, "/api/v1/system/attention", nil, cookie)
+	var list attention.List
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Title != "3 projects have volumes and no backup schedule" || len(list.Items[0].Group) != 3 ||
+		list.Items[0].Group[1].Link != "/projects/beta/backups" {
+		t.Fatalf("list = %s", rec.Body.String())
+	}
+	raw, err := e.api.Attention.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Items) != 3 {
+		t.Errorf("service list has %d rows, want one per project", len(raw.Items))
 	}
 }
 
