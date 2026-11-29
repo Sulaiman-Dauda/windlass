@@ -519,7 +519,9 @@ type FSAgent interface {
 	// returns its path and size. The caller removes it with RemoveArchive.
 	SpoolFile(ctx context.Context, r io.Reader) (path string, size int64, err error)
 	// RestoreProject replaces the project directory contents with the
-	// archive's (which must have been produced by ArchiveProject).
+	// archive's (which must have been produced by ArchiveProject). An error
+	// matching ErrRestoreLeftover means the restore is in place but the old
+	// files could not all be removed.
 	RestoreProject(ctx context.Context, project, archivePath string) error
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
@@ -541,6 +543,11 @@ type FSAgent interface {
 // BackupStagingDir is the project-relative directory a restore extracts a
 // backup's database dump into. ArchiveProject never archives it.
 const BackupStagingDir = ".windlass/backup"
+
+// ErrRestoreLeftover is a restore that put the archive in place but could
+// not remove every file it replaced, such as one a container owns. The
+// error names the hidden directory those files were moved to.
+var ErrRestoreLeftover = errors.New("restored, but the replaced files could not all be removed")
 
 type ArchiveInfo struct {
 	Path string `json:"path"`

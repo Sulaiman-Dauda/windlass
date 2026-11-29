@@ -8,10 +8,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/windlass-dev/windlass/internal/agent"
 )
@@ -173,7 +176,18 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, extraFiles 
 		if info.IsDir() && info.Name() == ".git" {
 			return filepath.SkipDir
 		}
-		hdr, err := tar.FileInfoHeader(info, "")
+		// A socket, pipe or device holds no data a restore could give back,
+		// and FileInfoHeader refuses a socket outright, failing the backup.
+		var link string
+		switch mode := info.Mode(); {
+		case mode&os.ModeSymlink != 0:
+			if link, err = os.Readlink(path); err != nil {
+				return err
+			}
+		case !mode.IsDir() && !mode.IsRegular():
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(info, link)
 		if err != nil {
 			return err
 		}
@@ -278,18 +292,6 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		return fmt.Errorf("archive outside backups dir: %s", archivePath)
 	}
 
-	src, err := os.Open(clean)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	gz, err := gzip.NewReader(src)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-
 	// Extract to a staging dir first so a corrupt archive can't leave a
 	// half-restored project.
 	staging, err := os.MkdirTemp(filepath.Dir(dir), ".windlass-restore-*")
@@ -297,7 +299,34 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		return err
 	}
 	defer os.RemoveAll(staging)
+	if err := extractArchive(ctx, clean, staging); err != nil {
+		return err
+	}
+	return swapDir(staging, dir)
+}
 
+// extractArchive unpacks the archive at src into the empty dir dst. Every
+// write goes through a root on dst and symlinks are made last, so no entry
+// can be written through a link, wherever it points.
+func extractArchive(ctx context.Context, src, dst string) error {
+	in, err := os.Open(src) // #nosec G304 -- the caller checks src is in the backups dir
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	tr := tar.NewReader(gz)
+	var links []*tar.Header
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -310,38 +339,127 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 			return err
 		}
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("archive contains invalid path %q", hdr.Name)
 		}
-		target := filepath.Join(staging, rel)
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o750); err != nil {
+			if err := root.MkdirAll(rel, 0o750); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			if err := extractFile(root, rel, hdr, tr); err != nil {
 				return err
 			}
-			w, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o777)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(w, io.LimitReader(tr, 1<<31)); err != nil {
-				w.Close()
-				return err
-			}
-			if err := w.Close(); err != nil {
-				return err
+		case tar.TypeSymlink:
+			// Archives made before v0.64 wrote every link with an empty
+			// target, so there is nothing to give back for those.
+			if hdr.Linkname != "" {
+				links = append(links, hdr)
 			}
 		default:
-			// symlinks etc. are not produced by ArchiveProject
+			// ArchiveProject writes no hard links, and a pipe or device
+			// holds no data; neither is created.
 		}
 	}
+	for _, hdr := range links {
+		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
+			return err
+		}
+		if err := root.Symlink(hdr.Linkname, rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	if err := os.RemoveAll(dir); err != nil {
+// extractFile writes one regular file of hdr.Size bytes. A file over the
+// archive's remaining length fails rather than restoring short.
+func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error {
+	if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
 		return err
 	}
-	return os.Rename(staging, dir)
+	w, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o777)
+	if err != nil {
+		return err
+	}
+	if _, err := io.CopyN(w, r, hdr.Size); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("restore %s: %w", hdr.Name, err)
+	}
+	return w.Close()
+}
+
+// swapDir puts staging in place of dir. The old dir is moved aside first and
+// only deleted once staging is in place, so a failure part way leaves the
+// project as it was rather than half deleted.
+func swapDir(staging, dir string) error {
+	if err := checkRemovable(dir); err != nil {
+		return err
+	}
+	var hold, old string
+	if _, err := os.Lstat(dir); err == nil {
+		hold, err = os.MkdirTemp(filepath.Dir(dir), ".windlass-replaced-*")
+		if err != nil {
+			return err
+		}
+		old = filepath.Join(hold, filepath.Base(dir))
+		if err := os.Rename(dir, old); err != nil {
+			_ = os.Remove(hold)
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(staging, dir); err != nil {
+		if old != "" {
+			if rerr := os.Rename(old, dir); rerr != nil {
+				return fmt.Errorf("%w; the project's files are now at %s", err, old)
+			}
+			_ = os.Remove(hold)
+		}
+		return err
+	}
+	if hold != "" {
+		if err := os.RemoveAll(hold); err != nil {
+			return fmt.Errorf("%w: %s: %w", agent.ErrRestoreLeftover, hold, err)
+		}
+	}
+	return nil
+}
+
+// checkRemovable refuses a restore before anything moves when the project
+// holds files this process cannot delete, such as a database directory a
+// container owns. Moving such a directory aside would let the next deploy
+// start that database on an empty directory.
+func checkRemovable(dir string) error {
+	var stuck []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			err = unix.Access(path, unix.R_OK|unix.W_OK|unix.X_OK)
+		}
+		if err != nil {
+			if os.IsNotExist(err) && path == dir {
+				return filepath.SkipAll
+			}
+			rel, _ := filepath.Rel(dir, path)
+			stuck = append(stuck, rel)
+			if len(stuck) == 3 {
+				return filepath.SkipAll
+			}
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(stuck) > 0 {
+		return fmt.Errorf("stopped before changing anything: Windlass cannot delete %s in the project, so it is likely owned by a container", strings.Join(stuck, ", "))
+	}
+	return nil
 }

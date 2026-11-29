@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -235,5 +236,54 @@ func TestOlderBackupHasNoDumpRecord(t *testing.T) {
 	}
 	if rec.DbDump.Valid || rec.DbDumpError.Valid {
 		t.Fatalf("new row has a dump record before it finished: %+v", rec)
+	}
+}
+
+// A restore swaps the project directory out, so it must not run beside a
+// backup walking it, and a leftover from the swap is not a failed restore.
+func TestRestoreTakesTheProjectLock(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := store.Migrate(sqlDB, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+	q := db.New(sqlDB)
+	project, err := q.CreateProject(ctx, db.CreateProjectParams{Name: "shop", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: project.ID, Kind: "manual", Destination: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.FinishBackup(ctx, db.FinishBackupParams{ID: rec.ID, Status: "done", Path: "/backups/shop.tar.gz"}); err != nil {
+		t.Fatal(err)
+	}
+	ag := fake.New()
+	ag.Archives["/backups/shop.tar.gz"] = map[string][]byte{"compose.yaml": []byte("services: {}\n")}
+	svc := &Service{q: q, agent: ag, bus: events.NewBus(), running: map[string]bool{},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	svc.start("shop")
+	if err := svc.Restore(ctx, "shop", rec.ID); !errors.Is(err, ErrBackupInProgress) {
+		t.Fatalf("restore during a backup = %v, want ErrBackupInProgress", err)
+	}
+	for _, call := range ag.Calls {
+		if call == "fs.restore(shop)" {
+			t.Fatal("restore touched the project while the lock was held")
+		}
+	}
+	svc.done("shop")
+
+	ag.Fail["fs.restore"] = fmt.Errorf("%w: /projects/.windlass-replaced-1: permission denied", agent.ErrRestoreLeftover)
+	if err := svc.Restore(ctx, "shop", rec.ID); err != nil {
+		t.Fatalf("restore with a leftover = %v, want success", err)
+	}
+	if !svc.start("shop") {
+		t.Fatal("restore did not release the lock")
 	}
 }
