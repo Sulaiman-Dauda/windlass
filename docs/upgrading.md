@@ -14,8 +14,8 @@ version you are updating from, so it first applies to the update after v0.65. Fr
 - a server that cannot reach `api.github.com` or `tuf-repo-cdn.sigstore.dev`
 
 Update those by hand with `install.sh --binary` after verifying the release, and set
-`WINDLASS_NO_SELF_UPDATE=1` to take the button out of the panel. A release older than the
-running version is no longer offered. Building from source needs Go 1.27.
+`WINDLASS_NO_SELF_UPDATE=1` to take the button out of the panel. Building from source needs
+Go 1.27.
 
 ## v0.62
 

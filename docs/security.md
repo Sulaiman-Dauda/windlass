@@ -196,7 +196,9 @@ it stops:
   waved through.
 - A private update repository (`WINDLASS_UPDATE_TOKEN`) is refused. GitHub signs private
   repositories with its own Sigstore instance, which the panel does not trust yet.
-- A fork that releases from another workflow file is refused: the workflow path is fixed.
+- It trusts the repository `WINDLASS_UPDATE_REPO` names, `Sulaiman-Dauda/windlass` by
+  default. Pointing it at a fork trusts that fork's `release.yaml`. A fork that releases from
+  another workflow file is refused: the workflow path is fixed.
 - It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
   push a tag and have the real workflow build it gets a valid attestation.
 - The check runs in the version you are updating from. Versions before v0.65 check the
