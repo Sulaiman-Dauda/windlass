@@ -445,7 +445,14 @@ func TestTamperedCookieRejected(t *testing.T) {
 		"token": e.setupToken, "email": "admin@example.com", "password": "supersecret123",
 	})
 	cookie := sessionCookie(t, rec)
-	cookie.Value = cookie.Value[:len(cookie.Value)-2] + "xx"
+	// Change a character in the middle of the signature, which always
+	// changes its bytes; the last two could leave them as they were.
+	sig := strings.LastIndexByte(cookie.Value, '.') + 10
+	swap := byte('A')
+	if cookie.Value[sig] == 'A' {
+		swap = 'B'
+	}
+	cookie.Value = cookie.Value[:sig] + string(swap) + cookie.Value[sig+1:]
 
 	rec = e.do(t, http.MethodGet, "/api/v1/auth/me", nil, cookie)
 	if rec.Code != http.StatusUnauthorized {
