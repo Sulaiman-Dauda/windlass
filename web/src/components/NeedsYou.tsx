@@ -12,6 +12,7 @@ const kindIcon: Record<string, IconName> = {
   deploy_failed: "xCircle",
   disk: "disk",
   no_backup: "database",
+  backup_failed: "database",
   proxy: "warning",
   update: "download",
   caddy_resume: "server",

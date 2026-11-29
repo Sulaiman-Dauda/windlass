@@ -31,6 +31,7 @@ const (
 	KindDeployFailed = "deploy_failed"
 	KindDisk         = "disk"
 	KindNoBackup     = "no_backup"
+	KindBackupFailed = "backup_failed"
 	KindProxy        = "proxy"
 	KindUpdate       = "update"
 	KindCaddyResume  = "caddy_resume"
@@ -171,6 +172,13 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	for _, f := range failed {
 		list.Items = append(list.Items, deployItem(f))
 	}
+	backupProblems, err := s.q.ListLatestBackupProblems(ctx)
+	if err != nil {
+		return List{}, fmt.Errorf("list failed backups: %w", err)
+	}
+	for _, b := range backupProblems {
+		list.Items = append(list.Items, backupFailedItem(b))
+	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
 		return List{}, fmt.Errorf("list projects: %w", err)
@@ -273,6 +281,28 @@ var stepWords = map[string]string{
 	"building":  "while building",
 	"applying":  "while starting services",
 	"verifying": "health checks",
+}
+
+// backupFailedItem says a project's latest backup failed, or finished
+// without the database dump it should hold. The second matters as much: the
+// row says "done" while the data somebody would restore is missing.
+func backupFailedItem(b db.ListLatestBackupProblemsRow) Item {
+	what := "manual"
+	if b.Kind == "scheduled" {
+		what = "scheduled"
+	}
+	title := fmt.Sprintf("%s: the latest %s backup failed", b.ProjectName, what)
+	reason := firstLine(b.Error.String)
+	if b.Status == "done" {
+		title = fmt.Sprintf("%s: the latest %s backup has no database dump", b.ProjectName, what)
+		reason = firstLine(b.DbDumpError.String)
+	}
+	detail := "The backups tab has the details."
+	if reason != "" {
+		detail = strings.TrimRight(reason, ".") + "."
+	}
+	return Item{Kind: KindBackupFailed, Tone: ToneError, Project: b.ProjectName, Title: title,
+		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
 }
 
 func deployItem(f db.ListLatestFailedDeploymentsRow) Item {

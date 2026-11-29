@@ -227,6 +227,65 @@ func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, 
 	return items, nil
 }
 
+const listLatestBackupProblems = `-- name: ListLatestBackupProblems :many
+SELECT p.name AS project_name, b.id, b.kind, b.status, b.error, b.db_dump, b.db_dump_error,
+    b.finished_at
+FROM projects p
+JOIN backups b ON b.id = (
+    SELECT l.id FROM backups l
+    WHERE l.project_id = p.id AND l.status IN ('done', 'failed')
+    ORDER BY l.id DESC LIMIT 1
+)
+WHERE b.status = 'failed' OR b.db_dump = 'failed'
+ORDER BY p.name
+`
+
+type ListLatestBackupProblemsRow struct {
+	ProjectName string
+	ID          int64
+	Kind        string
+	Status      string
+	Error       sql.NullString
+	DbDump      sql.NullString
+	DbDumpError sql.NullString
+	FinishedAt  sql.NullString
+}
+
+// Projects whose most recent finished backup failed, or finished without
+// the database dump it should hold. A backup still running does not count,
+// so the row stays until a later one finishes well.
+func (q *Queries) ListLatestBackupProblems(ctx context.Context) ([]ListLatestBackupProblemsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listLatestBackupProblems)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLatestBackupProblemsRow
+	for rows.Next() {
+		var i ListLatestBackupProblemsRow
+		if err := rows.Scan(
+			&i.ProjectName,
+			&i.ID,
+			&i.Kind,
+			&i.Status,
+			&i.Error,
+			&i.DbDump,
+			&i.DbDumpError,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProjectBackups = `-- name: ListProjectBackups :many
 SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error FROM backups b
 JOIN projects p ON p.id = b.project_id
