@@ -2,7 +2,7 @@
 
 Status: built 10/11/2026 on `feat/update-provenance` for #90. Not part of the MCP scaffold.
 Held for v0.62 on Pablo's decision of 10/11/2026: it adds a dependency and memory, see Cost.
-The docs say v0.65 as a placeholder, since v0.64 is backups alone; Pablo picks the release.
+Merged on Pablo's go of 29/11/2026, so it ships in v0.64 with the backup work.
 Main's `Newer` (#143, v0.63) now refuses older releases, so the branch's own rule for that was
 dropped in the merge.
 

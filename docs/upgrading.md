@@ -2,11 +2,11 @@
 
 What to check when you move to a new version. A version not listed here needs nothing.
 
-## v0.65
+## v0.64
 
 The panel now installs an update only when GitHub holds build provenance for the exact
 binary and it verifies. [Security](./security.md) has what is checked. The check runs in the
-version you are updating from, so it first applies to the update after v0.65. From then on
+version you are updating from, so it first applies to the update after v0.64. From then on
 **Update now** is refused, and the running version stays, for:
 
 - a private update repository (`WINDLASS_UPDATE_TOKEN`)
