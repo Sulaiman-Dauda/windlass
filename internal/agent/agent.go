@@ -126,6 +126,13 @@ type ComposeAgent interface {
 	// label, so a container whose label differs runs a configuration the
 	// files no longer describe.
 	ConfigHashes(ctx context.Context, project string, extraFiles []string) (map[string]string, error)
+	// UnmatchedHashes lists the services whose ConfigHashes value cannot
+	// match their container's label on the installed Compose. From v2.22.0
+	// until v5.5.0, `config --hash` leaves env_file out while `up` hashes the
+	// service with it merged (docker/compose#14001), so every service with an
+	// env_file reads as changed. On other versions, or a Compose too old to
+	// list env files (before v2.35.0), it returns none.
+	UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error)
 	// Create runs `compose create`, which makes the project's network,
 	// volumes and containers without starting anything. A staging seed uses
 	// it so the volumes exist, labelled as Compose's own, before data is

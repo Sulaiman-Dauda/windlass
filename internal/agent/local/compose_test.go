@@ -178,3 +178,62 @@ func TestComposeConfigReadsEnvironment(t *testing.T) {
 		t.Errorf("environment = %v", env)
 	}
 }
+
+// From Compose v2.22.0 until v5.5.0, `config --hash` leaves env_file out
+// (docker/compose#14001). Versions outside that range hash it the way up does.
+func TestEnvFileHashBugRange(t *testing.T) {
+	for version, want := range map[string]bool{
+		"2.21.0": false, "2.22.0": true, "v2.29.1": true, "2.29.1-desktop.1": true,
+		"2.40.3": true, "5.1.3": true, "5.4.9": true, "5.5.0": false, "5.7.0": false,
+		"6.0.0": false, "1.29.2": false, "": false, "dev": false,
+	} {
+		if got := envFileHashBug(version); got != want {
+			t.Errorf("envFileHashBug(%q) = %v, want %v", version, got, want)
+		}
+	}
+}
+
+// On an affected Compose, the services that name an env file are the ones
+// whose hash cannot match. On a fixed one, or one without
+// --no-env-resolution, there are none.
+func TestUnmatchedHashesListsEnvFileServices(t *testing.T) {
+	config := `{"services":{"app":{"env_file":[{"path":"/p/.env"}]},"plain":{}}}`
+	for _, tc := range []struct {
+		version string
+		noFlag  bool
+		want    map[string]bool
+	}{
+		{"5.1.3", false, map[string]bool{"app": true}},
+		{"5.5.0", false, nil},
+		{"2.30.0", true, nil},
+	} {
+		root := t.TempDir()
+		docker := filepath.Join(root, "docker")
+		script := "#!/bin/sh\ncase \"$*\" in\n" +
+			"*'version --short'*) echo " + tc.version + " ;;\n"
+		if tc.noFlag {
+			script += "*no-env-resolution*) echo 'unknown flag: --no-env-resolution' >&2; exit 1 ;;\n"
+		} else {
+			script += "*'config --format json --no-env-resolution'*) echo '" + config + "' ;;\n"
+		}
+		script += "*) exit 2 ;;\nesac\n"
+		if err := os.WriteFile(docker, []byte(script), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
+			t.Fatal(err)
+		}
+		projects := filepath.Join(root, "projects")
+		if err := os.MkdirAll(filepath.Join(projects, "app"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		l, err := New(Config{ProjectsDir: projects, DockerBin: docker})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := l.Compose().UnmatchedHashes(context.Background(), "app", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.version, err)
+		}
+		if len(got) != len(tc.want) || (tc.want["app"] && !got["app"]) || got["plain"] {
+			t.Errorf("%s: got %v, want %v", tc.version, got, tc.want)
+		}
+	}
+}

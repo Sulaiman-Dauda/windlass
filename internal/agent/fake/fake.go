@@ -105,6 +105,8 @@ type Fake struct {
 	// HashFiles records the extra files each call layered.
 	Hashes    map[string]map[string]string
 	HashFiles map[string][]string
+	// Unmatched is what Compose().UnmatchedHashes returns, keyed by project.
+	Unmatched map[string]map[string]bool
 	// ImageIDs maps an image reference to its local ID for Docker().ImageID;
 	// a reference not in it is an error, as an image not pulled is.
 	ImageIDs map[string]string
@@ -159,6 +161,7 @@ func New() *Fake {
 		ExecCmds:       map[string][]string{},
 		Hashes:         map[string]map[string]string{},
 		HashFiles:      map[string][]string{},
+		Unmatched:      map[string]map[string]bool{},
 		ImageIDs:       map[string]string{},
 		LogLines:       map[string][]agent.LogLine{},
 		LogOpts:        map[string][]agent.LogOpts{},
@@ -297,6 +300,15 @@ func (c composeFake) ConfigHashes(ctx context.Context, project string, extraFile
 	defer c.f.mu.Unlock()
 	c.f.HashFiles[project] = slices.Clone(extraFiles)
 	return maps.Clone(c.f.Hashes[project]), nil
+}
+
+func (c composeFake) UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error) {
+	if err := c.f.record(fmt.Sprintf("compose.unmatched(%s)", project), nil); err != nil {
+		return nil, err
+	}
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	return maps.Clone(c.f.Unmatched[project]), nil
 }
 
 // ---------------------------------------------------------------------------
