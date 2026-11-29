@@ -405,7 +405,7 @@ func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error 
 	if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
 		return err
 	}
-	w, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o777)
+	w, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fs.FileMode(hdr.Mode&0o777))
 	if err != nil {
 		return err
 	}

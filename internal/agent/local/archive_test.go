@@ -289,7 +289,7 @@ func TestRestoreKeepsSymlinks(t *testing.T) {
 			t.Errorf("%s -> %q, %v; want %q", name, got, err, want)
 		}
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, "current", "index.html")); err != nil || string(got) != "v2" {
+	if got, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "current", "index.html"))); err != nil || string(got) != "v2" {
 		t.Errorf("current/index.html = %q, %v", got, err)
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 1 {
@@ -307,7 +307,7 @@ func writeArchive(t *testing.T, f fsLocal, entries []tarEntry) string {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "crafted.tar.gz")
-	out, err := os.Create(path)
+	out, err := os.Create(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,10 +456,11 @@ func TestRestoreRefusesUndeletableFilesBeforeChangingAnything(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(locked, "PG_VERSION"), []byte("17"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// #nosec G302 -- a directory, made unwritable but still walkable
 	if err := os.Chmod(locked, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) }) // #nosec G302 -- a directory
 
 	err = f.RestoreProject(ctx, "app", info.Path)
 	if err == nil || !strings.Contains(err.Error(), "pgdata") {
@@ -468,7 +469,7 @@ func TestRestoreRefusesUndeletableFilesBeforeChangingAnything(t *testing.T) {
 	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
 		t.Fatalf("compose.yaml = %q, %v; the project changed", got, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(locked, "PG_VERSION")); err != nil || string(got) != "17" {
+	if got, err := os.ReadFile(filepath.Clean(filepath.Join(locked, "PG_VERSION"))); err != nil || string(got) != "17" {
 		t.Fatalf("pgdata/PG_VERSION = %q, %v", got, err)
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 1 {
