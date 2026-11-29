@@ -26,7 +26,7 @@ import (
 
 var (
 	ErrNotFound         = errors.New("backup not found")
-	ErrBackupInProgress = errors.New("a backup is already running for this project")
+	ErrBackupInProgress = errors.New("a backup or restore is already running for this project")
 )
 
 const s3SettingKey = "backups.s3"
@@ -219,6 +219,12 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 	if b.Status != "done" {
 		return errors.New("cannot restore an incomplete backup")
 	}
+	// A backup walking the directory while a restore swaps it out would
+	// archive half of each, so the two share the per-project lock.
+	if !s.start(projectName) {
+		return ErrBackupInProgress
+	}
+	defer s.done(projectName)
 
 	archivePath := b.Path
 	if b.Destination == "s3" {
@@ -241,7 +247,10 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		}()
 	}
 
-	if err := s.agent.FS().RestoreProject(ctx, projectName, archivePath); err != nil {
+	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath)
+	if errors.Is(err, agent.ErrRestoreLeftover) {
+		s.logger.Warn("restore left replaced files behind", "project", projectName, "error", err)
+	} else if err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
 	s.bus.Publish(events.Event{Topic: "backup", Type: "backup.restored", Resource: projectName})
@@ -484,7 +493,11 @@ func (s *Service) tick(ctx context.Context) {
 			continue
 		}
 		if _, err := s.Run(ctx, sched.ProjectName, "scheduled", sched.Destination); err != nil {
-			continue // already logged
+			// A failed backup is logged by Run; a held lock is not.
+			if errors.Is(err, ErrBackupInProgress) {
+				s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
+			}
+			continue
 		}
 		s.prune(ctx, sched.ProjectID, sched.Destination, sched.RetentionCount)
 	}

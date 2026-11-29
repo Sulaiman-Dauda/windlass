@@ -74,7 +74,20 @@ against losing the server. If the data matters, use the second kind.
 Restore replaces the **project directory** with the archive: compose file, environment
 file, and the other files that were there, the database dump among them at
 `.windlass/backup/db_dump.sql`. Files added since the backup are removed. It extracts to a
-staging directory first, so a damaged archive leaves the project as it was.
+staging directory first, and the old directory is only deleted once the restored one is in
+place, so a damaged archive, or a file it cannot write, leaves the project as it was.
+Symbolic links come back with their targets; a backup taken before v0.64 recorded none, so
+its links are not restored. A restore is refused while a backup of the project is running;
+try again when it finishes.
+
+A project holding files Windlass cannot delete, such as a database directory a container
+owns, is not restored: the restore stops before changing anything and names up to three of
+them. Moving them aside would start that database on an empty directory at the next deploy.
+A mount inside the project stops it the same way, since deleting through a mount would
+empty its source; so does a project directory that is itself a mount. Mounts made inside a
+container are not seen and need no check. An immutable file (`chattr +i`) is not caught:
+the restore completes, and what could not be deleted stays in a `.windlass-replaced-`
+directory beside the project, which the panel log names.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
 which is when the restored compose file and `.env` take effect. A Git project fetches its

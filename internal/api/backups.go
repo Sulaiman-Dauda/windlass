@@ -114,6 +114,10 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "backup not found")
 		return
 	}
+	if errors.Is(err, backups.ErrBackupInProgress) {
+		writeError(w, http.StatusConflict, "conflict", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "restore_failed", err.Error())
 		return
