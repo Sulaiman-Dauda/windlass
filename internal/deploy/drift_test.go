@@ -137,3 +137,45 @@ func TestDriftComposeErrorIsReturned(t *testing.T) {
 		t.Fatal("want the compose error")
 	}
 }
+
+// On a Compose whose config hash leaves env_file out, a service with an env
+// file always has a different label, so its config is not reported as
+// changed. Its image and the other services are still checked.
+func TestDriftIgnoresUnmatchableEnvFileHash(t *testing.T) {
+	e := newEnv(t)
+	e.agent.Resolved["app"] = agent.ResolvedConfig{Services: map[string]agent.ResolvedService{
+		"web": {Image: "nginx:alpine"}, "worker": {Image: "busybox"},
+	}}
+	e.agent.Hashes["app"] = map[string]string{"web": "h1", "worker": "h2"}
+	e.agent.Unmatched["app"] = map[string]bool{"web": true}
+	e.agent.ImageIDs["nginx:alpine"] = "sha256:new"
+	e.agent.Containers = []agent.Container{
+		{ID: "c1", Name: "app-web-1", ComposeProject: "app", ComposeService: "web", ConfigHash: "other", ImageID: "sha256:old"},
+		{ID: "c2", Name: "app-worker-1", ComposeProject: "app", ComposeService: "worker", ConfigHash: "changed"},
+	}
+
+	d, err := e.deploy.Drift(context.Background(), "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]ServiceDrift{}
+	for _, s := range d.Services {
+		got[s.Service] = s
+	}
+	if s := got["web"]; s.ConfigChanged || !s.ImageChanged {
+		t.Errorf("web = %+v, want image change only", s)
+	}
+	if s := got["worker"]; !s.ConfigChanged {
+		t.Errorf("worker = %+v, want config change", s)
+	}
+
+	// With only the env_file label mismatch, nothing has drifted.
+	e.agent.ImageIDs["nginx:alpine"] = "sha256:old"
+	e.agent.Containers[1].ConfigHash = "h2"
+	if d, err = e.deploy.Drift(context.Background(), "app"); err != nil {
+		t.Fatal(err)
+	}
+	if d.Drifted {
+		t.Errorf("drifted = true, services %+v", d.Services)
+	}
+}
