@@ -32,6 +32,7 @@ not send an old secret to a new server.
 | Event | When it is sent |
 | --- | --- |
 | `deploy_failed` | A project's latest deploy failed. Sent at once. |
+| `backup_failed` | A project's latest backup failed, or finished without the database dump it should hold. Sent at once, and the recovery goes out when a later backup finishes well. |
 | `deploy_succeeded` | A deploy finished. Only to channels that pick it. |
 | `container_died` | A container exited with a non-zero code, was not stopped on purpose, and its service has no running container. |
 | `restart_loop` | One service crashed 3 times inside 10 minutes. |

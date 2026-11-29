@@ -430,3 +430,54 @@ func TestGroupFoldsBackupAndDriftRows(t *testing.T) {
 		t.Errorf("drift not grouped: %+v", got)
 	}
 }
+
+func (e *env) backup(t *testing.T, p db.Project, kind, status, errText, dump, dumpErr string) {
+	t.Helper()
+	ctx := context.Background()
+	b, err := e.q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: kind, Destination: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status == "pending" {
+		return
+	}
+	if err := e.q.FinishBackup(ctx, db.FinishBackupParams{Status: status,
+		Error:       sql.NullString{String: errText, Valid: errText != ""},
+		DbDump:      sql.NullString{String: dump, Valid: dump != ""},
+		DbDumpError: sql.NullString{String: dumpErr, Valid: dumpErr != ""}, ID: b.ID}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLatestBackupProblemOnly(t *testing.T) {
+	e := newEnv(t)
+	shop := e.project(t, "shop")
+	e.backup(t, shop, "scheduled", "done", "", "included", "")
+	e.backup(t, shop, "scheduled", "failed", "archive: open postgres/base: permission denied\nmore", "", "")
+	// One still running does not hide the failure before it.
+	e.backup(t, shop, "manual", "pending", "", "", "")
+	// A failure followed by a good backup is history.
+	blog := e.project(t, "blog")
+	e.backup(t, blog, "manual", "failed", "S3 is not configured", "", "")
+	e.backup(t, blog, "manual", "done", "", "none", "")
+	// Done, but the dump it should hold is missing.
+	api := e.project(t, "api")
+	e.backup(t, api, "manual", "done", "", "failed", "database container api-db-1 is not running")
+
+	items := e.list(t)
+	if got := kinds(items); got != "backup_failed:api backup_failed:shop" {
+		t.Fatalf("items = %s", got)
+	}
+	if items[0].Title != "api: the latest manual backup has no database dump" ||
+		items[0].Detail != "database container api-db-1 is not running." {
+		t.Errorf("api = %+v", items[0])
+	}
+	shopItem := items[1]
+	if shopItem.Title != "shop: the latest scheduled backup failed" ||
+		shopItem.Detail != "archive: open postgres/base: permission denied." {
+		t.Errorf("shop = %+v", shopItem)
+	}
+	if shopItem.Tone != ToneError || shopItem.Link != "/projects/shop/backups" {
+		t.Errorf("shop = %+v", shopItem)
+	}
+}

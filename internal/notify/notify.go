@@ -40,6 +40,7 @@ const (
 	KindCertExpiring    = "cert_expiring"
 	KindDisk            = "disk"
 	KindNoBackup        = "no_backup"
+	KindBackupFailed    = "backup_failed"
 	KindProxy           = "proxy"
 	KindUpdate          = "update"
 	KindDrift           = "drift"
@@ -52,7 +53,7 @@ const (
 // shows them.
 var Kinds = []string{
 	KindDeployFailed, KindDeploySucceeded, KindContainerDied, KindRestartLoop,
-	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindProxy,
+	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindBackupFailed, KindProxy,
 	KindUpdate, KindDrift, KindDNS, KindCaddyResume, KindBinaryOwner,
 }
 
