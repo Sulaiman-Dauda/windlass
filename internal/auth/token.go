@@ -49,9 +49,12 @@ func VerifyToken(key []byte, token string, now time.Time) (Claims, error) {
 
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(parts[0] + "." + parts[1]))
-	want := mac.Sum(nil)
-	got, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || !hmac.Equal(got, want) {
+	// Compared as text, so a token has one spelling. Decoding first would
+	// accept others: the decoder ignores the unused low bits of the last
+	// character, and skips CR and LF anywhere. The payload needs no such
+	// care, since the MAC covers its text.
+	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(parts[2]), []byte(want)) {
 		return Claims{}, ErrInvalidToken
 	}
 
