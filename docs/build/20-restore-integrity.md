@@ -1,8 +1,7 @@
-# 19 Restore integrity
+# 20 Restore integrity
 
 Status: built 29/11/2026 on `fix/restore-integrity` (v0.64 R0). No MCP surface: restore
-already refuses tokens. Numbered 19 beside `19-backup-failed.md` (#180); whichever merges
-second takes 20.
+already refuses tokens.
 
 ## Goal
 
