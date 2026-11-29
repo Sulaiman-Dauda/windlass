@@ -454,8 +454,15 @@ func swapDir(staging, dir string) error {
 	return nil
 }
 
-// mountsUnder returns the mount points inside dir, from /proc/self/mountinfo.
+// mountsUnder returns the mount points at or inside dir, from
+// /proc/self/mountinfo, relative to dir ("." for dir itself). mountinfo
+// lists real paths, so dir is resolved first: /home is a link on Fedora
+// Atomic.
 func mountsUnder(dir string) (map[string]bool, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return nil, fmt.Errorf("read mounts: %w", err)
@@ -467,8 +474,9 @@ func mountsUnder(dir string) (map[string]bool, error) {
 			continue
 		}
 		mp := unescapeMountPath(f[4])
-		if strings.HasPrefix(mp, dir+"/") {
-			mounts[mp] = true
+		if mp == real || strings.HasPrefix(mp, real+"/") {
+			rel, _ := filepath.Rel(real, mp)
+			mounts[rel] = true
 		}
 	}
 	return mounts, nil
@@ -512,6 +520,9 @@ func checkRemovable(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
+	if mounts["."] {
+		return errors.New("stopped before changing anything: the project directory is a mount, which Windlass cannot replace")
+	}
 	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid fits in 32 bits
 	var stuck []string
 	note := func(path string) error {
@@ -526,6 +537,10 @@ func checkRemovable(ctx context.Context, dir string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// A file a running app deleted mid-walk is no obstacle.
+		if err != nil && os.IsNotExist(err) {
+			return nil
+		}
 		if err != nil {
 			if e := note(path); e != nil {
 				return e
@@ -537,12 +552,16 @@ func checkRemovable(ctx context.Context, dir string) error {
 		}
 		var st unix.Stat_t
 		if err := unix.Lstat(path, &st); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return note(path)
 		}
+		rel, _ := filepath.Rel(dir, path)
 		// Deleting through a mount would empty its source, outside the
 		// project, and still fail on the mount point. A bind mount of the
 		// same filesystem keeps the device, so mountinfo is read as well.
-		if st.Dev != top.Dev || mounts[path] {
+		if st.Dev != top.Dev || mounts[rel] {
 			if e := note(path); e != nil {
 				return e
 			}
@@ -562,6 +581,9 @@ func checkRemovable(ctx context.Context, dir string) error {
 			// directory, may delete it.
 			if euid != 0 && st.Mode&unix.S_ISVTX != 0 && st.Uid != euid {
 				entries, err := os.ReadDir(path)
+				if os.IsNotExist(err) {
+					return nil
+				}
 				if err != nil {
 					return note(path)
 				}

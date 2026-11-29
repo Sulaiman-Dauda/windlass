@@ -83,10 +83,11 @@ try again when it finishes.
 A project holding files Windlass cannot delete, such as a database directory a container
 owns, is not restored: the restore stops before changing anything and names up to three of
 them. Moving them aside would start that database on an empty directory at the next deploy.
-A mount inside the project, or a project directory that is itself a mount, stops it the
-same way, since deleting through a mount would empty its source. An immutable file
-(`chattr +i`) is not caught by that check: the restore completes and the old copy stays in
-a `.windlass-replaced-` directory beside the project, which the panel log names.
+A mount inside the project stops it the same way, since deleting through a mount would
+empty its source; so does a project directory that is itself a mount. Mounts made inside a
+container are not seen and need no check. An immutable file (`chattr +i`) is not caught:
+the restore completes, and what could not be deleted stays in a `.windlass-replaced-`
+directory beside the project, which the panel log names.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
 which is when the restored compose file and `.env` take effect. A Git project fetches its
