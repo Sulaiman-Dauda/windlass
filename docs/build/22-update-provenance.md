@@ -3,7 +3,7 @@
 Status: built 10/11/2026 on `feat/update-provenance` for #90. Not part of the MCP scaffold.
 Held for v0.62 on Pablo's decision of 10/11/2026: it adds a dependency and memory, see Cost.
 The docs say v0.65 as a placeholder, since v0.64 is backups alone; Pablo picks the release.
-Main's `Newer` (v0.62) now refuses older releases, so the branch's own rule for that was
+Main's `Newer` (#143, v0.63) now refuses older releases, so the branch's own rule for that was
 dropped in the merge.
 
 ## Goal
@@ -61,8 +61,9 @@ Settled during the build, flagged for Pablo:
   The fetch carries the request's context and a 60 second limit.
 - **The tag is pinned.** A genuine v0.60 binary published as v0.61 is refused.
 - **An older release is not an update.** A genuine older release marked as the latest has
-  valid provenance for its own tag, so the tag pin does not stop it. Main's `Newer` (v0.62)
-  offers only a higher version, and `TestCheckDoesNotOfferAnOlderRelease` holds `Check` to it.
+  valid provenance for its own tag, so the tag pin does not stop it. Main's `Newer` (#143,
+  v0.63) offers only a higher version, and `TestCheckDoesNotOfferAnOlderRelease` holds `Check`
+  to it.
 - **One install at a time.** A second `Apply` while one runs is refused; it would download
   over the file the first had verified.
 - **Refuse, never skip.** No attestation, GitHub or Sigstore unreachable, or a bundle that
@@ -86,12 +87,22 @@ each, against main at 35a398b:
 About 9 MB of idle memory against the 40 MiB budget, for code that runs when someone presses
 Update now. Package initialisers account for 1.8 MB of it; the rest is the larger binary.
 
+Remeasured 29/11/2026 against main at 0d00ed8, the same way: binary 29.1 MB against 41.8 MB,
+stripped 19.9 MB against 28.6 MB, idle RSS 26.9 to 27.3 MB against 35.0 to 35.3 MB. Still
+about 8 MB, with 6.6 MB left under 40 MiB.
+
 ## Review
 
 Two passes on the first commit by reviewers that did not write it. One found nothing. The
 other's leads, each checked against the code, became the asset name check, the older release
 rule, the install lock, the TUF cache directory, the context on the TUF fetch and
 `per_page=100` on the attestations request.
+
+29/11/2026, after merging main: two more passes on the whole branch, one Claude and one Codex.
+Neither found a binary let through that should be refused. Their leads became the repository
+line in `docs/security.md`, the download note under Not done, and the older release text
+above, which still described the rule the merge dropped. `autorelease.yaml` is not accepted:
+#82 removed it, and v0.63 was built by `release.yaml`.
 
 ## Checks
 
@@ -110,6 +121,10 @@ rule, the install lock, the TUF cache directory, the context on the TUF fetch an
   was written under `<data>/update` or `$HOME/.sigstore`.
 - The same build calling itself v0.61 was not offered v0.60, and the API answered "no update
   available".
+- Rerun 29/11/2026 after merging main: a build calling itself v0.62 applied v0.63 from the
+  panel API and ended up byte-identical to the release (`d4fdd7b5...`), with
+  `windlass.previous` kept, `<data>/update` empty and nothing under `$HOME/.sigstore` changed.
+  Builds calling themselves v0.63 and v0.64 were offered nothing, and apply answered 502.
 
 ## Not done
 
