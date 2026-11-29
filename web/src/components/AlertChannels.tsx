@@ -51,6 +51,7 @@ const EVENT_LABEL: Record<string, string> = {
   cert_expiring: "Certificate expiring",
   disk: "Disk filling up",
   no_backup: "No recent backup",
+  backup_failed: "Backup failed",
   proxy: "Proxy problem",
   update: "Update available",
   drift: "Files changed since deploy",

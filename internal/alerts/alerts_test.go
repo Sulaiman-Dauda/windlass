@@ -170,6 +170,19 @@ func TestDeployFailedAlertsAtOnce(t *testing.T) {
 	}
 }
 
+func TestBackupFailedAlertsAtOnceAndRecovers(t *testing.T) {
+	e := newEnv(t)
+	e.att.items = []attention.Item{{Kind: attention.KindBackupFailed, Tone: attention.ToneError, Project: "shop", Title: "shop: the latest scheduled backup failed"}}
+	got := e.sweep(0)
+	want(t, got, notify.KindBackupFailed)
+	if got[0].Project != "shop" {
+		t.Fatalf("project %q", got[0].Project)
+	}
+	e.att.items = nil
+	e.sweep(time.Minute)
+	want(t, e.sweep(time.Minute), notify.KindBackupFailed+"+recovered")
+}
+
 func TestRealertDailyForWarningsOnly(t *testing.T) {
 	e := newEnv(t)
 	e.att.items = []attention.Item{disk, {Kind: attention.KindUpdate, Tone: attention.ToneInfo, Title: "v0.64 is out"}}
