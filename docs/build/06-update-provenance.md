@@ -1,8 +1,9 @@
 # 06 Update provenance
 
 Status: built 10/11/2026 on `feat/update-provenance` for #90. Not part of the MCP scaffold.
-Held for v0.62 on Pablo's decision of 10/11/2026: it adds a dependency and memory, see Cost,
-and the review fixes have had no outside pass yet.
+Held for v0.62 on Pablo's decision of 10/11/2026: it adds a dependency and memory, see Cost.
+Moved to v0.65 on 29/11/2026, since v0.64 is backups alone. Main's `Newer` (v0.62) now
+refuses older releases, so this branch's own rule for that was dropped in the merge.
 
 ## Goal
 

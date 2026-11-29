@@ -8,10 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/agent/fake"
@@ -180,6 +183,94 @@ func TestDeployFailurePath(t *testing.T) {
 	}
 }
 
+// A failed deploy keeps the step it stopped in, the command's exit code and
+// a line to show first, because its status column then reads "failed".
+func TestDeployFailureRecordsStepAndExitCode(t *testing.T) {
+	e := newEnv(t)
+	e.agent.Fail["compose.up"] = codeErr{code: 17, msg: "exit status 17"}
+
+	d, _ := e.deploy.Deploy(context.Background(), "app", "manual")
+	final := e.runUntilFinished(t, d.ID)
+	if final.Status != "failed" {
+		t.Fatalf("status = %s, want failed", final.Status)
+	}
+	if final.FailedStep.String != "applying" || final.ExitCode.Int64 != 17 || !final.ExitCode.Valid {
+		t.Fatalf("failed_step = %q, exit_code = %v, want applying and 17", final.FailedStep.String, final.ExitCode)
+	}
+	if !strings.Contains(final.ErrorLine.String, "exit status 17") {
+		t.Fatalf("error_line = %q, want the error when the output had no error line", final.ErrorLine.String)
+	}
+}
+
+func TestDeployFailureWithoutExitCode(t *testing.T) {
+	e := newEnv(t)
+	e.agent.Fail["compose.pull"] = errors.New("registry unreachable")
+
+	d, _ := e.deploy.Deploy(context.Background(), "app", "manual")
+	final := e.runUntilFinished(t, d.ID)
+	if final.FailedStep.String != "pulling" || final.ExitCode.Valid {
+		t.Fatalf("failed_step = %q, exit_code = %v, want pulling and none", final.FailedStep.String, final.ExitCode)
+	}
+}
+
+func TestDeploySuccessHasNoFailureRecord(t *testing.T) {
+	e := newEnv(t)
+	d, _ := e.deploy.Deploy(context.Background(), "app", "manual")
+	final := e.runUntilFinished(t, d.ID)
+	if final.Status != "succeeded" || final.FailedStep.Valid || final.ExitCode.Valid || final.ErrorLine.Valid {
+		t.Fatalf("succeeded deploy has a failure record: %+v", final)
+	}
+}
+
+func TestErrorLinesKeepsTheLastErrorLine(t *testing.T) {
+	lines := &errorLines{}
+	for _, l := range []string{
+		"#8 [web 3/5] RUN npm ci",
+		"#8 12.1 npm ERR! code ERESOLVE",
+		"WARNING: the build cache is getting large",
+		"\x1b[31m#8 ERROR: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1\x1b[0m",
+		"------",
+		"failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1",
+		"",
+		" Container app-web-1  Stopped",
+		"warning: deprecated key",
+	} {
+		lines.observe(l)
+	}
+	want := `failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1`
+	if got := lines.line(); got != want {
+		t.Fatalf("line = %q, want %q", got, want)
+	}
+
+	rec := failureRecord("building", codeErr{code: 1, msg: "docker compose build: exit status 1"}, lines)
+	if rec.ErrorLine.String != want || rec.ExitCode.Int64 != 1 || rec.FailedStep.String != "building" {
+		t.Fatalf("record = %+v", rec)
+	}
+
+	// npm's marker has no word boundary after the "!", so it needs its own
+	// pattern.
+	npm := &errorLines{}
+	npm.observe("npm ERR! code ERESOLVE")
+	if got := npm.line(); got != "npm ERR! code ERESOLVE" {
+		t.Fatalf("npm line = %q", got)
+	}
+
+	long := strings.Repeat("é", maxErrorLine)
+	rec = failureRecord("verifying", errors.New(long+"\nsecond line"), nil)
+	if len(rec.ErrorLine.String) > maxErrorLine+3 || !utf8.ValidString(rec.ErrorLine.String) || strings.Contains(rec.ErrorLine.String, "second") {
+		t.Fatalf("long error line = %d bytes, valid %v", len(rec.ErrorLine.String), utf8.ValidString(rec.ErrorLine.String))
+	}
+}
+
+// codeErr is an error with an exit code, as *exec.ExitError has.
+type codeErr struct {
+	code int
+	msg  string
+}
+
+func (c codeErr) Error() string { return c.msg }
+func (c codeErr) ExitCode() int { return c.code }
+
 func TestDeployVerifyUnhealthy(t *testing.T) {
 	e := newEnv(t)
 	e.agent.Statuses["app"] = []agent.ServiceStatus{
@@ -280,6 +371,76 @@ func TestResumeAfterCrash(t *testing.T) {
 	}
 	if !strings.Contains(calls, "compose.up(app)") || !strings.Contains(calls, "compose.ps(app)") {
 		t.Errorf("resume skipped applying/verifying: %s", calls)
+	}
+}
+
+// TestGitSyncRunsBeforeValidation: a Git project's compose file can include
+// files from the checkout, so they must be there when it is validated.
+func TestGitSyncRunsBeforeValidation(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if _, err := e.deploy.projects.Create(ctx, projects.CreateReq{
+		Name: "site", Source: "git", GitRepo: "https://example.com/site.git", Branch: "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.Statuses["site"] = []agent.ServiceStatus{{Service: "web", Name: "site-web-1", State: "running"}}
+	e.agent.GitCommit = "1111111111111111111111111111111111111111"
+
+	d, err := e.deploy.Deploy(ctx, "site", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final := e.runUntilFinished(t, d.ID); final.Status != "succeeded" {
+		t.Fatalf("status = %s, error = %s", final.Status, final.Error.String)
+	}
+	sync, config := slices.Index(e.agent.Calls, "host.gitsync(site)"), slices.Index(e.agent.Calls, "compose.config(site)")
+	if sync < 0 || config < 0 || sync > config {
+		t.Errorf("want gitsync before compose.config: %s", strings.Join(e.agent.Calls, " | "))
+	}
+}
+
+// TestResumeAtPrepareSyncsAgain: a job checkpointed at Prepare by a binary
+// that ran Prepare first never synced, so resuming there must sync.
+func TestResumeAtPrepareSyncsAgain(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if _, err := e.deploy.projects.Create(ctx, projects.CreateReq{
+		Name: "site", Source: "git", GitRepo: "https://example.com/site.git", Branch: "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.Statuses["site"] = []agent.ServiceStatus{{Service: "web", Name: "site-web-1", State: "running"}}
+	e.agent.GitCommit = "1111111111111111111111111111111111111111"
+	p, err := e.q.GetProjectByName(ctx, "site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := e.q.CreateDeployment(ctx, db.CreateDeploymentParams{ProjectID: p.ID, ProjectID_2: p.ID, TriggeredBy: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.q.MarkDeploymentStarted(ctx, db.MarkDeploymentStartedParams{Status: stepPreparing, ID: d.ID}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.q.EnqueueJob(ctx, db.EnqueueJobParams{
+		Type: JobType, Payload: `{"deployment_id":` + itoa(d.ID) + `,"project":"site"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.ClaimNextJob(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.q.CheckpointJob(ctx, db.CheckpointJobParams{Step: stepPreparing, ID: job.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if final := e.runUntilFinished(t, d.ID); final.Status != "succeeded" {
+		t.Fatalf("status = %s, error = %s", final.Status, final.Error.String)
+	}
+	if calls := strings.Join(e.agent.Calls, " | "); !strings.Contains(calls, "host.gitsync(site)") {
+		t.Errorf("resume at preparing skipped sync: %s", calls)
 	}
 }
 
@@ -388,5 +549,43 @@ func TestPullWithoutCredentialsIsUnchanged(t *testing.T) {
 	}
 	if len(e.agent.RegistryLogins) != 0 {
 		t.Fatalf("logged in with nothing configured: %v", e.agent.RegistryLogins)
+	}
+}
+
+// The disk clean-up hears of a successful deployment and never of a failed
+// one: a failed deployment cleans nothing.
+func TestOnSucceededHook(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var heard []string
+	e.deploy.OnSucceeded(func(project string) {
+		mu.Lock()
+		defer mu.Unlock()
+		heard = append(heard, project)
+	})
+
+	d, _ := e.deploy.Deploy(context.Background(), "app", "manual")
+	if final := e.runUntilFinished(t, d.ID); final.Status != "succeeded" {
+		t.Fatalf("status = %s", final.Status)
+	}
+	// The hook runs just after the status is written, so give it a moment.
+	for i := 0; i < 100; i++ {
+		mu.Lock()
+		n := len(heard)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.agent.Fail["compose.pull"] = errors.New("registry unreachable")
+	d, _ = e.deploy.Deploy(context.Background(), "app", "manual")
+	if final := e.runUntilFinished(t, d.ID); final.Status != "failed" {
+		t.Fatalf("status = %s", final.Status)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heard) != 1 || heard[0] != "app" {
+		t.Fatalf("hook heard %v, want one success for app", heard)
 	}
 }

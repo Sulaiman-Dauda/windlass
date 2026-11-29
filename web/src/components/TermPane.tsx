@@ -79,7 +79,14 @@ export const TermPane = forwardRef<
   // so this is the only thing that moves scrollTop besides the pin and the reader.
   useLayoutEffect(() => {
     const el = pane.current;
-    if (!el || (follow && scroll.current.atBottom)) return;
+    if (!el) return;
+    if (follow && scroll.current.atBottom) {
+      // The pin moves the text under a fixed scrollTop at the cap, so an
+      // anchor kept from before would be stale by the time following stops,
+      // and correcting to it jumps the view up. Measure afresh then instead.
+      anchor.current = null;
+      return;
+    }
     const a = anchor.current;
     // Only trust an anchor measured at the current scrollTop. Anything else
     // means the pane moved since (the pin, or a scroll whose event has not
@@ -102,10 +109,16 @@ export const TermPane = forwardRef<
       ref={pane}
       onScroll={(e) => {
         onPaneScroll(scroll.current, e.currentTarget);
+        // A scroll event at the scrollTop the correction above just set is our
+        // own move. Re-measuring then would make the rounded position the new
+        // baseline, and the fraction of a pixel lost each time adds up (#116).
+        // Keeping the anchor lets the next correction take that fraction back.
+        const a = anchor.current;
+        if (a && a.row.parentElement === e.currentTarget && a.scrollTop === e.currentTarget.scrollTop) return;
         anchor.current = firstRowInView(e.currentTarget);
       }}
       className={cn(
-        "wl-term overflow-auto bg-term px-4 py-3 font-mono text-xs leading-[1.7] text-term-fg [overflow-anchor:none]",
+        "wl-term overflow-auto bg-term [scrollbar-gutter:stable] px-4 py-3 font-mono text-xs leading-[1.7] text-term-fg [overflow-anchor:none]",
         wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
         className,
       )}

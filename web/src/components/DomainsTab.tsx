@@ -1,11 +1,20 @@
 import { useId, useState } from "react";
 import { useCan } from "../api/auth";
 import { useServices } from "../api/deployments";
-import { useAddDomain, useDomains, useProxyStatus, useRemoveDomain, type Domain } from "../api/domains";
+import {
+  useAddDomain,
+  useCheckDomains,
+  useDomains,
+  useProxyStatus,
+  useRemoveDomain,
+  type CheckResult,
+  type Domain,
+  type DomainCheck,
+} from "../api/domains";
 import { Button, IconButton } from "../ui/Button";
 import { Card, CardHeader } from "../ui/Card";
 import { Input, Field } from "../ui/Field";
-import { StatusPill, type Tone } from "../ui/Badge";
+import { StatusDot, StatusPill, type Tone } from "../ui/Badge";
 import { Callout, FormError } from "../ui/Page";
 import { Icon } from "../ui/Icon";
 import { Skeleton } from "../ui/Skeleton";
@@ -18,21 +27,67 @@ const statusStyle: Record<Domain["status"], { label: string; tone: Tone }> = {
   proxy_unavailable: { label: "Proxy unavailable", tone: "err" },
 };
 
+const checkTone: Record<CheckResult, Tone> = { ok: "ok", unknown: "idle", warn: "warn", fail: "err" };
+const checkLabel: Record<CheckResult, string> = { ok: "Passed", unknown: "Cannot tell", warn: "Warning", fail: "Failed" };
+const checkName: Record<DomainCheck["checks"][number]["name"], string> = {
+  dns: "DNS",
+  ports: "Ports 80 and 443",
+  certificate: "Certificate",
+  route: "Caddy route",
+  container: "Container",
+};
+
+function CheckResults({ results }: { results: DomainCheck[] }) {
+  return (
+    <div className="divide-y divide-hairline">
+      {results.map((r) => (
+        <section key={r.hostname} className="px-5 py-4" aria-label={`Checks for ${r.hostname}`}>
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <h4 className="text-sm font-semibold text-fg">{r.hostname}</h4>
+            <StatusPill tone={checkTone[r.result]}>{checkLabel[r.result]}</StatusPill>
+          </div>
+          <ul className="space-y-2">
+            {r.checks.map((c) => (
+              <li key={c.name} className="grid grid-cols-[auto_1fr] items-start gap-x-2.5 text-sm sm:grid-cols-[auto_9rem_1fr]">
+                <StatusDot tone={checkTone[c.result]} className="mt-1.5" />
+                <span className="font-medium text-fg2">{checkName[c.name]}</span>
+                <span className="col-start-2 min-w-0 break-words text-fg3 [overflow-wrap:anywhere] sm:col-start-3">
+                  <span className="sr-only">{checkLabel[c.result]}: </span>
+                  {c.detail}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
 export default function DomainsTab({ project }: { project: string }) {
   const domains = useDomains(project);
   const proxy = useProxyStatus();
   const services = useServices(project);
   const add = useAddDomain(project);
   const remove = useRemoveDomain(project);
+  const check = useCheckDomains(project);
   const can = useCan();
   const confirm = useConfirm();
   const toast = useToast();
   const listId = useId();
 
   const [hostname, setHostname] = useState("");
-  const [service, setService] = useState("web");
-  const [port, setPort] = useState("3000");
-  const names = Array.from(new Set(services.data?.services.map((s) => s.service) ?? []));
+  // null means not edited: the field follows compose.yaml until the person
+  // types, so a project whose app listens on 8080 is not offered web:3000.
+  const [service, setService] = useState<string | null>(null);
+  const [port, setPort] = useState<string | null>(null);
+  const portsId = useId();
+  const list = services.data?.services ?? [];
+  const names = Array.from(new Set(list.map((s) => s.service)));
+  const portsOf = (name: string) => list.find((s) => s.service === name)?.container_ports ?? [];
+  const serviceValue = service ?? list.find((s) => s.container_ports?.length)?.service ?? names[0] ?? "web";
+  const ports = portsOf(serviceValue);
+  const portValue = port ?? (ports[0] ? String(ports[0]) : "");
 
   const doRemove = async (hostname: string) => {
     const ok = await confirm({
@@ -66,7 +121,7 @@ export default function DomainsTab({ project }: { project: string }) {
             onSubmit={(e) => {
               e.preventDefault();
               add.mutate(
-                { hostname, service, container_port: parseInt(port, 10) },
+                { hostname, service: serviceValue, container_port: parseInt(portValue, 10) },
                 {
                   onSuccess: () => {
                     toast.ok(`Added ${hostname}`, "HTTPS is issued on the first request once DNS resolves here.");
@@ -90,8 +145,11 @@ export default function DomainsTab({ project }: { project: string }) {
               <Input
                 required
                 list={listId}
-                value={service}
-                onChange={(e) => setService(e.target.value)}
+                value={serviceValue}
+                onChange={(e) => {
+                  setService(e.target.value);
+                  setPort(null);
+                }}
                 spellCheck={false}
                 className="font-mono"
               />
@@ -107,10 +165,16 @@ export default function DomainsTab({ project }: { project: string }) {
                 type="number"
                 min={1}
                 max={65535}
-                value={port}
+                list={portsId}
+                value={portValue}
                 onChange={(e) => setPort(e.target.value)}
                 className="font-mono"
               />
+              <datalist id={portsId}>
+                {ports.map((n) => (
+                  <option key={n} value={n} />
+                ))}
+              </datalist>
             </Field>
             <Button type="submit" variant="primary" icon="plus" loading={add.isPending}>
               Add domain
@@ -123,7 +187,17 @@ export default function DomainsTab({ project }: { project: string }) {
       )}
 
       <Card className="overflow-hidden">
-        <CardHeader title="Domains" description="Routed by Caddy to a service and port inside this project." />
+        <CardHeader
+          title="Domains"
+          description="Routed by Caddy to a service and port inside this project."
+          actions={
+            domains.data && domains.data.length > 0 ? (
+              <Button icon="shield" loading={check.isPending} onClick={() => check.mutate()}>
+                Check domains
+              </Button>
+            ) : undefined
+          }
+        />
         {domains.isLoading ? (
           <div className="p-5">
             <Skeleton className="h-5 w-1/2" />
@@ -184,6 +258,22 @@ export default function DomainsTab({ project }: { project: string }) {
           <p className="px-5 py-8 text-center text-sm text-fg3">No domains yet. The project is reachable only inside Docker's network.</p>
         )}
       </Card>
+
+      {(check.data || check.error) && (
+        <Card className="overflow-hidden">
+          <CardHeader
+            title="Domain check"
+            description="Run from this server: DNS, Caddy's listeners, the certificate it serves, the route and the container. A firewall in front of the server is not tested."
+          />
+          {check.error ? (
+            <div className="px-5 py-4">
+              <FormError error={check.error} fallback="The check did not run" />
+            </div>
+          ) : (
+            check.data && <CheckResults results={check.data} />
+          )}
+        </Card>
+      )}
     </div>
   );
 }

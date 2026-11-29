@@ -20,8 +20,7 @@ container restarts with a new address. The tab shows where each domain stands:
   nothing to route to. Deploy the project.
 - **Proxy unavailable**: Windlass cannot reach Caddy's admin API.
 
-Active means routed, not certified. Windlass does not check DNS or the certificate.
-Caddy requests the certificate, from Let's Encrypt by default, and it usually arrives
+Active means routed, not certified. Caddy requests the certificate, from Let's Encrypt by default, and it usually arrives
 within seconds of the route being written. Plain HTTP requests to the hostname are
 redirected to HTTPS.
 
@@ -30,6 +29,36 @@ so a hostname that does not resolve, or resolves elsewhere, cannot be issued a
 certificate. When an Active domain has no certificate, check the A record first, then
 Caddy's log, as [Troubleshooting](./troubleshooting.md#a-domain-has-no-certificate)
 describes.
+
+## Checking a domain
+
+**Check domains** on the Domains tab runs five checks for each domain and gives each a
+result of passed, warning, failed or cannot tell, with the reason:
+
+| Check | What it looks at |
+| --- | --- |
+| DNS | The A and AAAA answers, against this server's own addresses |
+| Ports 80 and 443 | Whether Caddy accepts connections on both |
+| Certificate | The certificate Caddy serves for the hostname: issuer, whether browsers trust it, expiry |
+| Caddy route | Whether Caddy holds the route |
+| Container | Whether the service has a running container |
+
+Every check runs from the server itself. It proves Caddy is listening, not that a
+firewall or cloud security group in front of the server lets visitors in, and nothing
+outside the server sees your hostnames.
+
+Two DNS answers cannot be judged from the server, so they read as cannot tell rather than
+failed. A record proxied by Cloudflare (an orange cloud) answers with Cloudflare's
+addresses, so check the record in Cloudflare. A server behind NAT, as on most clouds that
+give the machine a private address, cannot read its own public address, so check the
+record matches the one your provider shows.
+
+A certificate under 14 days from expiry is a warning: Caddy renews at 30 days left, so
+renewal is failing. Needs you on the overview also lists any project with a domain whose
+DNS has no record or points at another server, checked every 10 minutes.
+
+The same check is `GET /api/v1/projects/{name}/domains/check` and the MCP tool
+`check_domains`; a read-only token can run both.
 
 ## What Windlass touches, and what it does not
 
@@ -58,7 +87,13 @@ includes a user-owned route and asserts it survives.
 
 The panel starts on port 8080. Under **Settings, General, Panel domain** you can give it a
 hostname, and Windlass adds `windlass_panel_route` so the panel is served over HTTPS on
-that name.
+that name. From v0.61 plain HTTP requests to the panel's hostname are redirected to HTTPS,
+as they are for a project's domain.
+
+The panel and a project cannot share a hostname. Adding the panel's hostname to a project
+is refused, and so is giving the panel a hostname a project already routes. Whichever
+route Caddy tried first would answer, and a project's container on the panel's hostname
+would receive the panel's sign-ins and session cookies.
 
 Do this before exposing the panel to the internet. A control plane on plain HTTP over the
 public network is worth avoiding even behind a password.
@@ -77,10 +112,15 @@ Windlass checks every 30 seconds that its routes are still there, and puts them 
 they are not, so an outage from a reload lasts about half a minute. Restarting Windlass
 restores them at once.
 
+On a server where the installer set up Caddy, it also makes Caddy resume the routes it had,
+so a restart keeps every domain serving and a reload does nothing. See
+[Caddy restarts and reboots](./install.md#caddy-restarts-and-reboots).
+
 ## If Windlass stops
 
 Caddy keeps serving every route it already has, including yours. Certificates continue to
 renew, because Caddy renews them, not Windlass. What stops is the ability to add or change
 routes from the panel until it is running again, and the restore after a Caddy reload: if
 Caddy reloads or restarts while Windlass is stopped, application domains and the panel's
-hostname stay down until Windlass starts.
+hostname stay down until Windlass starts, unless Caddy resumes its routes (the installer's
+default, see above).

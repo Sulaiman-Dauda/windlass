@@ -3,6 +3,7 @@ package local
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,54 @@ type caddyHandle struct {
 	StatusCode int                 `json:"status_code,omitempty"` // static_response
 	Headers    map[string][]string `json:"headers,omitempty"`     // static_response
 	Response   *caddyHeaderOps     `json:"response,omitempty"`    // headers
+	Providers  *caddyAuthProviders `json:"providers,omitempty"`   // authentication
+}
+
+type caddyAuthProviders struct {
+	HTTPBasic *caddyHTTPBasic `json:"http_basic,omitempty"`
+}
+
+type caddyHTTPBasic struct {
+	Hash     caddyHashAlgo      `json:"hash"`
+	Accounts []caddyAuthAccount `json:"accounts"`
+	Realm    string             `json:"realm,omitempty"`
+	// HashCache keeps checked passwords in memory, so bcrypt runs once per
+	// visitor and not on every request. Present and empty turns it on.
+	HashCache *struct{} `json:"hash_cache,omitempty"`
+}
+
+type caddyHashAlgo struct {
+	Algorithm string `json:"algorithm"`
+}
+
+type caddyAuthAccount struct {
+	Username string `json:"username"`
+	// Password is the bcrypt hash, base64-encoded as Caddy's JSON wants it.
+	Password string `json:"password"`
+}
+
+// authHandle renders a basic auth handler for one account.
+func authHandle(a agent.RouteAuth) caddyHandle {
+	return caddyHandle{Handler: "authentication", Providers: &caddyAuthProviders{HTTPBasic: &caddyHTTPBasic{
+		Hash:      caddyHashAlgo{Algorithm: "bcrypt"},
+		Accounts:  []caddyAuthAccount{{Username: a.User, Password: base64.StdEncoding.EncodeToString([]byte(a.Hash))}},
+		Realm:     "Staging",
+		HashCache: &struct{}{},
+	}}}
+}
+
+// readAuth is authHandle's inverse, for CurrentRoutes.
+func readAuth(h caddyHandle) *agent.RouteAuth {
+	if h.Handler != "authentication" || h.Providers == nil || h.Providers.HTTPBasic == nil ||
+		len(h.Providers.HTTPBasic.Accounts) == 0 {
+		return nil
+	}
+	acct := h.Providers.HTTPBasic.Accounts[0]
+	hash, err := base64.StdEncoding.DecodeString(acct.Password)
+	if err != nil {
+		hash = []byte(acct.Password)
+	}
+	return &agent.RouteAuth{User: acct.Username, Hash: string(hash)}
 }
 
 type caddyHeaderOps struct {
@@ -103,6 +152,10 @@ func buildRoutesObject(routes []agent.Route) caddyRoute {
 
 	for _, r := range routes {
 		var handle []caddyHandle
+		if r.BasicAuth != nil {
+			// First, so nothing reaches the application without the password.
+			handle = append(handle, authHandle(*r.BasicAuth))
+		}
 		if r.NoIndex {
 			// The headers handler sets the header before proxying, so it is on
 			// every response, the application's errors included.
@@ -123,6 +176,34 @@ func buildRoutesObject(routes []agent.Route) caddyRoute {
 	return caddyRoute{
 		ID:     routesID,
 		Handle: []caddyHandle{{Handler: "subroute", Routes: inner}},
+	}
+}
+
+// buildPanelRoute renders the panel's route: plain HTTP for the hostname is
+// sent to HTTPS, and everything else goes to the panel. Without the redirect
+// the panel answers on port 80, where a sign-in travels in the clear and the
+// session cookie is set without Secure. Pure, so it is tested without Caddy.
+func buildPanelRoute(hostname, upstream string) caddyRoute {
+	return caddyRoute{
+		ID:    panelRouteID,
+		Match: []caddyMatch{{Host: []string{hostname}}},
+		Handle: []caddyHandle{{Handler: "subroute", Routes: []caddyRoute{
+			{
+				Match: []caddyMatch{{Protocol: "http"}},
+				Handle: []caddyHandle{{
+					Handler:    "static_response",
+					StatusCode: 308,
+					Headers:    map[string][]string{"Location": {"https://{http.request.host}{http.request.uri}"}},
+				}},
+				Terminal: true,
+			},
+			{
+				Handle: []caddyHandle{{Handler: "reverse_proxy",
+					Upstreams: []caddyUpstream{{Dial: upstream}}}},
+				Terminal: true,
+			},
+		}}},
+		Terminal: true,
 	}
 }
 
@@ -212,13 +293,7 @@ func (p proxyLocal) ApplyPanelDomain(ctx context.Context, hostname string) error
 		return fmt.Errorf("remove panel domain: %s: %s", resp.Status, msg)
 	}
 
-	obj := caddyRoute{
-		ID:    panelRouteID,
-		Match: []caddyMatch{{Host: []string{hostname}}},
-		Handle: []caddyHandle{{Handler: "reverse_proxy",
-			Upstreams: []caddyUpstream{{Dial: p.l.cfg.PanelUpstream}}}},
-		Terminal: true,
-	}
+	obj := buildPanelRoute(hostname, p.l.cfg.PanelUpstream)
 	resp, err := p.do(ctx, http.MethodPatch, "/id/"+panelRouteID, obj)
 	if err != nil {
 		return fmt.Errorf("configure panel domain: %w", err)
@@ -549,6 +624,9 @@ func (p proxyLocal) CurrentRoutes(ctx context.Context) ([]agent.Route, error) {
 				}
 				if ih.Handler == "headers" && ih.Response != nil && len(ih.Response.Set["X-Robots-Tag"]) > 0 {
 					route.NoIndex = true
+				}
+				if a := readAuth(ih); a != nil {
+					route.BasicAuth = a
 				}
 			}
 			out = append(out, route)

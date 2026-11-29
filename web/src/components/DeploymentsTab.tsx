@@ -1,20 +1,23 @@
-import type { ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useCan } from "../api/auth";
 import { useProject } from "../api/projects";
 import { useStagingStatus } from "../api/staging";
 import { usePromoteAction } from "./StagingCard";
 import {
-  PIPELINE,
   useDeploymentEvents,
   paneTick,
   useDeployments,
   useRollback,
+  useWaitingDeploy,
+  useCancelWaiting,
+  useTagSuggestion,
   deploymentTone,
   isActive,
+  stageLabel,
   stageStates,
   type Deployment,
-  type StageState,
+  type DeployEvent,
+  type WaitingDeploy,
 } from "../api/deployments";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
@@ -29,6 +32,7 @@ import { useToast, errorText } from "../ui/Toast";
 import { cn } from "../ui/cn";
 import { elapsed, formatClock, formatDateTime, formatDuration, timeAgo } from "../ui/format";
 import { TermPane } from "./TermPane";
+import { Steps } from "./Steps";
 
 export default function DeploymentsTab({ project }: { project: string }) {
   const deployments = useDeployments(project);
@@ -36,6 +40,8 @@ export default function DeploymentsTab({ project }: { project: string }) {
   const list = deployments.data ?? [];
   const requested = Number(params.get("d"));
   const selected = list.find((d) => d.number === requested) ?? list[0];
+  const running = list.some((d) => isActive(d.status));
+  const waiting = useWaitingDeploy(project, running).data;
 
   // Keep the selection in the URL so a deployment's log can be linked to.
   const select = (n: number) => setParams({ d: String(n) }, { replace: true });
@@ -59,7 +65,8 @@ export default function DeploymentsTab({ project }: { project: string }) {
         <div className="border-b border-hairline px-4 py-3">
           <h3 className="text-sm font-semibold text-fg">History</h3>
         </div>
-        <ul className="max-h-[70vh] divide-y divide-hairline overflow-y-auto">
+        <ul className="max-h-[70vh] divide-y divide-hairline overflow-y-auto [scrollbar-gutter:stable]">
+          {waiting && <WaitingRow project={project} w={waiting} after={list[0]?.number} />}
           {list.map((d) => (
             <li key={d.id}>
               <button
@@ -119,6 +126,46 @@ function doneStyle(message: string): string {
   return "text-term-dim font-medium";
 }
 
+// WaitingRow is a deploy held until the running one finishes. It has no
+// number yet, so it is not selectable.
+function WaitingRow({ project, w, after }: { project: string; w: WaitingDeploy; after?: number }) {
+  const cancel = useCancelWaiting(project);
+  const can = useCan();
+  const toast = useToast();
+  return (
+    <li className="px-4 py-2.5">
+      <div className="flex items-center gap-2">
+        <StatusDot tone="idle" />
+        <span className="text-sm font-semibold text-fg">Waiting</span>
+        <span className="ml-auto text-xs text-fg3">{timeAgo(w.queued_at)}</span>
+      </div>
+      <div className="mt-0.5 flex items-center gap-1.5 pl-5 text-xs text-fg3">
+        <span className="truncate">
+          {w.trigger}
+          {w.requests > 1 && ` · ${w.requests} requests`} · starts after {after ? `#${after}` : "the running deploy"}
+        </span>
+        {can("member") && (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="ml-auto"
+            loading={cancel.isPending}
+            title="Drops this deploy. The running deployment carries on."
+            onClick={() =>
+              cancel.mutate(undefined, {
+                onSuccess: () => toast.info("Waiting deploy cancelled"),
+                onError: (e) => toast.err("Could not cancel the waiting deploy", errorText(e)),
+              })
+            }
+          >
+            Cancel
+          </Button>
+        )}
+      </div>
+    </li>
+  );
+}
+
 function DeploymentDetail({ project, d, latest }: { project: string; d: Deployment; latest: number }) {
   const { eventLog } = useDeploymentEvents(project, d.number);
   const rollback = useRollback(project);
@@ -126,7 +173,7 @@ function DeploymentDetail({ project, d, latest }: { project: string; d: Deployme
   const confirm = useConfirm();
   const toast = useToast();
   const [, setParams] = useSearchParams();
-  const stages = stageStates(eventLog, d.status);
+  const stages = stageStates(eventLog, d.status, d.failed_step);
   const active = isActive(d.status);
   const canRollBack = can("member") && d.status === "succeeded" && d.number !== latest;
   const p = useProject(project).data;
@@ -208,25 +255,31 @@ function DeploymentDetail({ project, d, latest }: { project: string; d: Deployme
         </div>
       </div>
 
-      <ol className="flex items-center gap-1 overflow-x-auto border-b border-hairline bg-surface2 px-5 py-2.5 [scrollbar-width:none]">
-        {PIPELINE.map((s, i) => (
-          <li key={s.key} className="flex flex-none items-center gap-1">
-            <Stage state={stages[s.key]} label={s.label} />
-            {i < PIPELINE.length - 1 && <span aria-hidden="true" className="mx-1.5 h-px w-5 bg-edge" />}
-          </li>
-        ))}
-      </ol>
+      <div className="border-b border-hairline bg-surface2 px-5 py-3">
+        <Steps states={stages} />
+      </div>
 
       {d.status === "failed" && d.error && (
-        <Callout tone="err" title="Deployment failed" className="mx-5 mt-4">
-          <span className="break-words font-mono text-xs">{d.error}</span>
+        <Callout tone="err" title={failureTitle(d)} className="mx-5 mt-4">
+          <span className="block break-words font-mono text-xs">{d.error_line || d.error}</span>
+          {d.error_line && d.error_line !== d.error && (
+            <span className="mt-1.5 block break-words font-mono text-xs text-fg2">{d.error}</span>
+          )}
+          <TagHint project={project} d={d} />
         </Callout>
       )}
 
-      <TermPane tick={paneTick(eventLog)} className={cn("max-h-[62vh] min-h-[320px]", d.status === "failed" && d.error && "mt-4")}>
+      <TermPane tick={paneTick(eventLog)} className={cn(d.status === "failed" && d.error ? "mt-4 h-[max(320px,calc(100dvh-31rem))]" : "h-[max(320px,calc(100dvh-25rem))]")}>
         {eventLog.map((ev) => (
-          <div key={ev.seq} className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4">
-            <span className="select-none text-term-dim">{formatClock(ev.ts)}</span>
+          <div
+            key={ev.seq}
+            className={cn(
+              "grid grid-cols-[auto_minmax(0,1fr)] gap-x-4",
+              failingLine(ev) &&
+                "-mx-4 bg-[color-mix(in_oklch,var(--term-err)_11%,transparent)] px-4 shadow-[inset_2px_0_0_var(--term-err)]",
+            )}
+          >
+            <span className={cn("select-none", failingLine(ev) ? "text-term-err" : "text-term-dim")}>{formatClock(ev.ts)}</span>
             <span className={ev.type === "done" ? doneStyle(ev.message) : (lineStyle[ev.type] ?? "")}>{ev.message}</span>
           </div>
         ))}
@@ -238,28 +291,51 @@ function DeploymentDetail({ project, d, latest }: { project: string; d: Deployme
   );
 }
 
-const stageIcon: Record<StageState, { className: string; node: ReactNode }> = {
-  done: { className: "bg-ok-soft text-ok", node: <Icon name="check" size={12} /> },
-  active: { className: "bg-accent-soft text-accent", node: <Spinner size={10} /> },
-  failed: { className: "bg-err-soft text-err", node: <Icon name="x" size={11} /> },
-  skipped: { className: "border border-dashed border-edge text-fg3", node: <Icon name="minus" size={11} /> },
-  pending: { className: "border border-edge text-fg3", node: null },
-};
-
-function Stage({ state, label }: { state: StageState; label: string }) {
-  const s = stageIcon[state];
+// TagHint offers the nearest existing tags when the deploy failed on an
+// image tag Docker Hub does not have. The fix stays in compose.yaml: the
+// panel shows the tags, the user edits the file.
+function TagHint({ project, d }: { project: string; d: Deployment }) {
+  const sug = useTagSuggestion(project, d);
+  if (!sug.data?.length) return null;
   return (
-    <span className="inline-flex items-center gap-1.5" title={`${label}: ${state}`}>
-      <span className={cn("grid h-[18px] w-[18px] place-items-center rounded-full", s.className)}>{s.node}</span>
-      <span
-        className={cn(
-          "text-xs font-semibold",
-          state === "active" ? "text-accent" : state === "failed" ? "text-err" : state === "done" ? "text-fg" : "text-fg3",
-          state === "skipped" && "line-through decoration-fg3/50",
-        )}
-      >
-        {label}
-      </span>
-    </span>
+    <div className="mt-3 space-y-3 border-t border-hairline pt-3 text-sm text-fg">
+      {sug.data.map(({ image, tag, tags }) => {
+        const name = image.slice(0, image.length - tag.length - 1);
+        return tags.length === 0 ? (
+          <p key={image}>
+            Docker Hub has no tag <code className="font-mono text-xs">{tag}</code> for {name}, and none close to it.
+          </p>
+        ) : (
+          <div key={image}>
+            <p>
+              Docker Hub has no tag <code className="font-mono text-xs">{tag}</code> for {name}. The nearest{" "}
+              {tags.length === 1 ? "tag is" : "tags are"}:
+            </p>
+            <ul className="mt-2 flex flex-wrap gap-1.5">
+              {tags.map((t) => (
+                <li key={t} className="inline-flex items-center gap-0.5 rounded-control border border-hairline bg-surface pl-2 font-mono text-xs">
+                  {t}
+                  <CopyButton value={`${name}:${t}`} label={`Copy ${name}:${t}`} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+      <p className="text-xs text-fg2">Change the image in compose.yaml, then deploy again.</p>
+    </div>
   );
+}
+
+// failureTitle names the step a deployment failed in and the exit code,
+// when they were recorded.
+function failureTitle(d: Deployment): string {
+  let title = d.failed_step ? `Failed at ${stageLabel(d.failed_step)}` : "Deployment failed";
+  if (d.exit_code !== undefined) title += `, exit code ${d.exit_code}`;
+  return title;
+}
+
+/** The lines that say what broke: the error and the closing "failed". Tinted so the eye lands there. */
+function failingLine(ev: DeployEvent): boolean {
+  return ev.type === "error" || (ev.type === "done" && ev.message === "failed");
 }

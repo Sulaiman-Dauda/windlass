@@ -46,10 +46,28 @@ export function useCreateProject() {
   });
 }
 
+// A stack on the server that Compose knows under another project name.
+// Deploying the directory would start a second copy with empty volumes.
+export interface AdoptionConflict {
+  project: string;
+  running_as: string;
+  working_dir: string;
+  containers: string[];
+  new_volumes?: string[];
+  message: string;
+}
+
+export interface ScanResult {
+  count: number;
+  // Directories with a Compose file that were not picked up, and why.
+  skipped: { name: string; reason: string }[];
+  conflicts: AdoptionConflict[];
+}
+
 export function useScanProjects() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api<{ count: number }>("/projects/scan", { method: "POST" }),
+    mutationFn: () => api<ScanResult>("/projects/scan", { method: "POST" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["projects"] }),
   });
 }
@@ -132,4 +150,35 @@ export function withStagingNested(projects: Project[]): Project[] {
     if (p.staging_of && names.has(p.staging_of)) byLive.set(p.staging_of, [...(byLive.get(p.staging_of) ?? []), p]);
   }
   return projects.flatMap((p) => (p.staging_of && names.has(p.staging_of) ? [] : [p, ...(byLive.get(p.name) ?? [])]));
+}
+
+export interface ServiceDrift {
+  service: string;
+  container?: string;
+  config_changed: boolean;
+  image_changed: boolean;
+  missing?: boolean;
+  orphan?: boolean;
+}
+
+export interface ProjectDrift {
+  project: string;
+  checked_at: string;
+  drifted: boolean;
+  extra_files?: string[];
+  services: ServiceDrift[];
+}
+
+/**
+ * Which containers no longer match the project's files or local images.
+ * Each read runs two Compose commands on the server, so it polls slowly.
+ */
+export function useProjectDrift(name: string) {
+  return useQuery<ProjectDrift>({
+    queryKey: ["projects", name, "drift"],
+    queryFn: () => api<ProjectDrift>(`/projects/${name}/drift`),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    retry: false,
+  });
 }

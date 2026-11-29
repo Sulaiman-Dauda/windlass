@@ -61,11 +61,16 @@ func cleanProject(o object) object {
 	return o
 }
 
-// scrubError scrubs the error text of a deployment or backup, which is
+// errorFields are the free-text fields of a deployment or backup, which are
 // Compose or dump-tool output and can quote a value.
+var errorFields = []string{"error", "error_line", "db_dump_error"}
+
+// scrubError scrubs the error text of a deployment or backup.
 func scrubError(o object, sc *scrubber) object {
-	if msg := stringField(o, "error"); msg != "" {
-		setString(o, "error", sc.scrub(msg))
+	for _, field := range errorFields {
+		if msg := stringField(o, field); msg != "" {
+			setString(o, field, sc.scrub(msg))
+		}
 	}
 	return o
 }
@@ -150,6 +155,18 @@ func getProject(t *toolCtx) (any, error) {
 	} else {
 		out["last_deployment"] = nil
 	}
+	raw, err = t.getJSON(projectPath(name, "deployments", "waiting"), nil)
+	if err != nil {
+		return nil, err
+	}
+	var queue struct {
+		Waiting json.RawMessage `json:"waiting"`
+	}
+	if err := json.Unmarshal(raw, &queue); err != nil {
+		return nil, fmt.Errorf("unexpected answer from Windlass: %v", err)
+	}
+	// waiting is null when no deploy waits.
+	out["waiting_deploy"] = queue.Waiting
 	return out, nil
 }
 
@@ -375,4 +392,21 @@ func listBackups(t *toolCtx) (any, error) {
 	return map[string]any{
 		"project": name, "backups": list, "total": total, "truncated": truncated, "schedule": schedule,
 	}, nil
+}
+
+func checkDomains(t *toolCtx) (any, error) {
+	name := t.str("project")
+	var q url.Values
+	if h := t.str("hostname"); h != "" {
+		q = url.Values{"hostname": {h}}
+	}
+	raw, err := t.getJSON(projectPath(name, "domains", "check"), q)
+	if err != nil {
+		return nil, err
+	}
+	list, err := decodeList(raw)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"project": name, "domains": list}, nil
 }

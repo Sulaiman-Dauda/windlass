@@ -16,7 +16,9 @@ The installer:
 3. installs Caddy, from Caddy's own repository on apt and dnf or Alpine's on apk, unless `--no-caddy` is supplied or
    Caddy is already there. On a fresh Caddy install it replaces the packaged welcome
    Caddyfile with one that only enables the admin API on `127.0.0.1:2019`, keeping the
-   original as `/etc/caddy/Caddyfile.default.bak`. An existing Caddy is left as it is;
+   original as `/etc/caddy/Caddyfile.default.bak`, and makes Caddy resume its routes after
+   a restart (see [Caddy restarts and reboots](#caddy-restarts-and-reboots)). An existing
+   Caddy with its own Caddyfile is left as it is;
 4. downloads the Windlass binary, checks it against the release's `checksums.txt`, and
    installs it;
 5. creates the `windlass` system user and `/var/lib/windlass/{projects,data,backups}`;
@@ -32,8 +34,9 @@ up front when piping:
 curl -fsSL https://get.windlass.run | sudo sh -s -- --yes
 ```
 
-Supported flags are `--yes`, `--version v0.60` (any release tag), `--no-caddy`, `--no-docker`, and
-`--binary PATH` (local/CI installation).
+Supported flags are `--yes`, `--version v0.61` (any release tag), `--no-caddy`, `--no-docker`,
+`--binary PATH` (local/CI installation), and `--caddy-resume`, which does only the Caddy resume
+step and exits.
 
 ## Verifying what you are about to run
 
@@ -55,7 +58,7 @@ release, where a release write cannot reach it.
 To check a binary before installing it:
 
 ```sh
-gh release download v0.60 --repo Sulaiman-Dauda/windlass --pattern 'windlass-linux-amd64'
+gh release download v0.61 --repo Sulaiman-Dauda/windlass --pattern 'windlass-linux-amd64'
 gh attestation verify windlass-linux-amd64 --repo Sulaiman-Dauda/windlass
 ```
 
@@ -81,6 +84,9 @@ sudo journalctl -u windlass | grep setup_token
 ```
 
 Open `http://<server-ip>:8080` temporarily, or use an SSH tunnel when port 8080 is firewalled.
+The setup page's **Check this server** button, with the token, reads Docker, Compose,
+Caddy, ports 80 and 443 and free disk before you claim the instance, and changes nothing.
+After claiming, the same checks are `GET /api/v1/system/preflight` for an admin.
 After signing in:
 
 1. create a DNS A/AAAA record such as `windlass.example.com` pointing at the server;
@@ -91,6 +97,57 @@ Windlass creates the targeted Caddy object `windlass_panel_route` and adds the h
 Caddy certificate automation. It does not modify the Caddyfile or unrelated routes. Removing
 the setting deletes only that route. DNS must already resolve to the server and ports 80/443
 must reach Caddy.
+
+### Caddy restarts and reboots
+
+Windlass adds its routes through the Caddy admin API. Caddy saves every change to its autosave
+file, but by default it starts from `/etc/caddy/Caddyfile`, so a Caddy restart drops every
+route until Windlass puts them back. When the Caddyfile is the admin-only one the installer
+wrote, the installer adds a systemd drop-in, `/etc/systemd/system/caddy.service.d/windlass-resume.conf`,
+that starts Caddy with `--resume` and makes `systemctl reload caddy` do nothing.
+
+- **Caddy restarts on its own:** every domain keeps serving, with or without Windlass running.
+- **The server reboots:** Caddy starts from the routes it had, but Docker can give containers
+  new addresses, so a domain can fail or answer from the wrong container until Windlass starts
+  and syncs its routes, normally within seconds of boot.
+
+Servers installed before v0.63 that update from the panel never rerun the installer. Needs you
+shows "A Caddy restart takes your domains offline" with the command to run once:
+
+```sh
+curl -fsSL https://get.windlass.run | sudo sh -s -- --caddy-resume
+```
+
+A Caddy with its own Caddyfile is left alone, because resuming would ignore later edits to that
+file. Windlass still puts its routes back as soon as it sees them gone. The same holds the
+other way: while the drop-in exists, Caddy ignores edits to the Caddyfile, and if the file
+stops being the admin-only one, Needs you says so with the undo command. To undo the drop-in:
+
+```sh
+sudo rm /etc/systemd/system/caddy.service.d/windlass-resume.conf
+sudo systemctl daemon-reload
+sudo systemctl restart caddy
+```
+
+### Firewalls
+
+The installer never changes a firewall. When it finds `ufw` or `firewalld` active, it says
+which ports look closed. If 8080 is closed it prints an SSH tunnel in place of the address:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 <user>@<server-ip>   # then open http://localhost:8080
+```
+
+Domains and HTTPS need ports 80 and 443 open. Some images, such as Vultr's Ubuntu, ship with
+`ufw` active and only port 22 open. To open both:
+
+```sh
+sudo ufw allow 80/tcp && sudo ufw allow 443/tcp   # ufw
+sudo firewall-cmd --permanent --add-service=http --add-service=https && sudo firewall-cmd --reload   # firewalld
+```
+
+A cloud provider's own firewall (security groups, Vultr or Hetzner firewalls) cannot be seen
+from the server, so the installer cannot warn about it. Open 80 and 443 there too.
 
 After the HTTPS hostname works, firewall public port 8080 or add a systemd override setting
 `WINDLASS_ADDR=127.0.0.1:8080` and restart Windlass.
@@ -108,7 +165,7 @@ After the HTTPS hostname works, firewall public port 8080 or add a systemd overr
 | `WINDLASS_TRUSTED_PROXIES` | Default `127.0.0.0/8,::1/128`. Proxy IPs/CIDRs allowed to supply the client address and `X-Forwarded-Proto`. |
 | `WINDLASS_NO_SELF_UPDATE` | Unset by default. Disable binary self-update when set. |
 | `WINDLASS_UPDATE_REPO` | Default `Sulaiman-Dauda/windlass`. Repository checked for releases. |
-| `WINDLASS_UPDATE_TOKEN` | Unset by default. GitHub token for a private update repository. From v0.62 the panel shows releases from one but refuses to install them. |
+| `WINDLASS_UPDATE_TOKEN` | Unset by default. GitHub token for a private update repository. From v0.65 the panel shows releases from one but refuses to install them. |
 | `DOCKER_HOST` | Defaults to the Docker client's default. The installer sets `tcp://127.0.0.1:2375` in systemd. |
 
 [Configuration](./configuration.md) explains each one.
@@ -178,6 +235,34 @@ update unless the SHA-256 matches and GitHub's build provenance for that binary 
 hook swaps it in, keeping the old one as `/usr/local/bin/windlass.previous`. Application
 containers are not restarted.
 
+The panel offers only a newer release: versions compare part by part as numbers, so v0.100
+follows v0.99, and a build without a release version (`dev`) is never offered one. The hook
+installs the new binary owned by root and removes the staged file, so the `windlass` user
+cannot rewrite the program it runs. The hook in installs before v0.63 moved the staged file
+as it was, which left the binary owned by `windlass`. Needs you shows that from the file's
+owner, with the command that fixes it: rerunning the installer
+(`curl -fsSL https://get.windlass.run | sudo sh`) reinstalls the latest release owned by root,
+writes the new hook, and removes the older `windlass.service.d/self-update.conf` drop-in if
+the server has one. It also makes an older `windlass.previous` root-owned, so a rollback
+never puts back a file the `windlass` user could have changed. Deployed apps keep running.
+
+The hook reads the staged file as the `windlass` user, so a link placed there cannot make
+root copy a file that user may not read. If the swap fails, for example on a full disk, the
+panel starts on its current binary and tries the swap again on the next start.
+
+A bare process that can write its own binary's directory replaces the file directly, so the
+binary stays owned by that user; Needs you reports it only for `/usr/local/bin/windlass`.
+
+To go back to the hook before v0.63, edit the `ExecStartPre=+` line in
+`/etc/systemd/system/windlass.service` to the earlier form and reload:
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl restart windlass
+```
+
+The earlier line was
+`if [ -x /var/lib/windlass/data/update/windlass.next ]; then cp -a /usr/local/bin/windlass /usr/local/bin/windlass.previous 2>/dev/null || true; mv -f /var/lib/windlass/data/update/windlass.next /usr/local/bin/windlass; fi`.
+
 Manual rollback:
 
 ```sh
@@ -194,7 +279,10 @@ sudo rm /usr/local/bin/windlass
 ```
 
 Do not delete `/var/lib/windlass/projects` if you want to retain stack files. Existing Docker
-containers keep running. Caddy's in-memory routes continue until Caddy reloads/restarts; make
-any route needed permanently without Windlass part of the administrator-owned Caddyfile.
+containers keep running. Caddy keeps serving the last routes Windlass applied; with the resume
+drop-in it keeps them across restarts too, but nothing updates them, so after a reboot a
+domain can point at an old container address. Make any route needed permanently without
+Windlass part of the administrator-owned Caddyfile, and remove the drop-in as shown in
+[Caddy restarts and reboots](#caddy-restarts-and-reboots).
 
 See [Life without the panel](life-without-the-panel.md).

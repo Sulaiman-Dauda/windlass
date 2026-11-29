@@ -45,9 +45,10 @@ container asking, where `127.0.0.1` is Windlass's own container.
 ## A domain has no certificate
 
 Nearly always DNS. Let's Encrypt validates by connecting to the hostname, so it must
-resolve to this server before a certificate can be issued. **Active** in the Domains tab
-means the route is in Caddy; Windlass does not check DNS or the certificate, so look in
-Caddy's log for the issuance error:
+resolve to this server before a certificate can be issued. Start with **Check domains** on
+the Domains tab ([Checking a domain](./domains-and-https.md#checking-a-domain)): it says
+what DNS answers, whether 80 and 443 are open and what certificate Caddy serves. Caddy's
+admin API does not give the issuance error, so for that look in Caddy's log:
 
 ```sh
 sudo journalctl -u caddy -n 100 --no-pager | grep -i -E "acme|certificate|tls"
@@ -92,6 +93,16 @@ boundary the proxy exists to keep.
 
 Use **Scan directory** on the Projects page. The SQLite index is rebuildable on purpose: it is derived
 from the filesystem, and the filesystem is authoritative.
+
+## A service with an env file never shows a config change
+
+From Compose v2.22.0 until v5.5.0, `docker compose config --hash` leaves `env_file` out
+while `up` includes it ([docker/compose#14001](https://github.com/docker/compose/issues/14001)),
+so the hash on such a container never matches the files. On those versions Windlass does
+not report a config change for a service with `env_file`, rather than show drift on every
+one of them. A new image, a missing container and a removed service are still reported.
+On Compose v2.22.0 to v2.34.x it cannot tell which services have an env file, so the false
+drift remains there. Compose v5.5.0 or later detects config changes for every service.
 
 ## Restoring after losing the database
 

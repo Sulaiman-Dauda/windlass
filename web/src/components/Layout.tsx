@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Link, NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useCan, useLogout, type User } from "../api/auth";
 import { useProjects, withStagingNested } from "../api/projects";
-import { useMetrics, useUpdateCheck } from "../api/system";
+import { useAttention, useMetrics, useUpdateCheck } from "../api/system";
 import { Wordmark } from "../ui/Logo";
 import { Icon, type IconName } from "../ui/Icon";
 import { IconButton } from "../ui/Button";
@@ -61,7 +61,7 @@ export default function Layout({ user }: { user: User }) {
         <main className="min-w-0 flex-1 lg:py-2 lg:pr-2">
           <div
             ref={scroller}
-            className="h-full overflow-y-auto bg-panel lg:rounded-xl2 lg:border lg:border-hairline lg:shadow-[var(--shadow-sm)]"
+            className="h-full overflow-y-auto bg-panel [scrollbar-gutter:stable] lg:rounded-xl2 lg:border lg:border-hairline lg:shadow-[var(--shadow-sm)]"
           >
             <Outlet />
           </div>
@@ -110,6 +110,12 @@ function Sidebar({ user, onSearch }: { user: User; onSearch: () => void }) {
   const update = useUpdateCheck(user.role === "admin");
   const list = projects.data ?? [];
   const shown = withStagingNested(list).slice(0, 12);
+  // The Needs you list already knows which projects' last deploy failed, so
+  // the sidebar flags them without a deployments query per project.
+  const attention = useAttention();
+  const failed = new Map(
+    (attention.data?.items ?? []).filter((i) => i.kind === "deploy_failed" && i.project).map((i) => [i.project!, i.title]),
+  );
 
   return (
     <div className="flex h-full flex-col px-3 pb-3 pt-4">
@@ -164,15 +170,20 @@ function Sidebar({ user, onSearch }: { user: User; onSearch: () => void }) {
             to="/projects?new=1"
             aria-label="New project"
             title="New project"
-            className="-mr-1 grid h-6 w-6 place-items-center rounded-[6px] text-fg3 transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] hover:text-fg"
+            className="-mr-1 grid h-6 w-6 place-items-center rounded-sm text-fg3 transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] hover:text-fg"
           >
             <Icon name="plus" size={15} />
           </Link>
         )}
       </div>
-      <div className="mt-1 min-h-0 flex-1 overflow-y-auto">
+      <div className="mt-1 min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
         {shown.map((p) => (
-          <ProjectLink key={p.name} name={p.name} nested={!!p.staging_of && list.some((x) => x.name === p.staging_of)} />
+          <ProjectLink
+            key={p.name}
+            name={p.name}
+            nested={!!p.staging_of && list.some((x) => x.name === p.staging_of)}
+            failed={failed.get(p.name)}
+          />
         ))}
         {list.length > shown.length && (
           <Link to="/projects" className="flex h-8 items-center px-2.5 text-xs font-medium text-fg3 hover:text-fg">
@@ -198,19 +209,28 @@ function Sidebar({ user, onSearch }: { user: User; onSearch: () => void }) {
   );
 }
 
-function ProjectLink({ name, nested }: { name: string; nested?: boolean }) {
+function ProjectLink({ name, nested, failed }: { name: string; nested?: boolean; failed?: string }) {
   const active = useMatch({ path: `/projects/${name}`, end: false });
   return (
     <Link
       to={`/projects/${name}`}
+      aria-current={active ? "page" : undefined}
       className={cn(
-        "flex h-8 items-center gap-2.5 rounded-control pr-2.5 text-sm transition-colors duration-150",
+        "flex h-8 items-center gap-2.5 rounded-control border pr-2.5 text-sm transition-colors duration-150",
         nested ? "pl-7" : "pl-2.5",
-        active ? "bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] font-semibold text-fg" : "font-medium text-fg2 hover:bg-[color-mix(in_oklab,var(--fg)_5%,transparent)] hover:text-fg",
+        active
+          ? "border-hairline bg-surface font-semibold text-fg shadow-[var(--shadow-xs)]"
+          : "border-transparent font-medium text-fg2 hover:bg-[color-mix(in_oklab,var(--fg)_5%,transparent)] hover:text-fg",
       )}
     >
       <Monogram name={name} />
       <span className="min-w-0 truncate">{name}</span>
+      {failed && (
+        <span className="ml-auto inline-flex flex-none items-center gap-1.5 text-xs font-medium text-err" title={failed}>
+          <StatusDot tone="err" />
+          Deploy failed
+        </span>
+      )}
     </Link>
   );
 }
@@ -222,9 +242,9 @@ export function Monogram({ name, size = "sm" }: { name: string; size?: "sm" | "m
       aria-hidden="true"
       className={cn(
         "grid flex-none place-items-center border border-accent-edge bg-accent-soft font-bold uppercase text-accent",
-        size === "sm" && "h-[18px] w-[18px] rounded-[5px] text-2xs",
-        size === "md" && "h-8 w-8 rounded-[8px] text-sm",
-        size === "lg" && "h-10 w-10 rounded-[10px] text-md",
+        size === "sm" && "h-[18px] w-[18px] rounded-sm text-2xs",
+        size === "md" && "h-8 w-8 rounded-control text-sm",
+        size === "lg" && "h-10 w-10 rounded-sm text-md",
       )}
     >
       {name.slice(0, 1)}
@@ -240,7 +260,7 @@ function InstanceCard() {
       to="/"
       className="mt-4 flex items-center gap-2.5 rounded-control border border-hairline bg-surface px-2.5 py-2 shadow-[var(--shadow-xs)] transition-colors hover:border-edge"
     >
-      <span className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-sunken text-fg2">
+      <span className="grid h-7 w-7 flex-none place-items-center rounded-sm bg-sunken text-fg2">
         <Icon name="server" size={15} />
       </span>
       <span className="min-w-0 flex-1">

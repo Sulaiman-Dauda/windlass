@@ -14,8 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
@@ -42,7 +46,12 @@ const (
 )
 
 // stepOrder drives resume: a reclaimed job re-executes from its checkpoint.
-var stepOrder = []string{stepPreparing, stepSyncing, stepPulling, stepBuilding, stepApplying, stepVerifying}
+//
+// Sync comes before Prepare because a Git project's compose file can name
+// files in the checkout (include: src/compose.yaml, build: ./src). Validated
+// first, a new project's compose fails on a src/ that has never been cloned,
+// and an existing one is checked against the previous commit's files.
+var stepOrder = []string{stepSyncing, stepPreparing, stepPulling, stepBuilding, stepApplying, stepVerifying}
 
 // rollbackSteps skip sync/pull/build: pulled images are pinned to recorded
 // digests, which compose up fetches again if they were pruned.
@@ -52,7 +61,7 @@ var rollbackSteps = []string{stepPreparing, stepApplying, stepVerifying}
 // service built on the server has no digest a registry can return, and its
 // old image is usually gone once a newer build replaced the tag, so building
 // the old commit is the only way to get its earlier code back.
-var rollbackGitSteps = []string{stepPreparing, stepSyncing, stepBuilding, stepApplying, stepVerifying}
+var rollbackGitSteps = []string{stepSyncing, stepPreparing, stepBuilding, stepApplying, stepVerifying}
 
 const rollbackFile = "compose.rollback.yaml"
 
@@ -92,10 +101,24 @@ type Service struct {
 	runner   *jobs.Runner
 	bus      *events.Bus
 	logger   *slog.Logger
+	// succeeded, when set, hears of each successful deployment once it is
+	// recorded. It must not block.
+	succeeded func(project string)
+
+	// queueMu guards waiting and serialises the active check with the
+	// creation of a deployment, so a waiting deploy cannot miss the end of
+	// the run it waits for.
+	queueMu sync.Mutex
+	waiting map[string]*Waiting
 }
 
+// OnSucceeded sets a hook told of each successful deployment, after any
+// promotion it starts has been queued. The disk clean-up uses it.
+func (s *Service) OnSucceeded(fn func(project string)) { s.succeeded = fn }
+
 func New(q *db.Queries, ag agent.Agent, proj *projects.Service, gitSvc *git.Service, reg *registries.Service, runner *jobs.Runner, bus *events.Bus, logger *slog.Logger) *Service {
-	s := &Service{q: q, agent: ag, projects: proj, git: gitSvc, registry: reg, runner: runner, bus: bus, logger: logger}
+	s := &Service{q: q, agent: ag, projects: proj, git: gitSvc, registry: reg, runner: runner, bus: bus, logger: logger,
+		waiting: map[string]*Waiting{}}
 	runner.Register(JobType, s.runJob)
 	return s
 }
@@ -103,6 +126,8 @@ func New(q *db.Queries, ag agent.Agent, proj *projects.Service, gitSvc *git.Serv
 // Deploy creates a deployment and enqueues its job. One active deployment
 // per project.
 func (s *Service) Deploy(ctx context.Context, projectName, trigger string) (db.Deployment, error) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	return s.deploy(ctx, projectName, trigger, payload{Project: projectName})
 }
 
@@ -118,6 +143,13 @@ func (s *Service) deploy(ctx context.Context, projectName, trigger string, pl pa
 	}
 	if active > 0 {
 		return db.Deployment{}, ErrDeployInProgress
+	}
+	// Adoption guard: refused before a row is written, so the project's
+	// history shows nothing ran.
+	if conflict, err := s.projects.FirstDeployConflict(ctx, projectName, p.ID); err != nil {
+		return db.Deployment{}, fmt.Errorf("check for a stack already running: %w", err)
+	} else if conflict != nil {
+		return db.Deployment{}, &projects.AdoptionError{Conflict: *conflict}
 	}
 
 	d, err := s.q.CreateDeployment(ctx, db.CreateDeploymentParams{
@@ -142,6 +174,10 @@ func (s *Service) deploy(ctx context.Context, projectName, trigger string, pl pa
 // Rollback creates a new deployment that re-applies the image digests
 // recorded by deployment `number`, and for a Git project its commit.
 func (s *Service) Rollback(ctx context.Context, projectName string, number int64) (db.Deployment, error) {
+	// queueMu: a waiting deploy starting at the same moment must not
+	// create a second active row that supersedes this one.
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	p, err := s.projects.Get(ctx, projectName)
 	if err != nil {
 		return db.Deployment{}, err
@@ -300,6 +336,8 @@ func (s *Service) runJob(ctx context.Context, raw json.RawMessage, resumeStep st
 	if err := json.Unmarshal(raw, &pl); err != nil {
 		return fmt.Errorf("bad payload: %w", err)
 	}
+	// Whatever way this job ends, a deploy waiting on it may start.
+	defer s.startWaiting(ctx, pl.Project)
 
 	d, err := s.q.GetDeploymentByID(ctx, pl.DeploymentID)
 	if err != nil {
@@ -345,7 +383,13 @@ func (s *Service) runJob(ctx context.Context, raw json.RawMessage, resumeStep st
 	start := 0
 	if resumeStep != "" {
 		for i, st := range steps {
-			if st == resumeStep {
+			// Sync runs again whenever a job resumes at Prepare, because a
+			// job checkpointed there by a binary from before Sync moved
+			// first has not synced. Repeating it is safe. This binary pinned
+			// the commit when Sync finished, so the same commit checks out
+			// again; an older binary's job syncs the branch tip, as that
+			// binary would have.
+			if st == resumeStep && st != stepPreparing {
 				start = i
 				break
 			}
@@ -369,12 +413,14 @@ func (s *Service) runJob(ctx context.Context, raw json.RawMessage, resumeStep st
 		}
 		s.publish(d.ID, pl.Project, "deployment.step", step)
 
-		if err := s.runStep(ctx, step, d, pl); err != nil {
+		lines := &errorLines{}
+		if err := s.runStep(ctx, step, d, pl, lines); err != nil {
 			if ctx.Err() != nil {
 				s.finish(ctx, d, "cancelled", "cancelled")
 				return ctx.Err()
 			}
 			s.event(ctx, d.ID, "error", err.Error())
+			s.recordFailure(ctx, d, step, err, lines)
 			s.finish(ctx, d, "failed", err.Error())
 			return nil // the deployment failed; the job itself is done
 		}
@@ -387,11 +433,14 @@ func (s *Service) runJob(ctx context.Context, raw json.RawMessage, resumeStep st
 	if !pl.NoPromote && !d.RollbackOf.Valid {
 		s.autoPromote(ctx, d, pl.Project)
 	}
+	if s.succeeded != nil {
+		s.succeeded(pl.Project)
+	}
 	return nil
 }
 
-func (s *Service) runStep(ctx context.Context, step string, d db.Deployment, pl payload) error {
-	sink := s.logSink(ctx, d.ID)
+func (s *Service) runStep(ctx context.Context, step string, d db.Deployment, pl payload, lines *errorLines) error {
+	sink := s.logSink(ctx, d.ID, lines)
 	project := pl.Project
 
 	switch step {
@@ -581,6 +630,46 @@ func (s *Service) runStep(ctx context.Context, step string, d db.Deployment, pl 
 	return fmt.Errorf("unknown step %q", step)
 }
 
+// protectedHosts maps each of a password-protected staging's hostnames to
+// its domain, so its health checks can go to the container and not meet
+// the password on the way. Empty for any other project.
+func (s *Service) protectedHosts(ctx context.Context, project string) map[string]projects.DomainConfig {
+	protect, err := s.projects.StagingProtection(ctx, project)
+	if err != nil || protect == nil {
+		return nil
+	}
+	domains, err := s.projects.Domains(ctx, project)
+	if err != nil {
+		s.logger.Warn("staging health checks: domains unreadable", "project", project, "error", err)
+		return nil
+	}
+	out := make(map[string]projects.DomainConfig, len(domains))
+	for _, d := range domains {
+		out[strings.ToLower(d.Hostname)] = d
+	}
+	return out
+}
+
+func urlHostname(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// containerDial is the address Caddy would proxy d to. Empty when the
+// service has no running container yet, which sends the check through
+// Caddy, where it fails with a 401 until the container is up.
+func containerDial(containers []agent.Container, d projects.DomainConfig) string {
+	for _, c := range containers {
+		if c.ComposeService == d.Service && c.State == "running" && c.IPAddress != "" {
+			return net.JoinHostPort(c.IPAddress, strconv.FormatInt(d.ContainerPort, 10))
+		}
+	}
+	return ""
+}
+
 // verify polls compose ps until everything is running/healthy or the
 // timeout expires.
 func (s *Service) verify(ctx context.Context, deploymentID int64, project string) error {
@@ -590,7 +679,9 @@ func (s *Service) verify(ctx context.Context, deploymentID int64, project string
 		return err
 	}
 	stableSince := make(map[string]time.Time, len(config.HealthChecks))
+	warnedBehind := map[string]bool{}
 	lastHealthError := ""
+	protectedHosts := s.protectedHosts(ctx, project)
 	for {
 		statuses, err := s.agent.Compose().PS(ctx, project)
 		if err != nil {
@@ -617,10 +708,33 @@ func (s *Service) verify(ctx context.Context, deploymentID int64, project string
 		}
 		if allGood && len(statuses) > 0 {
 			checksGood := true
+			var containers []agent.Container
 			for _, check := range config.HealthChecks {
-				result, checkErr := s.agent.Host().HTTPCheck(ctx, agent.HTTPCheckReq{URL: check.URL, Timeout: 10})
+				req := agent.HTTPCheckReq{URL: check.URL, Timeout: 10}
+				if dc, ok := protectedHosts[urlHostname(check.URL)]; ok {
+					if containers == nil {
+						containers, _ = s.agent.Docker().ListContainers(ctx, agent.ContainerFilter{ComposeProject: project})
+					}
+					req.Dial = containerDial(containers, dc)
+				}
+				result, checkErr := s.agent.Host().HTTPCheck(ctx, req)
 				key := check.Service + "|" + check.URL
 				switch {
+				case checkErr == nil && req.Dial != "" && result.BehindPassword:
+					// Only the route could be checked; count it as up.
+					if !warnedBehind[key] {
+						warnedBehind[key] = true
+						s.event(ctx, deploymentID, "log", fmt.Sprintf("%s health URL: Windlass cannot reach the container directly, so the check "+
+							"stopped at the staging password and only proves the route is up", check.Service))
+					}
+					if stableSince[key].IsZero() {
+						stableSince[key] = time.Now()
+					}
+					if time.Since(stableSince[key]) < time.Duration(check.StabilitySeconds)*time.Second {
+						checksGood = false
+						lastHealthError = fmt.Sprintf("%s health check is waiting for its %ds stability window",
+							check.Service, check.StabilitySeconds)
+					}
 				case checkErr != nil:
 					lastHealthError = fmt.Sprintf("%s health URL: %v", check.Service, checkErr)
 					stableSince[key] = time.Time{}
@@ -672,9 +786,13 @@ func (s *Service) verify(ctx context.Context, deploymentID int64, project string
 // Event plumbing
 
 // logSink persists compose/git output lines as deployment events and
-// publishes them for live SSE tails.
-func (s *Service) logSink(ctx context.Context, deploymentID int64) agent.LogSink {
+// publishes them for live SSE tails. lines, when set, keeps the step's
+// error lines for the failure record.
+func (s *Service) logSink(ctx context.Context, deploymentID int64, lines *errorLines) agent.LogSink {
 	return func(line agent.LogLine) {
+		if lines != nil {
+			lines.observe(line.Text)
+		}
 		s.event(ctx, deploymentID, "log", line.Text)
 	}
 }

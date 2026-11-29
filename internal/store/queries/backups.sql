@@ -4,7 +4,7 @@ RETURNING *;
 
 -- name: FinishBackup :exec
 UPDATE backups
-SET status = ?, path = ?, size = ?, error = ?,
+SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 
@@ -50,3 +50,18 @@ WHERE s.enabled = 1;
 UPDATE backup_schedules
 SET last_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
+
+-- name: ListLatestBackupProblems :many
+-- Projects whose most recent finished backup failed, or finished without
+-- the database dump it should hold. A backup still running does not count,
+-- so the row stays until a later one finishes well.
+SELECT p.name AS project_name, b.id, b.kind, b.status, b.error, b.db_dump, b.db_dump_error,
+    b.finished_at
+FROM projects p
+JOIN backups b ON b.id = (
+    SELECT l.id FROM backups l
+    WHERE l.project_id = p.id AND l.status IN ('done', 'failed')
+    ORDER BY l.id DESC LIMIT 1
+)
+WHERE b.status = 'failed' OR b.db_dump = 'failed'
+ORDER BY p.name;

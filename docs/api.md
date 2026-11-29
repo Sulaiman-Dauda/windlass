@@ -33,7 +33,7 @@ A token acts as the person who made it, limited to the access chosen when it was
 | Read only | `viewer` | Read projects, deployments, logs and metrics |
 | Deploy only | `viewer`, plus five routes | Also deploy, roll back, promote staging, restart and back up. Nothing else that writes: no compose, env, files, Git settings, domains, start, stop or restore |
 | Deploy and edit | `member` | Also create projects, edit compose and env, deploy, roll back, manage domains and backups |
-| Admin | `admin` | Also registries, Git connections, plugins, reading the S3 settings and panel domain, checking for updates, and image pruning |
+| Admin | `admin` | Also registries, reading alert channels and deliveries, Git connections, plugins, reading the S3 settings and panel domain, checking for updates, and image pruning |
 
 The limit is worked out on every request against the owner's current role, so demoting the
 owner reduces what their tokens can do at once, and deleting the owner deletes their
@@ -58,6 +58,7 @@ panel, and the API answers `403 session_required`:
 - connect GitHub, or create or install the GitHub App
 - open a terminal
 - delete a project, restore a backup over it, or recreate its staging
+- set or turn off a staging's password
 
 Env values come back masked (`********`) unless the token was created with **Can read env
 values**. Leave it off unless the job has to read secrets. A token without it can still
@@ -79,8 +80,9 @@ logs. Treat any token that can deploy as able to reach the project's secrets, an
 as carefully as the secrets themselves.
 
 Every token expires, after 90 days by default and at most 365. Tokens can be revoked at
-any time in Settings, and an admin can see and revoke anyone's under
-`GET /users/{id}/tokens`. The audit log records which token made each change.
+any time in Settings. An admin can also open a user's tokens from the Users card in
+Settings and revoke one, or call `GET /users/{id}/tokens` and
+`DELETE /users/{id}/tokens/{tokenID}`. The audit log records which token made each change.
 Signing out does not end tokens. If an account may have been compromised, revoke its
 tokens in Settings as well.
 
@@ -117,16 +119,16 @@ is sent back to the panel with a five-minute ticket and finishes at
 
 ## Shape of it
 
-Seventy-nine paths in the OpenAPI spec, grouped roughly as:
+Eighty-eight paths in the OpenAPI spec, grouped roughly as:
 
 | Group | Examples |
 | --- | --- |
 | Projects | `GET/POST /projects`, `GET/PUT /projects/{name}/files/{path}`, `GET/PUT /projects/{name}/env` |
 | Deployments | `GET/POST /projects/{name}/deployments`, `POST /projects/{name}/deployments/{number}/rollback` |
-| Domains | `GET/POST /projects/{name}/domains`, `DELETE /projects/{name}/domains/{hostname}` |
+| Domains | `GET/POST /projects/{name}/domains`, `GET /projects/{name}/domains/check`, `DELETE /projects/{name}/domains/{hostname}` |
 | Backups | `GET/POST /projects/{name}/backups`, `POST /projects/{name}/backups/{id}/restore`, `GET/PUT /projects/{name}/backups/schedule` |
-| Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/terminal` |
-| Platform | `GET /system/metrics`, `GET/POST /system/update`, `GET /proxy/status`, `GET /events` |
+| Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/drift`, `GET /projects/{name}/terminal` |
+| Platform | `GET /system/metrics`, `GET /system/attention`, `GET/PUT /system/docker/cleanup`, `GET /system/preflight`, `GET/POST /system/update`, `GET /proxy/status`, `GET /events` |
 | Access | `GET/POST /users`, `PUT /users/{id}/role`, `POST /auth/totp/setup`, `GET/POST /auth/tokens` |
 | Git | `GET/POST /git/connections`, `PUT /projects/{name}/git`, `POST /webhooks/{provider}/{project}` |
 | Templates | `GET /templates`, `POST /templates/{key}` |
@@ -139,6 +141,16 @@ platform stream; `GET /projects/{name}/deployments/{number}/events` follows one 
 
 An SSE connection stays open, which trips up tooling that waits for a request to finish.
 Consume it as a stream or ask for a bounded read.
+
+`GET /projects/{name}/services?stats=1` adds `memory_bytes` to each running container: memory
+in use less reclaimable page cache, the figure `docker stats` shows. Without `?stats=1` the
+endpoint does not read container stats. A failed stats read leaves the field out.
+
+`GET /projects/{name}/logs` without `?service=` merges every container of the project into
+one stream, ordered by time, with up to 5000 lines of history (`?tail=N`). `?follow=false`
+sends the history and closes, which is the bounded read. `GET /projects/{name}/drift`
+compares the running containers with the compose file and says which services changed,
+are missing or no longer in it; the panel does not show it yet.
 
 `GET /projects/{name}/terminal` is a WebSocket.
 

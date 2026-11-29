@@ -14,20 +14,25 @@ import (
 
 	"github.com/windlass-dev/windlass/internal/agent/local"
 	"github.com/windlass-dev/windlass/internal/api"
+	"github.com/windlass-dev/windlass/internal/alerts"
+	"github.com/windlass-dev/windlass/internal/attention"
 	"github.com/windlass-dev/windlass/internal/audit"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/backups"
+	"github.com/windlass-dev/windlass/internal/cleanup"
 	"github.com/windlass-dev/windlass/internal/config"
 	"github.com/windlass-dev/windlass/internal/deploy"
 	"github.com/windlass-dev/windlass/internal/events"
 	"github.com/windlass-dev/windlass/internal/git"
 	"github.com/windlass-dev/windlass/internal/jobs"
 	"github.com/windlass-dev/windlass/internal/mcp"
+	"github.com/windlass-dev/windlass/internal/notify"
 	"github.com/windlass-dev/windlass/internal/plugins"
 	"github.com/windlass-dev/windlass/internal/projects"
 	"github.com/windlass-dev/windlass/internal/proxy"
 	"github.com/windlass-dev/windlass/internal/registries"
 	"github.com/windlass-dev/windlass/internal/secrets"
+	"github.com/windlass-dev/windlass/internal/selfstat"
 	"github.com/windlass-dev/windlass/internal/server"
 	"github.com/windlass-dev/windlass/internal/staging"
 	"github.com/windlass-dev/windlass/internal/store"
@@ -145,12 +150,27 @@ func run() error {
 	defer pluginSvc.StopAll()
 
 	auditLog := audit.New(queries, logger)
+	cleanupSvc := cleanup.New(ctx, queries, ag.Docker(), logger, func(ctx context.Context, action string, detail any) {
+		auditLog.Write(ctx, 0, action, "system", "docker", "", detail)
+	})
+	deploySvc.OnSucceeded(cleanupSvc.AfterDeploy)
 	mcpSrv := mcp.New(mcp.Config{
 		Version:   version.Version,
 		APIPrefix: "/api/v1",
 		EnvValues: api.MCPEnvValues(projectSvc),
 		Audit:     api.MCPAudit(auditLog),
 	})
+
+	notifySvc := notify.New(queries, box, logger)
+	go notifySvc.Run(ctx)
+
+	selfRing := selfstat.NewRing()
+	go selfRing.Run(ctx)
+
+	attentionSvc := attention.New(queries, ag, proxySvc, updateSvc, logger)
+	attentionSvc.SetDrift(deploySvc)
+	go watchDrift(ctx, bus, attentionSvc)
+	go alerts.New(queries, ag, attentionSvc, notifySvc, bus, logger).Run(ctx)
 
 	a := &api.API{
 		Auth:       authSvc,
@@ -170,6 +190,10 @@ func run() error {
 		Box:        box,
 		Logger:     logger,
 		MCP:        mcpSrv,
+		Attention:  attentionSvc,
+		Cleanup:    cleanupSvc,
+		SelfStat:   selfRing,
+		Notify:     notifySvc,
 	}
 
 	handler, err := server.New(cfg, logger, a)
@@ -207,5 +231,29 @@ func run() error {
 	logger.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+	deploySvc.DropWaiting("Windlass stopped; waiting deploys are kept in memory only")
+	// ctx has ended, so an automatic clean-up stops; wait for it to record
+	// its result before the database closes.
+	cleanupSvc.Wait()
+	return err
+}
+
+// watchDrift marks the drift rows stale when a deploy finishes or a
+// project's files change, so Needs you does not show drift a deploy has
+// just fixed for the rest of DriftTTL.
+func watchDrift(ctx context.Context, bus *events.Bus, svc *attention.Service) {
+	ch, cancel := bus.Subscribe("deployment", "project")
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case e := <-ch:
+			switch e.Type {
+			case "deployment.done", "project.file_changed", "project.env_changed", "project.deleted":
+				svc.DriftChanged()
+			}
+		}
+	}
 }

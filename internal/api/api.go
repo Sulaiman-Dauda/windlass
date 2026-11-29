@@ -13,17 +13,21 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/attention"
 	"github.com/windlass-dev/windlass/internal/audit"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/backups"
+	"github.com/windlass-dev/windlass/internal/cleanup"
 	"github.com/windlass-dev/windlass/internal/deploy"
 	"github.com/windlass-dev/windlass/internal/events"
 	"github.com/windlass-dev/windlass/internal/git"
+	"github.com/windlass-dev/windlass/internal/notify"
 	"github.com/windlass-dev/windlass/internal/plugins"
 	"github.com/windlass-dev/windlass/internal/projects"
 	"github.com/windlass-dev/windlass/internal/proxy"
 	"github.com/windlass-dev/windlass/internal/registries"
 	"github.com/windlass-dev/windlass/internal/secrets"
+	"github.com/windlass-dev/windlass/internal/selfstat"
 	"github.com/windlass-dev/windlass/internal/staging"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
@@ -49,8 +53,21 @@ type API struct {
 	// MCP serves the Model Context Protocol at /mcp when set. It needs an
 	// API token and calls these routes in process with it.
 	MCP http.Handler
+	// Attention builds the Needs you list.
+	Attention *attention.Service
+	// Cleanup is the image and build-cache clean-up; nil turns its
+	// routes off.
+	Cleanup *cleanup.Service
+	// SelfStat holds the panel's memory over the last hour; nil leaves the
+	// history out of /system/metrics.
+	SelfStat *selfstat.Ring
+	// Notify holds alert channels and the outbox; nil turns its routes off.
+	Notify *notify.Service
 
 	authLimiter *authRateLimiter
+	// preflightLimiter is separate so checks never lock an IP out of sign-in.
+	preflightLimiter *authRateLimiter
+	disk             diskCache
 }
 
 // agentUpReq builds the standard up request for manual start actions.
@@ -67,11 +84,14 @@ func (a *API) Routes(r chi.Router) {
 
 	// 20 credential attempts per IP per minute.
 	a.authLimiter = newAuthRateLimiter(20, time.Minute)
+	a.preflightLimiter = newAuthRateLimiter(20, time.Minute)
 
 	// Public
 	r.Get("/system/health", handleHealth)
 	r.Get("/openapi.yaml", handleOpenAPI)
 	r.Get("/auth/status", a.handleAuthStatus)
+	// Before the claim the setup token opens it; afterwards admins only.
+	r.Get("/system/preflight", a.handlePreflight)
 	r.With(limitRequestBody(64<<10)).Post("/auth/setup", a.limitAuth(a.handleSetup))
 	r.With(limitRequestBody(64<<10)).Post("/auth/login", a.limitAuth(a.handleLogin))
 	r.Post("/auth/logout", a.handleLogout)
@@ -104,6 +124,10 @@ func (a *API) Routes(r chi.Router) {
 		r.Get("/events", a.handleGlobalEvents)
 		r.Get("/proxy/status", a.handleProxyStatus)
 		r.Get("/system/metrics", a.handleSystemMetrics)
+		r.Get("/system/disk", a.handleSystemDisk)
+		if a.Attention != nil {
+			r.Get("/system/attention", a.handleAttention)
+		}
 		// GitHub redirects the admin's browser here after authorizing the
 		// repo-scope connect flow; the session cookie authenticates it.
 		r.With(auth.RejectToken, auth.RequireRole("admin")).
@@ -111,6 +135,9 @@ func (a *API) Routes(r chi.Router) {
 		r.Route("/projects", a.projectRoutes)
 		r.Route("/git", a.gitRoutes)
 		r.Route("/registries", a.registryRoutes)
+		if a.Notify != nil {
+			r.Route("/notifications", a.notificationRoutes)
+		}
 		r.Route("/templates", a.templateRoutes)
 		r.Route("/plugins", a.pluginRoutes)
 		r.Route("/users", a.userRoutes)
@@ -120,6 +147,20 @@ func (a *API) Routes(r chi.Router) {
 			r.Get("/system/update", a.handleCheckUpdate)
 			r.Get("/system/docker/images", a.handleImageDiskUsage)
 			r.Post("/system/docker/images/prune", a.handlePruneImages)
+			if a.Cleanup != nil {
+				r.Get("/system/docker/cleanup", a.handleGetCleanup)
+				r.Put("/system/docker/cleanup", a.handleSetCleanup)
+				r.Post("/system/docker/cleanup/run", a.handleRunCleanup)
+			}
+			if a.Attention != nil {
+				r.Get("/system/attention/settings", a.handleGetAttentionSettings)
+				r.Put("/system/attention/settings", a.handleSetAttentionSettings)
+			}
+			r.Get("/system/audit", a.handleListAudit)
+			r.Get("/system/audit/actions", a.handleListAuditActions)
+			r.Get("/system/audit/export", a.handleExportAudit)
+			r.Get("/system/deploy/settings", a.handleGetDeploySettings)
+			r.Put("/system/deploy/settings", a.handleSetDeploySettings)
 			r.Get("/system/panel-domain", a.handleGetPanelDomain)
 			r.Get("/system/github-app", a.handleGitHubAppStatus)
 			// Browser-only. Each of these can move the panel, replace the

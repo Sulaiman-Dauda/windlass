@@ -406,29 +406,6 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestOlderReleaseIsNotAnUpdate(t *testing.T) {
-	for _, c := range []struct {
-		release, current string
-		older            bool
-	}{
-		{"v0.60", "v0.61", true},
-		{"v0.9", "v0.10", true},
-		{"v0.60", "0.61", true},
-		{"v0.60", "v0.60.1", true},
-		{"v0.61", "v1.0", true},
-		{"v0.61", "v0.60", false},
-		{"v0.60.1", "v0.60", false},
-		{"v0.61", "v0.61", false},
-		{"v0.61", "dev", false},
-		{"nightly", "v0.61", false},
-		{"v0.61-rc1", "v0.61", false},
-	} {
-		if got := olderRelease(c.release, c.current); got != c.older {
-			t.Errorf("olderRelease(%q, %q) = %v, want %v", c.release, c.current, got, c.older)
-		}
-	}
-}
-
 // A second Apply would download over the file the first has verified.
 func TestApplyRunsOneAtATime(t *testing.T) {
 	if runtime.GOOS != "linux" {

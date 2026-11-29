@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "./client";
+import { api, ApiError } from "./client";
 
 export interface Deployment {
   id: number;
@@ -9,6 +9,12 @@ export interface Deployment {
   triggered_by: string;
   git_commit?: string;
   error?: string;
+  /** The step a failed deployment stopped in (v0.62 and later). */
+  failed_step?: string;
+  /** The failing command's exit code, when it had one. */
+  exit_code?: number;
+  /** The line of output to show first for a failed deployment. */
+  error_line?: string;
   started_at?: string;
   finished_at?: string;
   created_at: string;
@@ -25,6 +31,49 @@ export interface ServiceStatus {
   image: string;
   memory_limit?: number;
   cpu_limit?: number;
+  /** Ports compose.yaml declares for the service. */
+  container_ports?: number[];
+  /** Memory in use, only when asked for with stats and the container runs. */
+  memory_bytes?: number;
+}
+
+/** The nearest existing tags for a deploy that failed on a missing Docker Hub tag. */
+export interface TagSuggestion {
+  image: string;
+  tag: string;
+  /** Docker Hub namespace/name, "library/nginx" for an official image. */
+  repository: string;
+  /** Nearest first; empty when nothing on Docker Hub is close. */
+  tags: string[];
+}
+
+// missingTag matches the error a missing image tag leaves in the failure
+// summary, in Compose v5 ("manifest unknown"), the daemon and containerd.
+// The server reads the log for the image itself.
+const missingTag = /manifest unknown|manifest for \S+ not found|failed to resolve reference "[^"]+": [^"]*\bnot found/;
+
+/**
+ * Asks once for nearby tags when a failed deployment's error names a
+ * missing tag. Resolves to null when there is no suggestion: another
+ * registry, a digest, or the setting is off.
+ */
+export function useTagSuggestion(project: string, d: Deployment) {
+  const text = `${d.error_line ?? ""}\n${d.error ?? ""}`;
+  return useQuery<TagSuggestion[] | null>({
+    queryKey: ["projects", project, "deployments", d.number, "tag-suggestion"],
+    queryFn: async () => {
+      try {
+        const res = await api<{ images: TagSuggestion[] }>(`/projects/${project}/deployments/${d.number}/tag-suggestion`);
+        return res.images;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    enabled: d.status === "failed" && missingTag.test(text),
+    staleTime: Infinity,
+    retry: false,
+  });
 }
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled"];
@@ -51,24 +100,73 @@ export function useRollback(project: string) {
   });
 }
 
+/** A deploy asked for while another ran. It has no number until it starts,
+ * and a restart of Windlass drops it. */
+export interface WaitingDeploy {
+  project: string;
+  trigger: string;
+  queued_at: string;
+  /** Deploy requests folded into this one. */
+  requests: number;
+  position: number;
+}
+
+/** POST /deployments answers 201 with the deployment, or 202 with
+ * {waiting} when one is already running. */
+export type DeployResult = Deployment | { waiting: WaitingDeploy };
+
+export function isWaiting(r: DeployResult): r is { waiting: WaitingDeploy } {
+  return "waiting" in r;
+}
+
 export function useCreateDeployment(project: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () =>
-      api<Deployment>(`/projects/${project}/deployments`, { method: "POST" }),
+      api<DeployResult>(`/projects/${project}/deployments`, { method: "POST" }),
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ["projects", project, "deployments"] }),
   });
 }
 
-export function useServices(project: string, poll: number | false = 5000) {
+/** Polls while a deployment is active, because that is when a waiting
+ * deploy can start, and while one waits, so a deploy that could not start
+ * or was cancelled elsewhere leaves the list. */
+export function useWaitingDeploy(project: string, active: boolean) {
+  return useQuery<WaitingDeploy | null>({
+    queryKey: ["projects", project, "deployments", "waiting"],
+    queryFn: async () =>
+      (await api<{ waiting: WaitingDeploy | null }>(`/projects/${project}/deployments/waiting`)).waiting,
+    refetchInterval: (query) => (active || query.state.data ? 2000 : false),
+  });
+}
+
+export function useCancelWaiting(project: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      api(`/projects/${project}/deployments/waiting`, { method: "DELETE" }),
+    onSettled: () =>
+      qc.invalidateQueries({ queryKey: ["projects", project, "deployments"] }),
+  });
+}
+
+// stats adds memory in use per running container. Only the Services table
+// asks for it, so the other tabs polling this list do not read Docker stats.
+export function useServices(
+  project: string,
+  poll: number | false = 5000,
+  stats = false,
+) {
   return useQuery<{ services: ServiceStatus[]; note?: string }>({
-    queryKey: ["projects", project, "services"],
+    queryKey: stats
+      ? ["projects", project, "services", "stats"]
+      : ["projects", project, "services"],
     queryFn: async () => {
       const result = await api<{
         services: ServiceStatus[] | null;
         note?: string;
-      }>(`/projects/${project}/services`);
+      }>(`/projects/${project}/services${stats ? "?stats=1" : ""}`);
       return { ...result, services: result.services ?? [] };
     },
     refetchInterval: poll,
@@ -201,15 +299,31 @@ export function isActive(status: string): boolean {
   return !TERMINAL_STATUSES.includes(status);
 }
 
+/**
+ * The deployment Roll back offers: the last success before the one that is
+ * live now. Nothing is offered while a deployment runs, or with fewer than
+ * two successes. The list is newest first.
+ */
+export function rollbackTarget(list: Deployment[] | undefined): Deployment | undefined {
+  if (!list || list.some((d) => isActive(d.status))) return undefined;
+  const ok = list.filter((d) => d.status === "succeeded");
+  return ok[1];
+}
+
 /** The pipeline's stages, in order, keyed by the status a running deployment reports. */
 export const PIPELINE = [
-  { key: "preparing", label: "Prepare" },
   { key: "syncing", label: "Sync" },
+  { key: "preparing", label: "Prepare" },
   { key: "pulling", label: "Pull" },
   { key: "building", label: "Build" },
   { key: "applying", label: "Start" },
   { key: "verifying", label: "Verify" },
 ] as const;
+
+/** The label the step strip shows for a step key, or the key itself. */
+export function stageLabel(step: string): string {
+  return PIPELINE.find((p) => p.key === step)?.label ?? step;
+}
 
 export type StageState = "pending" | "active" | "done" | "skipped" | "failed";
 
@@ -233,7 +347,7 @@ function stageOf(message: string): string | null {
 }
 
 /** Where each stage stands, from the events seen so far and the reported status. */
-export function stageStates(events: DeployEvent[], status: string): Record<string, StageState> {
+export function stageStates(events: DeployEvent[], status: string, failedStep?: string): Record<string, StageState> {
   const keys = PIPELINE.map((p) => p.key as string);
   const seen = new Set<string>();
   for (const ev of events) {
@@ -241,7 +355,13 @@ export function stageStates(events: DeployEvent[], status: string): Record<strin
     const k = stageOf(ev.message);
     if (k) seen.add(k);
   }
-  const lastSeen = Math.max(-1, ...Array.from(seen, (k) => keys.indexOf(k)));
+  // A failed deployment's recorded step beats the one read from its events,
+  // which miss a step that failed before it logged anything.
+  if (status === "failed" && failedStep && keys.includes(failedStep)) seen.add(failedStep);
+  const lastSeen =
+    status === "failed" && failedStep && keys.includes(failedStep)
+      ? keys.indexOf(failedStep)
+      : Math.max(-1, ...Array.from(seen, (k) => keys.indexOf(k)));
   const out: Record<string, StageState> = {};
 
   if (isActive(status)) {

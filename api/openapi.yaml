@@ -106,6 +106,99 @@ components:
       properties:
         status: { type: string }
         version: { type: string }
+    Domain:
+      type: object
+      required: [hostname, service, container_port, status]
+      properties:
+        hostname: { type: string, example: app.example.com }
+        service: { type: string, example: web }
+        container_port: { type: integer, example: 3000 }
+        status:
+          type: string
+          enum: [active, pending, proxy_unavailable]
+          description: |
+            active is routed now; pending has no running container yet;
+            proxy_unavailable means Caddy is down.
+    DomainCheck:
+      type: object
+      required: [hostname, service, result, checks, addresses, checked_at]
+      properties:
+        hostname: { type: string, example: app.example.com }
+        service: { type: string, example: web }
+        result: { type: string, enum: [ok, unknown, warn, fail], description: The worst check result }
+        addresses: { type: array, items: { type: string }, description: The DNS answers }
+        cert_expiry: { type: string, format: date-time }
+        checked_at: { type: string, format: date-time }
+        checks:
+          type: array
+          items:
+            type: object
+            required: [name, result, detail]
+            properties:
+              name: { type: string, enum: [dns, ports, certificate, route, container] }
+              result: { type: string, enum: [ok, unknown, warn, fail] }
+              detail: { type: string }
+    WaitingDeploy:
+      type: object
+      description: A deploy held until the running deployment finishes. It has no number until it starts.
+      properties:
+        project: { type: string }
+        trigger: { type: string, enum: [manual, webhook] }
+        queued_at: { type: string, format: date-time }
+        requests: { type: integer, description: Deploy requests folded into this one }
+        position: { type: integer, description: Place in the project's queue; always 1 }
+    Deployment:
+      type: object
+      required: [id, number, status, triggered_by, created_at]
+      properties:
+        id: { type: integer }
+        number: { type: integer }
+        status:
+          type: string
+          enum: [queued, preparing, syncing, pulling, building, applying, verifying, succeeded, failed, cancelled]
+        triggered_by: { type: string }
+        git_commit: { type: string }
+        error: { type: string }
+        failed_step:
+          type: string
+          enum: [preparing, syncing, pulling, building, applying, verifying]
+          description: The step a failed deployment stopped in. Absent before v0.62.
+        exit_code:
+          type: integer
+          description: The failing command's exit code, when a command failed with one.
+        error_line:
+          type: string
+          example: "failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1"
+          description: |
+            The last line of the failing step's output that reads as an error, or
+            the first line of error when there was none. Show it first.
+        started_at: { type: string }
+        finished_at: { type: string }
+        created_at: { type: string }
+        promoted_from_number: { type: integer }
+    Backup:
+      type: object
+      required: [id, kind, destination, size, status, created_at]
+      properties:
+        id: { type: integer }
+        kind: { type: string, example: manual }
+        destination: { type: string, enum: [local, s3] }
+        size: { type: integer, description: Archive size in bytes }
+        status: { type: string, enum: [pending, done, failed] }
+        error: { type: string }
+        db_dump:
+          type: string
+          enum: [included, failed, none]
+          description: |
+            Whether the archive holds a database dump. failed means the project
+            has a database container or compose service and no dump was taken;
+            none means neither was found. Absent for backups taken before
+            v0.62, which did not record it.
+        db_dump_error:
+          type: string
+          example: database container shop-db-1 is not running
+          description: Why the dump was not taken, when db_dump is failed.
+        created_at: { type: string }
 
 paths:
   /system/health:
@@ -567,7 +660,7 @@ paths:
       summary: GitHub App push webhook, fans out to all matching projects (public, signature-verified)
       operationId: githubAppWebhook
       responses:
-        "200": { description: "{result, deployed[]}" }
+        "200": { description: "{result, deployed[], waiting[]}; waiting lists projects whose deploy waits for a running one" }
         "403": { description: Invalid signature }
 
   /webhooks/{provider}/{project}:
@@ -580,7 +673,7 @@ paths:
       responses:
         "201": { description: Deployment triggered }
         "200": { description: Ignored (branch mismatch or auto-deploy off) }
-        "202": { description: Skipped, a deployment is already running }
+        "202": { description: "{result: waiting, position}: a deployment is already running, so this one waits and starts when it finishes" }
         "403": { description: Signature verification failed }
 
   /events:
@@ -604,11 +697,54 @@ paths:
 
   /system/metrics:
     get:
-      summary: Host, node, and container metrics
+      summary: Host, node, container and panel metrics
       operationId: systemMetrics
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{host, node, containers}" }
+        "200": { description: "{host, node, containers, panel: {rss_bytes, history: [{time, rss_bytes}]}}" }
+
+  /system/preflight:
+    get:
+      summary: First-run checks of this server
+      description: |
+        Read only. Docker through the socket proxy, Docker Compose, Caddy,
+        whether anything answers on local ports 80 and 443, whether the panel
+        was opened over plain HTTP from another machine, and free disk (warns
+        under 5 GiB). It cannot see a firewall in front of the server. Before
+        the instance is claimed, the X-Setup-Token header opens it; afterwards
+        only an admin may read it. Limited to 20 a minute per IP, apart from sign-in.
+      operationId: systemPreflight
+      security: [{}, { session: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: X-Setup-Token, in: header, required: false, schema: { type: string } }
+      responses:
+        "200": { description: "{version, checks: [{id, status: ok|warn|fail, title, detail}]}" }
+        "403": { description: Neither a valid setup token nor an admin }
+
+  /system/attention:
+    get:
+      summary: What needs a person (Needs you list)
+      description: |
+        Projects whose last deploy failed, the projects disk at or over its
+        threshold (setting attention_disk_percent, default 85), projects with
+        volumes and no enabled backup schedule, Caddy not answering while a
+        domain needs it, and (admins only) a panel update. Cached for 30
+        seconds. Items are sorted error, warn, info. Two or more no_backup
+        rows come as one row with no project, and the same for drift; its
+        group holds the per-project rows it stands for.
+      operationId: systemAttention
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{checked_at, items: [{kind, tone, project, title, detail, link, action, command, group}]}" }
+
+  /system/disk:
+    get:
+      summary: Disk use of the projects volume and of Docker by kind
+      description: Docker's figures are cached for 5 minutes, since counting volume sizes is slow.
+      operationId: systemDisk
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{host: {used_bytes, total_bytes}, docker: {images, containers, volumes, build_cache}, checked_at}" }
 
   /system/update:
     get:
@@ -639,7 +775,128 @@ paths:
       operationId: pruneImages
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Deleted image count and reclaimed bytes }
+        "200": { description: "Deleted and failed image counts, reclaimed bytes, and the first few reasons an image could not be removed" }
+
+  /system/docker/cleanup:
+    get:
+      summary: Disk clean-up settings and the last run (admin)
+      operationId: getDiskCleanup
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{settings, defaults, last}; last is null before the first run, and its skipped field says why an automatic run did nothing" }
+    put:
+      summary: Set the disk clean-up that runs after each successful deployment (admin)
+      operationId: setDiskCleanup
+      security: [{ session: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auto, image_days, keep_deployments, build_cache_gb]
+              properties:
+                auto: { type: boolean, description: Run after each successful deployment }
+                image_days: { type: integer, minimum: 1, maximum: 3650, description: Keep unused images younger than this }
+                keep_deployments: { type: integer, minimum: 1, maximum: 100, description: Keep the images of each project's last N successful deployments }
+                build_cache_gb: { type: integer, minimum: 0, maximum: 10000, description: Build cache left after a trim, in GB (10^9 bytes); 0 removes all unused cache }
+      responses:
+        "200": { description: The saved settings and the last run }
+        "400": { description: A setting is missing or out of range }
+
+  /system/docker/cleanup/run:
+    post:
+      summary: Remove unused images and trim build cache now, with the saved settings (admin)
+      operationId: runDiskCleanup
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "The run: images removed and failed, build cache reclaimed, and any errors" }
+        "409": { description: A clean-up or a deployment is already running }
+
+  /system/attention/settings:
+    get:
+      summary: Needs you thresholds (admin)
+      operationId: getAttentionSettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{settings: {disk_percent}, defaults, min, max}" }
+    put:
+      summary: Set the disk fullness that raises a Needs you row (admin)
+      operationId: setAttentionSettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [disk_percent]
+              properties:
+                disk_percent: { type: integer, minimum: 50, maximum: 99, description: Percentage of the projects volume in use that raises the disk row }
+      responses:
+        "200": { description: The saved settings; the Needs you list is rebuilt on its next read }
+        "400": { description: disk_percent is missing, not a whole number, or outside 50 to 99 }
+
+  /system/audit:
+    get:
+      summary: Audit log, newest first (admin)
+      description: Every filter is optional. Pass next_before_id back as before_id for the next page.
+      operationId: listAudit
+      security: [{ session: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: action, in: query, schema: { type: string }, description: "An exact action, or a prefix ending in * such as project.*" }
+        - { name: user_id, in: query, schema: { type: integer } }
+        - { name: resource_type, in: query, schema: { type: string } }
+        - { name: resource_id, in: query, schema: { type: string } }
+        - { name: since, in: query, schema: { type: string }, description: "YYYY-MM-DD (UTC) or RFC 3339, inclusive" }
+        - { name: until, in: query, schema: { type: string }, description: "YYYY-MM-DD (the whole day, UTC) or RFC 3339, exclusive" }
+        - { name: before_id, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        "200": { description: "{entries, next_before_id}" }
+        "400": { description: A filter is malformed }
+
+  /system/audit/actions:
+    get:
+      summary: Every action the audit log holds (admin)
+      operationId: listAuditActions
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{actions}" }
+
+  /system/audit/export:
+    get:
+      summary: Every matching audit entry as CSV (admin)
+      description: Takes the filters of /system/audit except before_id and limit. The export is itself audited.
+      operationId: exportAudit
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: text/csv }
+        "400": { description: A filter is malformed }
+
+  /system/deploy/settings:
+    get:
+      summary: Deploy settings (admin)
+      operationId: getDeploySettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{tag_suggestions}" }
+    put:
+      summary: Turn the bad-tag suggestion on or off (admin)
+      operationId: setDeploySettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tag_suggestions]
+              properties:
+                tag_suggestions: { type: boolean, description: "A deploy that fails on a missing Docker Hub tag lists the image's nearest tags. On by default." }
+      responses:
+        "200": { description: The saved settings }
+        "400": { description: tag_suggestions is missing or not a boolean }
 
   /system/panel-domain:
     get:
@@ -665,6 +922,7 @@ paths:
       responses:
         "200": { description: Desired hostname stored and applied }
         "400": { description: Invalid hostname }
+        "409": { description: A project already routes this hostname }
 
   /system/backups/s3:
     get:
@@ -752,7 +1010,7 @@ paths:
       operationId: scanProjects
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Number of filesystem projects indexed }
+        "200": { description: "{count, skipped, conflicts}: projects indexed; directories with a Compose file that were not picked up, each {name, reason}; and stacks a first deploy would refuse, each {project, running_as, working_dir, containers, new_volumes, message}" }
 
   /projects/{name}/files:
     get:
@@ -834,6 +1092,12 @@ paths:
   /projects/{name}/logs:
     get:
       summary: Container log stream (SSE)
+      description: |
+        Without service, every container of the project is shown, merged by
+        Docker's timestamps; a service scaled to several containers is merged
+        the same way. tail is the history sent in all, at most 5000 lines when
+        merged. Each "log" event is
+        {stream, text, time, service, container}.
       operationId: projectLogs
       security: [{ session: [] }, { bearerAuth: [] }]
       parameters:
@@ -842,6 +1106,20 @@ paths:
         - { name: tail, in: query, schema: { type: integer, default: 200 } }
       responses:
         "200": { description: text/event-stream of log lines }
+
+  /projects/{name}/drift:
+    get:
+      summary: Containers that no longer match the project's files or images (read-only)
+      description: |
+        Compares each container's Compose config hash with `docker compose
+        config --hash` for the files the live deploy used, and its image with
+        the local image its tag names now. Nothing is pulled or recreated.
+      operationId: projectDrift
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{project, checked_at, drifted, extra_files, services: [{service, container, config_changed, image_changed, missing, orphan}]}" }
+        "404": { description: Project not found }
+        "502": { description: Compose or Docker could not be read }
 
   /projects/{name}/terminal:
     get:
@@ -882,14 +1160,56 @@ paths:
       operationId: listDeployments
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Array of deployments, newest first }
+        "200":
+          description: Array of deployments, newest first
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Deployment" } }
     post:
       summary: Deploy (member, or a deploy token)
       operationId: createDeployment
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
         "201": { description: Deployment queued }
-        "409": { description: A deployment is already running }
+        "202":
+          description: |
+            A deployment is already running, so this deploy waits and starts when it
+            finishes. It is held in memory: a restart drops it and logs that. A project
+            holds one waiting deploy; asking again while one waits adds to its requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  waiting: { $ref: "#/components/schemas/WaitingDeploy" }
+        "409": { description: "This is the first deploy and a stack started from this directory runs under another Compose project name, so deploying would start a second copy with empty volumes (code adoption_conflict, the message says how to fix it)" }
+
+  /projects/{name}/deployments/waiting:
+    get:
+      summary: The deploy waiting for the running deployment, if any
+      operationId: getWaitingDeploy
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200":
+          description: "{waiting: WaitingDeploy or null}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  waiting:
+                    oneOf:
+                      - { $ref: "#/components/schemas/WaitingDeploy" }
+                      - { type: "null" }
+        "404": { description: "not_found: no such project" }
+    delete:
+      summary: Cancel the waiting deploy (member, or a deploy token)
+      description: Never cancels a deployment that is already running.
+      operationId: cancelWaitingDeploy
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{cancelled: WaitingDeploy}" }
+        "404": { description: "nothing_waiting: no deploy is waiting" }
 
   /projects/{name}/deployments/{number}:
     get:
@@ -897,7 +1217,11 @@ paths:
       operationId: getDeployment
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Deployment }
+        "200":
+          description: Deployment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Deployment" }
 
   /projects/{name}/deployments/{number}/events:
     get:
@@ -906,6 +1230,23 @@ paths:
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
         "200": { description: text/event-stream; closes after terminal replay }
+
+  /projects/{name}/deployments/{number}/tag-suggestion:
+    get:
+      summary: Nearest existing tags for a deploy that failed on a missing Docker Hub tag
+      description: |
+        Reads the failed deployment's error and log for missing tags (Compose's
+        "Image IMAGE Error manifest unknown", the daemon's "manifest for IMAGE not
+        found", or containerd's "failed to resolve reference ... not found") and,
+        for up to three Docker Hub images, lists up to five of each repository's
+        tags nearest to the missing one, from Docker Hub's public API. Images on
+        other registries and digest references are skipped.
+      operationId: getTagSuggestion
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{images: [{image, tag, repository, tags}]}; tags is nearest first and may be empty" }
+        "404": { description: Not failed on a missing Docker Hub tag, or the setting is off }
+        "502": { description: Docker Hub could not be read }
 
   /projects/{name}/deployments/{number}/rollback:
     post:
@@ -963,7 +1304,7 @@ paths:
       operationId: getStaging
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{live, staging, auto_promote, live_current, promotable, promote_blocked, can_recreate, recreate_flagged_keys?, rewrites, drift}; can_recreate is true only for an interrupted first data-copy deployment; recreate_flagged_keys lists only the current staging key names to review, never their values" }
+        "200": { description: "{live, staging, auto_promote, password_protected, password_user?, live_current, promotable, promote_blocked, can_recreate, recreate_flagged_keys?, rewrites, drift, commits?, commits_more?, branch_head?, env_missing?}; can_recreate is true only for an interrupted first data-copy deployment; recreate_flagged_keys lists only the current staging key names to review, never their values; commits ({hash, subject, author, time}, newest first, at most 50) are what Promote brings to live, absent when live's commit is not in staging's history; branch_head is staging's branch at the remote, read in the background at most once a minute and absent until it has an answer or when the remote cannot be reached; env_missing names the .env keys staging has and live lacks, never their values, and is absent when either .env cannot be read" }
         "404": { description: The project has no staging }
     post:
       summary: Create the project's staging (member)
@@ -992,8 +1333,14 @@ paths:
                 copy_data: { type: boolean }
                 auto_promote: { type: boolean }
                 acknowledged: { type: boolean }
+                no_password:
+                  type: boolean
+                  description: Leave staging's domains open. By default they ask for a password.
+                password:
+                  type: string
+                  description: 12 to 72 characters; empty generates a 20-character one.
       responses:
-        "201": { description: "{project, result: {deployment, rewritten, skipped, webhook_secret?, webhook_registered}}" }
+        "201": { description: "{project, result: {deployment, rewritten, skipped, webhook_secret?, webhook_registered, password?, password_user?}}; password is returned only here, Windlass keeps only its bcrypt hash" }
         "400": { description: "acknowledgement_required, or bad_request" }
         "404": { description: Not found }
         "409": { description: "staging_blocked: the preflight found a blocker; conflict: the staging already exists" }
@@ -1012,6 +1359,30 @@ paths:
                 auto_promote: { type: boolean }
       responses:
         "204": { description: Updated }
+        "404": { description: The project is not a staging }
+
+  /projects/{name}/staging/password:
+    put:
+      summary: Set or turn off the password on a staging's domains (member, session only)
+      description: |
+        Called on the staging project. enabled true sets a new password, the one given
+        or a generated one, and returns it once; enabled false opens staging's domains.
+        Only the bcrypt hash is kept, in staging's .windlass.json.
+      operationId: setStagingPassword
+      security: [{ session: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                password: { type: string, description: "12 to 72 characters; empty generates one" }
+      responses:
+        "200": { description: "{password_protected, password_user?, password?}" }
+        "400": { description: The password is too short or too long }
+        "403": { description: "session_required: API tokens cannot set it" }
         "404": { description: The project is not a staging }
 
   /projects/{name}/staging/recreate:
@@ -1071,14 +1442,41 @@ paths:
       operationId: listDomains
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Array of domains }
+        "200":
+          description: Array of domains
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Domain" } }
     post:
       summary: Add a domain (member), Caddy routes + automatic HTTPS
       operationId: createDomain
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "201": { description: Created }
-        "409": { description: Hostname already in use }
+        "201":
+          description: The created domain, in the same shape as a list item
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Domain" }
+        "409": { description: "Hostname already in use, by a project or by the panel" }
+
+  /projects/{name}/domains/check:
+    get:
+      summary: Check each domain from the server (DNS, ports, certificate, route, container)
+      description: |
+        Read access is enough. Runs a DNS lookup and a TLS dial to the local Caddy per
+        domain, so it can take a few seconds. Checks run on the server: they prove the
+        listener, not an outside firewall.
+      operationId: checkDomains
+      security: [{ session: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: hostname, in: query, required: false, schema: { type: string }, description: Check only this domain }
+      responses:
+        "200":
+          description: One result per domain
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/DomainCheck" } }
+        "404": { description: Project not found, or it has no such domain }
 
   /projects/{name}/domains/{hostname}:
     delete:
@@ -1094,7 +1492,11 @@ paths:
       operationId: listBackups
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: Array of backups }
+        "200":
+          description: Array of backups, newest first
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Backup" } }
     post:
       summary: Back up now (member, or a deploy token), archive + best-effort DB dump
       operationId: createBackup
@@ -1108,9 +1510,13 @@ paths:
               properties:
                 destination: { type: string, enum: [local, s3], description: "Defaults to local" }
       responses:
-        "201": { description: Backup record }
+        "201":
+          description: Backup record
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Backup" }
         "400": { description: The body is not valid JSON }
-        "409": { description: "conflict: a backup of this project is already running" }
+        "409": { description: "conflict: a backup or restore of this project is already running" }
         "502": { description: "The backup failed; the body is the failed backup record with its error" }
 
   /projects/{name}/backups/{id}/restore:
@@ -1120,6 +1526,9 @@ paths:
       security: [{ session: [] }]
       responses:
         "204": { description: Restored; deploy to apply }
+        "404": { description: No such backup for this project }
+        "409": { description: "conflict: a backup or restore of this project is already running" }
+        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, or a file in it could not be written" }
 
   /projects/{name}/backups/schedule:
     get:
@@ -1176,6 +1585,82 @@ paths:
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
         "204": { description: Deleted }
+
+  /notifications/kinds:
+    get:
+      summary: Event kinds a channel can filter on, and the channel kinds (admin)
+      operationId: listNotificationKinds
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{ events: [...], channels: [...] }" }
+
+  /notifications/channels:
+    get:
+      summary: >-
+        List alert channels (admin). Secret fields come back empty with a
+        <field>_set flag.
+      operationId: listNotificationChannels
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: Array of channels }
+    post:
+      summary: >-
+        Add an alert channel: webhook, ntfy, discord, slack or email (admin,
+        browser session only). events is a list of kinds, empty for all;
+        project narrows it to one project.
+      operationId: createNotificationChannel
+      security: [{ session: [] }]
+      responses:
+        "201": { description: Created }
+        "400": { description: Invalid config }
+
+  /notifications/channels/{id}:
+    put:
+      summary: >-
+        Change an alert channel (admin, browser session only). A secret field
+        left empty keeps the stored value. The kind cannot change.
+      operationId: updateNotificationChannel
+      security: [{ session: [] }]
+      responses:
+        "200": { description: Saved }
+        "404": { description: No such channel }
+    delete:
+      summary: Delete an alert channel and its queued deliveries (admin, browser session only)
+      operationId: deleteNotificationChannel
+      security: [{ session: [] }]
+      responses:
+        "204": { description: Deleted }
+
+  /notifications/channels/{id}/test:
+    post:
+      summary: Send a test alert now, outside the outbox (admin, browser session only)
+      operationId: testNotificationChannel
+      security: [{ session: [] }]
+      responses:
+        "200": { description: "{ ok: true } or { ok: false, error }" }
+
+  /notifications/deliveries:
+    get:
+      summary: Recent outbox rows, newest first (admin; limit up to 500, default 50)
+      operationId: listNotificationDeliveries
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: Array of deliveries with status pending, sent or failed }
+
+  /notifications/settings:
+    get:
+      summary: Alert thresholds (admin)
+      operationId: getAlertSettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "debounce_seconds, realert_hours, restart_count, restart_minutes, cert_days, disk_percent" }
+    put:
+      summary: Set every alert threshold (admin, browser session only, audited)
+      operationId: putAlertSettings
+      security: [{ session: [] }]
+      responses:
+        "200": { description: The thresholds as stored }
+        "400": { description: A value is out of range }
 
   /git/connections:
     get:

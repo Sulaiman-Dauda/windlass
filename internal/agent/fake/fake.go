@@ -6,6 +6,7 @@ package fake
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"path"
@@ -25,6 +26,7 @@ type Fake struct {
 	// RegistryLogins records host -> username for each docker login performed.
 	RegistryLogins map[string]string
 	mu             sync.Mutex
+	eventSubs      []chan agent.DockerEvent
 
 	Node agent.NodeInfo
 
@@ -35,6 +37,9 @@ type Fake struct {
 
 	// Files is the in-memory project filesystem: project → relpath → content.
 	Files map[string]map[string][]byte
+
+	// HubTags returned by Docker().HubTags, keyed by namespace/name.
+	HubTags map[string][]string
 
 	// Containers returned by Docker().ListContainers.
 	Containers []agent.Container
@@ -53,17 +58,27 @@ type Fake struct {
 	// RoutesInstalled controls Proxy().RoutesInstalled. ApplyRoutes sets it;
 	// clear it to stand for a Caddy reload.
 	RoutesInstalled bool
+	// Resume is what Proxy().ResumeState returns; empty means ResumeOn.
+	Resume agent.CaddyResume
 
 	// GitCommit is returned by Host().GitSync.
 	GitCommit string
 	// OffBranch lists commits GitSync treats as not on their branch, for
 	// requests that set RequireOnBranch.
 	OffBranch map[string]bool
+	// History is each project's checkout as one line of commits, newest
+	// first, for Host().GitLog. A commit not listed is unknown.
+	History map[string][]agent.GitCommit
+	// RemoteHeads is what Host().GitRemoteHead answers, keyed "url branch".
+	RemoteHeads map[string]string
 
 	// DownVolumes records the projects taken down with their volumes.
 	DownVolumes []string
 	// UpRequests records every Compose().Up request in order.
 	UpRequests []agent.ComposeUpReq
+	// UpGate, when set, holds every Compose().Up until it is closed or
+	// receives, so a test can keep a deployment running.
+	UpGate chan struct{}
 	// CopiedVolumes records Docker().CopyVolume calls as "from>to".
 	CopiedVolumes []string
 	// Volumes is what Docker().VolumeSizes reports.
@@ -83,11 +98,41 @@ type Fake struct {
 
 	// Archives maps archive paths to project-file snapshots.
 	Archives map[string]map[string][]byte
+	// Spools maps SpoolFile paths to their contents until RemoveArchive.
+	Spools map[string][]byte
+
+	// Hashes is what Compose().ConfigHashes returns, keyed by project, and
+	// HashFiles records the extra files each call layered.
+	Hashes    map[string]map[string]string
+	HashFiles map[string][]string
+	// Unmatched is what Compose().UnmatchedHashes returns, keyed by project.
+	Unmatched map[string]map[string]bool
+	// ImageIDs maps an image reference to its local ID for Docker().ImageID;
+	// a reference not in it is an error, as an image not pulled is.
+	ImageIDs map[string]string
+	// Stats, keyed by container ID or name, is what Docker().Stats reports;
+	// an ID not in it is left out, as a container that has gone is.
+	Stats map[string]agent.ContainerStats
+	// Disk is what Docker().DiskUsage reports.
+	Disk agent.DiskUsage
+	// LogLines, keyed by container ID, replace the single default line
+	// Docker().Logs emits. Logs honours Tail and Since over them.
+	LogLines map[string][]agent.LogLine
+	// LogOpts records the options of each Logs call, keyed by container ID.
+	LogOpts map[string][]agent.LogOpts
 
 	Metrics       agent.HostMetrics
 	HTTPResponses map[string]agent.HTTPCheckResult
-	ImageUsage    agent.ImageDiskUsage
-	PruneResult   agent.ImagePruneResult
+	// Probes is what Host().ProbeDomain returns, keyed by hostname; a
+	// hostname not in it gets HealthyProbe, so domains read as working.
+	Probes      map[string]agent.DomainProbe
+	ImageUsage  agent.ImageDiskUsage
+	PruneResult agent.ImagePruneResult
+	// PruneReqs records each PruneImages request; CacheKeeps the limit of
+	// each PruneBuildCache call.
+	PruneReqs   []agent.ImagePruneReq
+	CacheResult agent.BuildCachePruneResult
+	CacheKeeps  []int64
 }
 
 var _ agent.Agent = (*Fake)(nil)
@@ -105,12 +150,21 @@ func New() *Fake {
 		ProxyAvailable: true,
 		GitCommit:      "0000000000000000000000000000000000000000",
 		Archives:       map[string]map[string][]byte{},
+		Spools:         map[string][]byte{},
 		HTTPResponses:  map[string]agent.HTTPCheckResult{},
 		OffBranch:      map[string]bool{},
+		History:        map[string][]agent.GitCommit{},
+		RemoteHeads:    map[string]string{},
 		Volumes:        map[string]int64{},
 		ExecScripts:    map[string]ExecScript{},
 		ExecInput:      map[string][]byte{},
 		ExecCmds:       map[string][]string{},
+		Hashes:         map[string]map[string]string{},
+		HashFiles:      map[string][]string{},
+		Unmatched:      map[string]map[string]bool{},
+		ImageIDs:       map[string]string{},
+		LogLines:       map[string][]agent.LogLine{},
+		LogOpts:        map[string][]agent.LogOpts{},
 		DockerFree:     100 << 30,
 		ProjectsFree:   100 << 30,
 	}
@@ -170,7 +224,15 @@ func (c composeFake) Up(ctx context.Context, req agent.ComposeUpReq, out agent.L
 	}
 	c.f.mu.Lock()
 	c.f.UpRequests = append(c.f.UpRequests, req)
+	gate := c.f.UpGate
 	c.f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	c.f.emit(out, c.f.ComposeLog...)
 	return nil
 }
@@ -217,7 +279,8 @@ func (c composeFake) PS(ctx context.Context, project string) ([]agent.ServiceSta
 	}
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
-	return c.f.Statuses[project], nil
+	// A copy, as compose ps returns a fresh list each call.
+	return slices.Clone(c.f.Statuses[project]), nil
 }
 
 func (c composeFake) Config(ctx context.Context, project string) (agent.ResolvedConfig, error) {
@@ -227,6 +290,25 @@ func (c composeFake) Config(ctx context.Context, project string) (agent.Resolved
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
 	return c.f.Resolved[project], nil
+}
+
+func (c composeFake) ConfigHashes(ctx context.Context, project string, extraFiles []string) (map[string]string, error) {
+	if err := c.f.record(fmt.Sprintf("compose.hashes(%s)", project), nil); err != nil {
+		return nil, err
+	}
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.HashFiles[project] = slices.Clone(extraFiles)
+	return maps.Clone(c.f.Hashes[project]), nil
+}
+
+func (c composeFake) UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error) {
+	if err := c.f.record(fmt.Sprintf("compose.unmatched(%s)", project), nil); err != nil {
+		return nil, err
+	}
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	return maps.Clone(c.f.Unmatched[project]), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -255,12 +337,96 @@ func (d dockerFake) Logs(ctx context.Context, id string, opts agent.LogOpts, out
 	if err := d.f.record(fmt.Sprintf("docker.logs(%s)", id), nil); err != nil {
 		return err
 	}
-	d.f.emit(out, "log line from "+id)
+	d.f.mu.Lock()
+	d.f.LogOpts[id] = append(d.f.LogOpts[id], opts)
+	lines, scripted := d.f.LogLines[id]
+	lines = slices.Clone(lines)
+	d.f.mu.Unlock()
+	if !scripted {
+		d.f.emit(out, "log line from "+id)
+		return nil
+	}
+	if !opts.Since.IsZero() {
+		var after []agent.LogLine
+		for _, l := range lines {
+			if !l.Time.Before(opts.Since) {
+				after = append(after, l)
+			}
+		}
+		lines = after
+	} else {
+		tail := opts.Tail
+		if tail <= 0 {
+			tail = 200
+		}
+		if len(lines) > tail {
+			lines = lines[len(lines)-tail:]
+		}
+	}
+	for _, l := range lines {
+		out(l)
+	}
 	return nil
 }
 
-func (d dockerFake) Stats(ctx context.Context, ids []string) ([]agent.ContainerStats, error) {
-	return nil, d.f.record("docker.stats", nil)
+func (d dockerFake) ImageID(ctx context.Context, ref string) (string, error) {
+	if err := d.f.record(fmt.Sprintf("docker.imageid(%s)", ref), nil); err != nil {
+		return "", err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	id, ok := d.f.ImageIDs[ref]
+	if !ok {
+		return "", fmt.Errorf("no such image: %s", ref)
+	}
+	return id, nil
+}
+
+func (d dockerFake) HubTags(ctx context.Context, repository, contains string) ([]string, error) {
+	if err := d.f.record(fmt.Sprintf("docker.hubtags(%s)", repository), nil); err != nil {
+		return nil, err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	tags, ok := d.f.HubTags[repository]
+	if !ok {
+		return nil, fmt.Errorf("docker hub: repository not found or not public")
+	}
+	var out []string
+	for _, t := range tags {
+		if strings.Contains(t, contains) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (d dockerFake) DiskUsage(ctx context.Context) (agent.DiskUsage, error) {
+	if err := d.f.record("docker.df", nil); err != nil {
+		return agent.DiskUsage{}, err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	return d.f.Disk, nil
+}
+
+func (d dockerFake) Stats(ctx context.Context, ids []string, withCPU bool) ([]agent.ContainerStats, error) {
+	if err := d.f.record("docker.stats", nil); err != nil {
+		return nil, err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	out := make([]agent.ContainerStats, 0, len(ids))
+	for _, id := range ids {
+		if s, ok := d.f.Stats[id]; ok {
+			s.ContainerID = id
+			if !withCPU {
+				s.CPUPercent = 0
+			}
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 func (d dockerFake) ImageTag(ctx context.Context, source, target string) error {
@@ -279,15 +445,56 @@ func (d dockerFake) ImageDiskUsage(ctx context.Context) (agent.ImageDiskUsage, e
 }
 
 func (d dockerFake) PruneImages(ctx context.Context, req agent.ImagePruneReq) (agent.ImagePruneResult, error) {
+	d.f.mu.Lock()
+	d.f.PruneReqs = append(d.f.PruneReqs, req)
+	d.f.mu.Unlock()
 	return d.f.PruneResult, d.f.record("docker.prune", nil)
+}
+
+func (d dockerFake) PruneBuildCache(ctx context.Context, keepBytes int64) (agent.BuildCachePruneResult, error) {
+	d.f.mu.Lock()
+	d.f.CacheKeeps = append(d.f.CacheKeeps, keepBytes)
+	d.f.mu.Unlock()
+	return d.f.CacheResult, d.f.record("docker.buildcache_prune", nil)
 }
 
 func (d dockerFake) Events(ctx context.Context, out func(agent.DockerEvent)) error {
 	if err := d.f.record("docker.events", nil); err != nil {
 		return err
 	}
-	<-ctx.Done()
-	return ctx.Err()
+	ch := make(chan agent.DockerEvent, 16)
+	d.f.mu.Lock()
+	d.f.eventSubs = append(d.f.eventSubs, ch)
+	d.f.mu.Unlock()
+	defer func() {
+		d.f.mu.Lock()
+		for i, c := range d.f.eventSubs {
+			if c == ch {
+				d.f.eventSubs = append(d.f.eventSubs[:i], d.f.eventSubs[i+1:]...)
+				break
+			}
+		}
+		d.f.mu.Unlock()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev := <-ch:
+			out(ev)
+		}
+	}
+}
+
+// EmitDockerEvent sends ev to every running Docker().Events call. It
+// returns how many received it.
+func (f *Fake) EmitDockerEvent(ev agent.DockerEvent) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.eventSubs {
+		ch <- ev
+	}
+	return len(f.eventSubs)
 }
 
 // ---------------------------------------------------------------------------
@@ -295,7 +502,7 @@ func (d dockerFake) Events(ctx context.Context, out func(agent.DockerEvent)) err
 type proxyFake struct{ f *Fake }
 
 func (p proxyFake) Available(ctx context.Context) (agent.ProxyInfo, error) {
-	if err := p.f.record("proxy.available", nil); err != nil {
+	if err := p.f.record("proxy.available", ctx.Err()); err != nil {
 		return agent.ProxyInfo{}, err
 	}
 	p.f.mu.Lock()
@@ -321,6 +528,18 @@ func (p proxyFake) RoutesInstalled(ctx context.Context) (bool, error) {
 	p.f.mu.Lock()
 	defer p.f.mu.Unlock()
 	return p.f.RoutesInstalled, nil
+}
+
+func (p proxyFake) ResumeState(ctx context.Context) (agent.CaddyResume, error) {
+	if err := p.f.record("proxy.resume", nil); err != nil {
+		return "", err
+	}
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	if p.f.Resume == "" {
+		return agent.ResumeOn, nil
+	}
+	return p.f.Resume, nil
 }
 
 func (p proxyFake) CurrentRoutes(ctx context.Context) ([]agent.Route, error) {
@@ -365,6 +584,26 @@ func (s fsFake) DiscoverProjects(ctx context.Context) ([]string, error) {
 		out = append(out, name)
 	}
 	sort.Strings(out)
+	return out, nil
+}
+
+func (s fsFake) SkippedProjects(ctx context.Context) ([]agent.SkippedProject, error) {
+	if err := s.f.record("fs.skipped", nil); err != nil {
+		return nil, err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	var out []agent.SkippedProject
+	for name, files := range s.f.Files {
+		reason := agent.SkipReason(name, func(file string) bool {
+			_, ok := files[file]
+			return ok
+		})
+		if reason != "" {
+			out = append(out, agent.SkippedProject{Name: name, Reason: reason})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
 
@@ -433,7 +672,22 @@ func (s fsFake) EnsureProject(ctx context.Context, project string) (string, erro
 	return "/fake/projects/" + project, nil
 }
 
-func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles map[string][]byte) (agent.ArchiveInfo, error) {
+func (s fsFake) SpoolFile(ctx context.Context, r io.Reader) (string, int64, error) {
+	if err := s.f.record("fs.spool", nil); err != nil {
+		return "", 0, err
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", 0, err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	path := fmt.Sprintf("/fake/backups/.windlass-spool-%d", len(s.f.Spools)+len(s.f.Archives))
+	s.f.Spools[path] = data
+	return path, int64(len(data)), nil
+}
+
+func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles map[string]string) (agent.ArchiveInfo, error) {
 	if err := s.f.record(fmt.Sprintf("fs.archive(%s)", project), nil); err != nil {
 		return agent.ArchiveInfo{}, err
 	}
@@ -449,7 +703,11 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles m
 		snapshot[name] = append([]byte(nil), data...)
 		size += int64(len(data))
 	}
-	for name, data := range extraFiles {
+	for name, src := range extraFiles {
+		data, ok := s.f.Spools[src]
+		if !ok {
+			return agent.ArchiveInfo{}, fmt.Errorf("extra %s: no spooled file %s", name, src)
+		}
 		snapshot[name] = append([]byte(nil), data...)
 		size += int64(len(data))
 	}
@@ -469,6 +727,7 @@ func (s fsFake) RemoveArchive(ctx context.Context, archivePath string) error {
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
 	delete(s.f.Archives, archivePath)
+	delete(s.f.Spools, archivePath)
 	return nil
 }
 
@@ -699,7 +958,11 @@ func (h hostFake) Metrics(ctx context.Context) (agent.HostMetrics, error) {
 }
 
 func (h hostFake) HTTPCheck(ctx context.Context, req agent.HTTPCheckReq) (agent.HTTPCheckResult, error) {
-	if err := h.f.record("host.httpcheck("+req.URL+")", nil); err != nil {
+	call := "host.httpcheck(" + req.URL + ")"
+	if req.Dial != "" {
+		call = "host.httpcheck(" + req.URL + " via " + req.Dial + ")"
+	}
+	if err := h.f.record(call, nil); err != nil {
 		return agent.HTTPCheckResult{}, err
 	}
 	response, ok := h.f.HTTPResponses[req.URL]
@@ -707,6 +970,28 @@ func (h hostFake) HTTPCheck(ctx context.Context, req agent.HTTPCheckReq) (agent.
 		return agent.HTTPCheckResult{StatusCode: 200}, nil
 	}
 	return response, nil
+}
+
+func (h hostFake) ProbeDomain(ctx context.Context, hostname string) (agent.DomainProbe, error) {
+	if err := h.f.record("host.probedomain("+hostname+")", nil); err != nil {
+		return agent.DomainProbe{}, err
+	}
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	if p, ok := h.f.Probes[hostname]; ok {
+		return p, nil
+	}
+	return HealthyProbe(time.Now()), nil
+}
+
+// HealthyProbe is a domain whose DNS points at the server, with Caddy
+// listening and a trusted certificate 60 days from expiry.
+func HealthyProbe(now time.Time) agent.DomainProbe {
+	return agent.DomainProbe{
+		Addresses: []string{"203.0.113.10"}, Local: []string{"203.0.113.10"}, Outbound: "203.0.113.10",
+		Listen80: true, Listen443: true,
+		Cert: &agent.CertInfo{Issuer: "Let's Encrypt R11", NotAfter: now.Add(60 * 24 * time.Hour).UTC(), Trusted: true},
+	}
 }
 
 func (h hostFake) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.LogSink) (agent.GitSyncResult, error) {
@@ -725,6 +1010,42 @@ func (h hostFake) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.L
 		commit = h.f.GitCommit
 	}
 	return agent.GitSyncResult{Commit: commit}, nil
+}
+
+func (h hostFake) GitLog(ctx context.Context, req agent.GitLogReq) (agent.GitLogResult, error) {
+	if err := h.f.record(fmt.Sprintf("host.gitlog(%s,%s..%s)", req.Project, req.From, req.To), nil); err != nil {
+		return agent.GitLogResult{}, err
+	}
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	history := h.f.History[req.Project]
+	from := slices.IndexFunc(history, func(c agent.GitCommit) bool { return c.Hash == req.From })
+	to := slices.IndexFunc(history, func(c agent.GitCommit) bool { return c.Hash == req.To })
+	if from < 0 || to < 0 {
+		return agent.GitLogResult{}, agent.ErrUnknownCommit
+	}
+	res := agent.GitLogResult{Commits: []agent.GitCommit{}}
+	for _, c := range history[min(to, from):from] {
+		if req.Limit > 0 && len(res.Commits) == req.Limit {
+			res.More = true
+			break
+		}
+		res.Commits = append(res.Commits, c)
+	}
+	return res, nil
+}
+
+func (h hostFake) GitRemoteHead(ctx context.Context, req agent.GitRemoteHeadReq) (string, error) {
+	if err := h.f.record(fmt.Sprintf("host.gitremotehead(%s,%s)", req.URL, req.Branch), nil); err != nil {
+		return "", err
+	}
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	head, ok := h.f.RemoteHeads[req.URL+" "+req.Branch]
+	if !ok {
+		return "", agent.ErrBranchNotFound
+	}
+	return head, nil
 }
 
 func (d dockerFake) CopyVolume(ctx context.Context, from, to string, out agent.LogSink) error {

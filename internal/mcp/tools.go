@@ -38,8 +38,8 @@ type Annotations struct {
 
 // Tools returns the catalogue in a stable order: the read-only tools
 // list_projects, get_project, list_deployments, get_deployment, get_logs,
-// get_staging and list_backups, then the deploy-scope tools deploy,
-// restart, rollback, promote and create_backup. No tool returns env values
+// get_staging, list_backups and check_domains, then the deploy-scope tools deploy,
+// cancel_deployment, restart, rollback, promote and create_backup. No tool returns env values
 // or files under a project's env path, none writes files or env, and none
 // exists for routes that refuse tokens.
 func Tools() []Tool {
@@ -109,6 +109,13 @@ var projectParam = param{
 
 var readOnly = Annotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false}
 
+// readOnlyOpenWorld is for read tools that reach outside hosts, as DNS
+// lookups and TLS dials do.
+var readOnlyOpenWorld = Annotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: true}
+
+// hostnameRE is a lower-case DNS name of two labels or more.
+var hostnameRE = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 // destructive is for tools that change what is running: Claude and other
 // clients ask the user before each call.
 var destructive = Annotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false}
@@ -145,7 +152,7 @@ func catalogue() []toolDef {
 				Name:  "get_project",
 				Title: "Get a project",
 				Description: "Get one project's current state: its Compose services with container state, " +
-					"health, image, ports and limits; its domains; and its latest deployment. " +
+					"health, image, ports and limits; its domains; its latest deployment; and any deploy waiting for it to finish. " +
 					"Use this first when asked whether something is up or healthy.",
 				Annotations: readOnly,
 			},
@@ -206,7 +213,8 @@ func catalogue() []toolDef {
 				Name:  "get_staging",
 				Title: "Get staging status",
 				Description: "Compare a project's staging with live: which deployment each is on, whether staging is " +
-					"ahead and can be promoted (and why not), auto-promote, branches, and which Compose files " +
+					"ahead and can be promoted (and why not), auto-promote, whether its domains ask for a password " +
+					"(password_protected; the password is never returned), branches, and which Compose files " +
 					"differ once staging's own hostnames are allowed for. Works from either the live project or " +
 					"its staging. It does not compare env keys or values.",
 				Annotations: readOnly,
@@ -230,17 +238,48 @@ func catalogue() []toolDef {
 		},
 		{
 			Tool: Tool{
+				Name:  "check_domains",
+				Title: "Check domains",
+				Description: "Check a project's domains from the server: whether DNS points at this server " +
+					"(Cloudflare-proxied records named as such), whether Caddy accepts connections on 80 and 443, " +
+					"the certificate Caddy serves and when it expires, whether Caddy has the route, and whether " +
+					"the service's container is running. Each check is ok, warn, fail or unknown with a reason. " +
+					"It runs on the server, so it proves the listener, not an outside firewall. Use it when a " +
+					"domain does not load or HTTPS fails.",
+				Annotations: readOnlyOpenWorld,
+			},
+			params: []param{projectParam, {
+				name: "hostname", kind: kindString, pattern: hostnameRE, maxLen: 253,
+				description: "Check only this domain. Default: every domain of the project.",
+			}},
+			run: checkDomains,
+		},
+		{
+			Tool: Tool{
 				Name:  "deploy",
 				Title: "Deploy a project",
 				Description: "Deploy a project now, as the panel's Deploy button does: a Git project pulls the newest " +
 					"commit of its branch, then docker compose up runs. Returns the new deployment's number at once; " +
-					"the deployment carries on in the background, so follow it with get_deployment. Fails if a " +
-					"deployment is already running. To change what is deployed, change the code or Compose file in " +
+					"the deployment carries on in the background, so follow it with get_deployment. If a deployment " +
+					"is already running, the deploy waits and starts when it finishes: the answer says waiting, with " +
+					"no number yet, and cancel_deployment drops it. To change what is deployed, change the code or Compose file in " +
 					"Git first; this server cannot edit files or env. " + stagingHint,
 				Annotations: destructive,
 			},
 			params:   []param{projectParam, confirmParam},
 			run:      deployProject,
+			minScope: scopeDeploy,
+		},
+		{
+			Tool: Tool{
+				Name:  "cancel_deployment",
+				Title: "Cancel a waiting deploy",
+				Description: "Cancel a project's deploy that is waiting for the running deployment to finish. " +
+					"It never stops a deployment already running. get_project shows whether one is waiting.",
+				Annotations: destructive,
+			},
+			params:   []param{projectParam, confirmParam},
+			run:      cancelDeployment,
 			minScope: scopeDeploy,
 		},
 		{

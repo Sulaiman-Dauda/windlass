@@ -19,6 +19,10 @@ export default function FilesTab({ project }: { project: string }) {
   // Open compose.yaml by default, or the first file when there is none.
   const selected = list.some((f) => f.name === chosen) ? chosen : (list[0]?.name ?? null);
 
+  // On a phone the editor sits under the list, so the list's length must be
+  // known before either paints.
+  if (files.isPending) return <Skeleton className="h-[420px] w-full rounded-card" />;
+
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
       <Card className="h-fit overflow-hidden">
@@ -26,8 +30,7 @@ export default function FilesTab({ project }: { project: string }) {
           <h3 className="text-sm font-semibold text-fg">Files</h3>
           {files.data && <span className="text-xs text-fg3">{list.length}</span>}
         </div>
-        <ul className="max-h-[60vh] overflow-y-auto p-1.5">
-          {files.isLoading && [0, 1, 2].map((i) => <Skeleton key={i} className="m-1.5 h-5" />)}
+        <ul className="max-h-[60vh] overflow-y-auto p-1.5 [scrollbar-gutter:stable]">
           {list.map((f) => (
             <li key={f.name}>
               <button
@@ -90,7 +93,7 @@ function Editor({ project, path }: { project: string; path: string }) {
     <Card className="min-w-0 overflow-hidden">
       <div className="flex flex-wrap items-center gap-3 border-b border-hairline px-4 py-2.5">
         <Icon name="file" size={16} className="text-fg3" />
-        <span className="font-mono text-sm font-medium text-fg">{path}</span>
+        <span className="font-mono text-xs font-medium text-fg">{path}</span>
         {dirty && <Tag tone="warn">Unsaved</Tag>}
         {!editable && <Tag>Read only</Tag>}
         {editable && (
@@ -111,7 +114,8 @@ function Editor({ project, path }: { project: string; path: string }) {
         )}
       </div>
       {draft === null ? (
-        <div className="space-y-2 p-4">
+        // The editor's own height, so the footer stays put when the file arrives.
+        <div className="h-[min(68vh,720px)] min-h-[360px] space-y-2 p-4">
           <Skeleton className="h-4 w-2/3" />
           <Skeleton className="h-4 w-1/2" />
           <Skeleton className="h-4 w-3/5" />
@@ -142,7 +146,7 @@ function CodeEditor({
   const lines = value.split("\n").length;
 
   return (
-    <div className="flex h-[min(68vh,720px)] min-h-[360px] bg-surface font-mono text-[13px] leading-6">
+    <div className="flex h-[min(68vh,720px)] min-h-[360px] bg-surface font-mono text-xs leading-6">
       <div
         ref={gutter}
         aria-hidden="true"

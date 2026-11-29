@@ -13,6 +13,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"regexp"
 	"time"
@@ -26,6 +27,43 @@ var projectNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 // Agent implementation enforces this; services validate it up front too.
 func ValidProjectName(name string) bool {
 	return projectNameRe.MatchString(name)
+}
+
+// SkippedProject is a directory in the projects root that looks like a
+// Compose project but is not discovered, with the reason in words a person
+// can act on.
+type SkippedProject struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// SkipReason says why the directory name is not discovered as a project,
+// where has reports whether a file exists in it. It returns "" when the
+// directory is discovered or holds no Compose file at all. Both agents use
+// it so the rule lives in one place.
+func SkipReason(name string, has func(file string) bool) string {
+	if len(name) > 0 && name[0] == '.' {
+		return ""
+	}
+	project := has("compose.yaml") || has("compose.yml")
+	legacy := ""
+	for _, f := range []string{"docker-compose.yml", "docker-compose.yaml"} {
+		if has(f) {
+			legacy = f
+			break
+		}
+	}
+	switch {
+	case !project && legacy == "":
+		return ""
+	case !ValidProjectName(name):
+		return "the name is not a valid project name: rename the directory to lowercase " +
+			"letters, digits, - and _, starting with a letter or digit"
+	case !project:
+		return "it has " + legacy + " but no compose.yaml: rename the file to compose.yaml " +
+			"and scan again"
+	}
+	return ""
 }
 
 type Agent interface {
@@ -54,9 +92,11 @@ type NodeInfo struct {
 // callbacks receive lines as they happen; over a future wire transport this
 // becomes a server-streaming RPC.
 type LogLine struct {
-	Stream string    `json:"stream"` // "stdout" | "stderr"
-	Text   string    `json:"text"`
-	Time   time.Time `json:"time"`
+	Stream string `json:"stream"` // "stdout" | "stderr"
+	Text   string `json:"text"`
+	// Time is when the line was written: Docker's timestamp for container
+	// logs, the time it was read for command output.
+	Time time.Time `json:"time"`
 }
 
 type LogSink func(LogLine)
@@ -80,6 +120,19 @@ type ComposeAgent interface {
 	// Config validates and resolves the project via `compose config`,
 	// returning the fully-resolved model (for image refs, ports, volumes).
 	Config(ctx context.Context, project string) (ResolvedConfig, error)
+	// ConfigHashes runs `compose config --hash '*'` with the project's own
+	// files and then extraFiles, the way Up layers them. Each service maps to
+	// the hash Compose puts in a container's com.docker.compose.config-hash
+	// label, so a container whose label differs runs a configuration the
+	// files no longer describe.
+	ConfigHashes(ctx context.Context, project string, extraFiles []string) (map[string]string, error)
+	// UnmatchedHashes lists the services whose ConfigHashes value cannot
+	// match their container's label on the installed Compose. From v2.22.0
+	// until v5.5.0, `config --hash` leaves env_file out while `up` hashes the
+	// service with it merged (docker/compose#14001), so every service with an
+	// env_file reads as changed. On other versions, or a Compose too old to
+	// list env files (before v2.35.0), it returns none.
+	UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error)
 	// Create runs `compose create`, which makes the project's network,
 	// volumes and containers without starting anything. A staging seed uses
 	// it so the volumes exist, labelled as Compose's own, before data is
@@ -109,6 +162,12 @@ type ServiceStatus struct {
 	PublishedPorts []PortBinding `json:"published_ports,omitempty"`
 	MemoryLimit    int64         `json:"memory_limit,omitempty"`
 	CPULimit       float64       `json:"cpu_limit,omitempty"`
+	// ContainerPorts are the ports compose.yaml declares for the service,
+	// so a domain form can offer them instead of guessing.
+	ContainerPorts []int `json:"container_ports,omitempty"`
+	// MemoryBytes is the container's memory in use, as docker stats shows
+	// it. Set only when the caller asks for stats and the container runs.
+	MemoryBytes uint64 `json:"memory_bytes,omitempty"`
 }
 
 type PortBinding struct {
@@ -192,13 +251,24 @@ type DockerAgent interface {
 	ListContainers(ctx context.Context, filter ContainerFilter) ([]Container, error)
 	// Logs streams container output; follow=false returns the tail and ends.
 	Logs(ctx context.Context, containerID string, opts LogOpts, out LogSink) error
-	Stats(ctx context.Context, containerIDs []string) ([]ContainerStats, error)
+	// Stats reads one sample per container, in parallel. withCPU makes the
+	// daemon take a second sample a second later so CPUPercent is set;
+	// without it the read returns at once and CPUPercent is 0. A container
+	// that has gone away is left out rather than failing the call.
+	Stats(ctx context.Context, containerIDs []string, withCPU bool) ([]ContainerStats, error)
 	// ImageTag applies a tag to an existing image (rollback bookkeeping).
 	ImageTag(ctx context.Context, source, target string) error
 	// ImageDigest resolves an image reference to its content digest.
 	ImageDigest(ctx context.Context, ref string) (string, error)
 	ImageDiskUsage(ctx context.Context) (ImageDiskUsage, error)
 	PruneImages(ctx context.Context, req ImagePruneReq) (ImagePruneResult, error)
+	// PruneBuildCache trims unused build cache until at most keepBytes is
+	// left, in Docker's own builder and in the builder Compose builds with.
+	// Behind the installer's socket proxy that is a buildx_buildkit_default
+	// container: the proxy refuses Docker's /grpc endpoint, so buildx falls
+	// back to running BuildKit in a container, out of reach of Docker's own
+	// build prune.
+	PruneBuildCache(ctx context.Context, keepBytes int64) (BuildCachePruneResult, error)
 	// Events streams Docker daemon events (health, restarts) until ctx ends.
 	Events(ctx context.Context, out func(DockerEvent)) error
 	// RegistryLogin authenticates the host to a container registry.
@@ -217,6 +287,43 @@ type DockerAgent interface {
 	VolumeSizes(ctx context.Context) (map[string]int64, error)
 	// FreeSpace reports the bytes free where Docker keeps its volumes.
 	FreeSpace(ctx context.Context) (uint64, error)
+	// DiskUsage reports what Docker holds on disk, split by kind, in one
+	// call to the daemon. Volume sizes make it slow on a big host, so
+	// callers cache it.
+	DiskUsage(ctx context.Context) (DiskUsage, error)
+	// ImageID resolves an image reference to the local image ID, the value
+	// a container created from it reports. A reference with no local image
+	// is an error.
+	ImageID(ctx context.Context, ref string) (string, error)
+	// HubTags lists the tags of a public Docker Hub repository, given as
+	// namespace/name ("library/nginx"), most recently pushed first. A
+	// non-empty contains keeps only tags with that text in them. It reads at
+	// most a few hundred tags. A repository Docker Hub does not serve
+	// publicly is an error.
+	HubTags(ctx context.Context, repository, contains string) ([]string, error)
+}
+
+// DiskUsage is Docker's disk use by kind. Reclaimable is what Docker counts
+// as unused: images no container uses, stopped containers, volumes no
+// container mounts, and build cache not in use.
+//
+// BuildCache includes the state volume of any buildx BuildKit container,
+// which Docker itself counts as a volume and reports a build cache of 0
+// for. Those volumes are taken out of Volumes so nothing counts twice.
+// Docker cannot say how much of such a volume is reclaimable, so its bytes
+// add to Bytes only.
+type DiskUsage struct {
+	Images     DiskUsageKind `json:"images"`
+	Containers DiskUsageKind `json:"containers"`
+	Volumes    DiskUsageKind `json:"volumes"`
+	BuildCache DiskUsageKind `json:"build_cache"`
+}
+
+type DiskUsageKind struct {
+	Count            int64 `json:"count"`
+	ActiveCount      int64 `json:"active_count"`
+	Bytes            int64 `json:"bytes"`
+	ReclaimableBytes int64 `json:"reclaimable_bytes"`
 }
 
 type ImageDiskUsage struct {
@@ -234,6 +341,18 @@ type ImagePruneReq struct {
 type ImagePruneResult struct {
 	Deleted        int   `json:"deleted"`
 	ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	// Failed counts images Docker refused to remove, and Errors gives the
+	// first few reasons, so a clean-up that removed nothing says why.
+	Failed int      `json:"failed"`
+	Errors []string `json:"errors,omitempty"`
+}
+
+type BuildCachePruneResult struct {
+	// ReclaimedBytes is exact for Docker's own builder. For a BuildKit
+	// container it is read from buildx's summary, which rounds to three
+	// figures (20.9GB).
+	ReclaimedBytes int64    `json:"reclaimed_bytes"`
+	Errors         []string `json:"errors,omitempty"`
 }
 
 type ContainerFilter struct {
@@ -250,6 +369,16 @@ type Container struct {
 	RestartCount   int    `json:"restart_count"`
 	ComposeProject string `json:"compose_project,omitempty"`
 	ComposeService string `json:"compose_service,omitempty"`
+	// ComposeWorkingDir is the directory Compose ran in when it created the
+	// container, from the com.docker.compose.project.working_dir label.
+	ComposeWorkingDir string `json:"compose_working_dir,omitempty"`
+	// ConfigHash is the com.docker.compose.config-hash label: the hash of
+	// the service configuration Compose created the container from.
+	ConfigHash string `json:"config_hash,omitempty"`
+	// ImageID is the local ID of the image the container runs.
+	ImageID string `json:"image_id,omitempty"`
+	// Volumes names the Docker volumes the container mounts.
+	Volumes []string `json:"volumes,omitempty"`
 	// IPAddress is the container's address on its first network, reachable
 	// from the host on standard bridge networking; used for proxy upstreams.
 	IPAddress string    `json:"ip_address,omitempty"`
@@ -259,6 +388,10 @@ type Container struct {
 type LogOpts struct {
 	Follow bool `json:"follow"`
 	Tail   int  `json:"tail"` // 0 = default (e.g. 200 lines)
+	// Since starts the logs after this time and returns every line from
+	// then on, so Tail is ignored. A merged follow uses it to pick up where
+	// the tail it already sent ended.
+	Since time.Time `json:"since,omitzero"`
 }
 
 type ContainerStats struct {
@@ -276,6 +409,12 @@ type DockerEvent struct {
 	ID     string    `json:"id"`
 	Name   string    `json:"name"`
 	Time   time.Time `json:"time"`
+	// Project and Service are the container's Compose labels, empty for a
+	// container Compose did not create.
+	Project string `json:"project,omitempty"`
+	Service string `json:"service,omitempty"`
+	// ExitCode is set on "die" events.
+	ExitCode string `json:"exit_code,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -294,10 +433,33 @@ type ProxyAgent interface {
 	// object. A Caddy reload or restart loads its own config file and drops
 	// every object added through the admin API.
 	RoutesInstalled(ctx context.Context) (bool, error)
+	// ResumeState reports whether a Caddy restart keeps the Windlass routes.
+	ResumeState(ctx context.Context) (CaddyResume, error)
 	// ApplyPanelDomain converges the separately owned panel route. An empty
 	// hostname removes that route without touching application/user routes.
 	ApplyPanelDomain(ctx context.Context, hostname string) error
 }
+
+// CaddyResume says what a Caddy restart does to the routes Windlass applied.
+type CaddyResume string
+
+const (
+	// ResumeOn: Caddy runs with the installer's --resume drop-in and starts
+	// from the config Windlass last applied.
+	ResumeOn CaddyResume = "on"
+	// ResumeOff: Caddy still has the installer's admin-only Caddyfile but no
+	// drop-in, so a restart drops every route until Windlass restores them.
+	// Rerunning the installer with --caddy-resume fixes it.
+	ResumeOff CaddyResume = "off"
+	// ResumeNotOurs: Caddy has a Caddyfile someone else wrote, is not a
+	// systemd service, or cannot be read from here (container installs).
+	// Windlass leaves its restart behaviour alone.
+	ResumeNotOurs CaddyResume = "not_ours"
+	// ResumeIgnoresCaddyfile: the drop-in is there but the Caddyfile is no
+	// longer the admin-only one, so Caddy ignores its edits on reload and
+	// restart. Removing the drop-in hands Caddy back to the Caddyfile.
+	ResumeIgnoresCaddyfile CaddyResume = "ignores_caddyfile"
+)
 
 type ProxyInfo struct {
 	Available bool   `json:"available"`
@@ -314,6 +476,16 @@ type Route struct {
 	// NoIndex adds "X-Robots-Tag: noindex" to every response, so search
 	// engines leave a staging site out.
 	NoIndex bool `json:"no_index,omitempty"`
+	// BasicAuth asks every visitor for this account before anything else
+	// runs. Nil leaves the route open.
+	BasicAuth *RouteAuth `json:"basic_auth,omitempty"`
+}
+
+// RouteAuth is one HTTP basic auth account. Hash is bcrypt, never the
+// password.
+type RouteAuth struct {
+	User string `json:"user"`
+	Hash string `json:"hash"`
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +498,9 @@ type FSAgent interface {
 	// compose.yaml or compose.yml. It is the basis for rebuilding SQLite's
 	// project index from the filesystem.
 	DiscoverProjects(ctx context.Context) ([]string, error)
+	// SkippedProjects names the directories that hold a Compose file but
+	// are not discovered, so a scan can say why instead of staying silent.
+	SkippedProjects(ctx context.Context) ([]SkippedProject, error)
 	ReadFile(ctx context.Context, project, rel string) ([]byte, error)
 	// WriteFile writes atomically (temp file + rename).
 	WriteFile(ctx context.Context, project, rel string, data []byte, mode fs.FileMode) error
@@ -336,10 +511,17 @@ type FSAgent interface {
 	RemoveProject(ctx context.Context, project string) error
 	// ArchiveProject writes a tar.gz of the project directory into the
 	// node's backups dir and returns its absolute path and size. Extra files
-	// are injected into the archive without modifying the live project.
-	ArchiveProject(ctx context.Context, project string, extraFiles map[string][]byte) (ArchiveInfo, error)
+	// are injected into the archive without modifying the live project:
+	// extraFiles maps an archive path to a file SpoolFile wrote, which the
+	// archive copies from disk so a large dump never sits in memory.
+	ArchiveProject(ctx context.Context, project string, extraFiles map[string]string) (ArchiveInfo, error)
+	// SpoolFile copies r into a new private file in the backups dir and
+	// returns its path and size. The caller removes it with RemoveArchive.
+	SpoolFile(ctx context.Context, r io.Reader) (path string, size int64, err error)
 	// RestoreProject replaces the project directory contents with the
-	// archive's (which must have been produced by ArchiveProject).
+	// archive's (which must have been produced by ArchiveProject). An error
+	// matching ErrRestoreLeftover means the restore is in place but the old
+	// files could not all be removed.
 	RestoreProject(ctx context.Context, project, archivePath string) error
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
@@ -357,6 +539,15 @@ type FSAgent interface {
 	// FreeSpace reports the bytes free on the projects volume.
 	FreeSpace(ctx context.Context) (uint64, error)
 }
+
+// BackupStagingDir is the project-relative directory a restore extracts a
+// backup's database dump into. ArchiveProject never archives it.
+const BackupStagingDir = ".windlass/backup"
+
+// ErrRestoreLeftover is a restore that put the archive in place but could
+// not remove every file it replaced, such as one a container owns. The
+// error names the hidden directory those files were moved to.
+var ErrRestoreLeftover = errors.New("restored, but the replaced files could not all be removed")
 
 type ArchiveInfo struct {
 	Path string `json:"path"`
@@ -415,16 +606,107 @@ type HostAgent interface {
 	HTTPCheck(ctx context.Context, req HTTPCheckReq) (HTTPCheckResult, error)
 	// GitSync clones or updates a repository into a project directory.
 	GitSync(ctx context.Context, req GitSyncReq, out LogSink) (GitSyncResult, error)
+	// GitLog lists the commits in a project's checkout that To has and From
+	// does not, newest first. It reads only the local repository.
+	GitLog(ctx context.Context, req GitLogReq) (GitLogResult, error)
+	// GitRemoteHead reads the commit a branch points at on the remote,
+	// without touching any checkout.
+	GitRemoteHead(ctx context.Context, req GitRemoteHeadReq) (string, error)
+	// ProbeDomain looks a hostname up in DNS, says which answers are this
+	// server's own addresses, checks Caddy's listeners on 80 and 443, and
+	// reads the certificate Caddy serves for the hostname. Every check runs
+	// from this server: it proves the listener, not the firewall.
+	ProbeDomain(ctx context.Context, hostname string) (DomainProbe, error)
 }
+
+// DomainProbe is what ProbeDomain found. A failed step leaves its error
+// text and does not stop the others.
+type DomainProbe struct {
+	// Addresses are the DNS answers (A and AAAA).
+	Addresses []string `json:"addresses"`
+	// NotFound is true when DNS says the name has no records.
+	NotFound bool   `json:"not_found,omitempty"`
+	DNSError string `json:"dns_error,omitempty"`
+	// Local lists the answers this server can bind, so its own addresses.
+	Local []string `json:"local"`
+	// Outbound is the source address this server uses to reach the
+	// internet. A private one means the server sits behind NAT, and its
+	// public address cannot be read from here.
+	Outbound string `json:"outbound,omitempty"`
+	// Listen80 and Listen443 say whether Caddy accepts connections there.
+	Listen80  bool `json:"listen_80"`
+	Listen443 bool `json:"listen_443"`
+	// Cert is the certificate Caddy presents for the hostname; nil when
+	// the TLS handshake failed, with the reason in CertError.
+	Cert      *CertInfo `json:"cert,omitempty"`
+	CertError string    `json:"cert_error,omitempty"`
+}
+
+// CertInfo describes a served certificate.
+type CertInfo struct {
+	Issuer   string    `json:"issuer"`
+	NotAfter time.Time `json:"not_after"`
+	// Trusted is true when the chain verifies against the system roots for
+	// the hostname; VerifyError says why not.
+	Trusted     bool   `json:"trusted"`
+	VerifyError string `json:"verify_error,omitempty"`
+}
+
+type GitLogReq struct {
+	Project string `json:"project"`
+	// Subdir holding the checkout (default "src").
+	Subdir string `json:"subdir,omitempty"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	// Limit caps the commits returned; More says whether there were others.
+	Limit int `json:"limit"`
+}
+
+type GitCommit struct {
+	Hash    string    `json:"hash"`
+	Subject string    `json:"subject"`
+	Author  string    `json:"author"`
+	Time    time.Time `json:"time"`
+}
+
+type GitLogResult struct {
+	Commits []GitCommit `json:"commits"`
+	More    bool        `json:"more"`
+}
+
+// ErrUnknownCommit is returned by GitLog when the checkout does not have
+// From or To, as after a force push or when the two projects track
+// unrelated histories.
+var ErrUnknownCommit = errors.New("commit is not in the checkout")
+
+type GitRemoteHeadReq struct {
+	URL    string `json:"url"`
+	Branch string `json:"branch"`
+	// Token as in GitSyncReq; never written to disk.
+	Token string `json:"token,omitempty"`
+}
+
+// ErrBranchNotFound is returned by GitRemoteHead when the remote has no
+// such branch.
+var ErrBranchNotFound = errors.New("branch not found at the remote")
 
 type HTTPCheckReq struct {
 	URL     string `json:"url"`
 	Timeout int    `json:"timeout_seconds"`
+	// Dial, an IP and port, sends the request there over plain HTTP instead,
+	// with the URL's host as the Host header, the way Caddy proxies it. A
+	// staging's checks use it to get past the password on its domain.
+	Dial string `json:"dial,omitempty"`
 }
 
 type HTTPCheckResult struct {
 	StatusCode int    `json:"status_code"`
 	Body       string `json:"body"`
+	// BehindPassword is set when Dial could not connect (Windlass in a
+	// container cannot reach app networks), the check went through the URL
+	// instead, and the staging password answered it: the route is up, but
+	// the app behind it was not checked.
+	BehindPassword bool `json:"behind_password,omitempty"`
 }
 
 type HostMetrics struct {

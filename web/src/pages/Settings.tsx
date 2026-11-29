@@ -1,11 +1,16 @@
-import { useEffect, useState, type ChangeEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ChangeEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, useLocation, useParams, useSearchParams } from "react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import { useMe, useCan } from "../api/auth";
-import { useUpdateCheck } from "../api/system";
+import { meQuery, useMe, useCan } from "../api/auth";
+import { updateCheckQuery, useUpdateCheck } from "../api/system";
+import { AuditLogSection } from "../components/AuditLog";
+import { AlertChannels } from "../components/AlertChannels";
 import { SCOPE_LABEL, useTokens, type APIToken, type CreatedToken } from "../api/tokens";
+import { deleteUserToken, userTokensKey } from "../api/userTokens";
 import { Page, Callout, FormError } from "../ui/Page";
+import { Skeleton } from "../ui/Skeleton";
+import { StableLabel } from "../ui/Stable";
 import { Card, CardHeader, CardFooter } from "../ui/Card";
 import { Button, IconButton, btn } from "../ui/Button";
 import { Input, Select, Field, Switch } from "../ui/Field";
@@ -17,7 +22,7 @@ import { useTheme, type ThemeMode } from "../ui/theme";
 import { useConfirm } from "../ui/Modal";
 import { useToast, errorText } from "../ui/Toast";
 import { cn } from "../ui/cn";
-import { formatBytes, formatDate, timeAgo } from "../ui/format";
+import { formatBytes, formatDate, formatDateTime, plural, timeAgo } from "../ui/format";
 
 interface Connection {
   id: number;
@@ -35,7 +40,9 @@ const TABS: { value: string; label: string; icon: IconName; admin?: boolean }[] 
   { value: "git", label: "Git", icon: "gitBranch", admin: true },
   { value: "registries", label: "Registries", icon: "package", admin: true },
   { value: "backups", label: "Backups", icon: "archive", admin: true },
+  { value: "alerts", label: "Alerts", icon: "bolt", admin: true },
   { value: "system", label: "System", icon: "server", admin: true },
+  { value: "audit", label: "Audit log", icon: "shield", admin: true },
 ];
 
 export default function Settings() {
@@ -43,6 +50,7 @@ export default function Settings() {
   const can = useCan();
   const tabs = TABS.filter((t) => !t.admin || can("admin"));
   const current = tabs.find((t) => t.value === tab);
+  const sectionLoading = useSectionLoading(tab ?? "", can("admin"));
 
   if (!current) {
     return <Navigate to="/settings/general" replace />;
@@ -73,13 +81,16 @@ export default function Settings() {
               {({ isActive }) => (
                 <>
                   <Icon name={t.icon} size={16} className={isActive ? "text-accent" : "text-fg3"} />
-                  {t.label}
+                  <StableLabel>{t.label}</StableLabel>
                 </>
               )}
             </NavLink>
           ))}
         </nav>
 
+        {sectionLoading ? (
+          <Skeleton className="h-[420px] w-full rounded-card" />
+        ) : (
         <div className="min-w-0 space-y-6">
           {tab === "general" && (
             <>
@@ -99,16 +110,76 @@ export default function Settings() {
           {tab === "git" && <GitConnections />}
           {tab === "registries" && <RegistryCredentials />}
           {tab === "backups" && <S3DestinationSection />}
+          {tab === "alerts" && <AlertChannels />}
+          {tab === "audit" && <AuditLogSection />}
           {tab === "system" && (
             <>
               <UpdateSection />
               <DockerStorageSection />
+              <DiskWarningSection />
+              <TagSuggestionSection />
             </>
           )}
         </div>
+        )}
       </div>
     </Page>
   );
+}
+
+// ---------- Shared reads ----------
+// The sections own these reads; the page also starts them so a section with
+// several cards can wait for all of them before painting (see useSectionLoading).
+
+const usersQuery = (admin: boolean) =>
+  queryOptions<AdminUser[]>({ queryKey: ["users"], queryFn: () => api("/users"), retry: false, enabled: admin });
+const githubAppQuery = (admin: boolean) =>
+  queryOptions<GitHubAppStatus>({
+    queryKey: ["system", "github-app"],
+    queryFn: () => api("/system/github-app"),
+    retry: false,
+    enabled: admin,
+  });
+const oauthProvidersQuery = queryOptions<{ github: boolean; google: boolean }>({
+  queryKey: ["auth", "oauth-providers"],
+  queryFn: () => api("/auth/oauth/providers"),
+});
+const cleanupQuery = queryOptions<CleanupState>({
+  queryKey: ["system", "docker", "cleanup"],
+  queryFn: () => api("/system/docker/cleanup"),
+  retry: false,
+});
+const attentionSettingsQuery = queryOptions<AttentionSettings>({
+  queryKey: ["system", "attention", "settings"],
+  queryFn: () => api("/system/attention/settings"),
+  retry: false,
+});
+const deploySettingsQuery = queryOptions<DeploySettings>({
+  queryKey: ["system", "deploy", "settings"],
+  queryFn: () => api("/system/deploy/settings"),
+  retry: false,
+});
+
+// Reads that decide whether a card shows at all, or how tall it is. A section
+// paints once they have all answered, so a card that answers late cannot
+// push the ones below it. Slow reads (docker system df) are left out: their
+// cards keep a fixed size and fill in. A read for another tab stays disabled.
+function useSectionLoading(tab: string, admin: boolean) {
+  const auth = tab === "auth";
+  const system = tab === "system";
+  const reads = useQueries({
+    queries: [
+      { ...meQuery, enabled: auth },
+      { ...usersQuery(admin), enabled: auth && admin },
+      { ...githubAppQuery(admin), enabled: auth && admin },
+      { ...oauthProvidersQuery, enabled: auth },
+      { ...updateCheckQuery(admin), enabled: system && admin },
+      { ...cleanupQuery, enabled: system },
+      { ...attentionSettingsQuery, enabled: system },
+      { ...deploySettingsQuery, enabled: system },
+    ],
+  });
+  return reads.some((q) => q.isLoading);
 }
 
 // ---------- Layout helpers ----------
@@ -215,7 +286,7 @@ function PanelDomainSection() {
             <StatusPill tone={status.data.proxy_available ? "ok" : "warn"} live={status.data.proxy_available}>
               {status.data.proxy_available ? "Active" : "Caddy unavailable"}
             </StatusPill>
-            <a className="font-mono text-sm text-accent hover:underline" href={status.data.url}>
+            <a className="font-mono text-xs text-accent hover:underline" href={status.data.url}>
               {status.data.url}
             </a>
           </div>
@@ -396,12 +467,7 @@ const githubAppErrors: Record<string, string> = {
 
 function GitHubAppSection() {
   const can = useCan();
-  const app = useQuery<GitHubAppStatus>({
-    queryKey: ["system", "github-app"],
-    queryFn: () => api("/system/github-app"),
-    retry: false,
-    enabled: can("admin"),
-  });
+  const app = useQuery(githubAppQuery(can("admin")));
 
   const [searchParams, setSearchParams] = useSearchParams();
   const created = searchParams.get("github_app");
@@ -466,10 +532,7 @@ function OAuthAppsSection() {
   const qc = useQueryClient();
   const can = useCan();
   const toast = useToast();
-  const providers = useQuery<{ github: boolean; google: boolean }>({
-    queryKey: ["auth", "oauth-providers"],
-    queryFn: () => api("/auth/oauth/providers"),
-  });
+  const providers = useQuery(oauthProvidersQuery);
 
   const [provider, setProvider] = useState("github");
   const [clientId, setClientId] = useState("");
@@ -961,10 +1024,50 @@ const scopeCanReadSecrets = (scope: APIToken["scope"]) => scope === "write" || s
 
 const EXPIRY_DAYS = [7, 30, 90, 180, 365];
 
+// One token row, shared by your own tokens and the tokens an admin opens for a user.
+function TokenRow({ t, onRevoke }: { t: APIToken; onRevoke: (id: number) => void }) {
+  const confirm = useConfirm();
+  const active = !t.revoked_at && !t.expired;
+  return (
+    <ListRow
+      removeLabel={`Revoke ${t.name}`}
+      onRemove={
+        active
+          ? async () => {
+              if (
+                await confirm({
+                  title: `Revoke ${t.name}?`,
+                  body: "Anything using it stops working straight away. This cannot be undone.",
+                  confirmLabel: "Revoke token",
+                })
+              )
+                onRevoke(t.id);
+            }
+          : undefined
+      }
+    >
+      <Icon name="key" size={16} className={active ? "text-fg2" : "text-fg3"} />
+      <span className={cn("font-medium", active ? "text-fg" : "text-fg3")}>{t.name}</span>
+      <span className="font-mono text-xs text-fg3">{t.prefix}…</span>
+      <Tag tone={t.scope === "admin" ? "accent" : "idle"}>{SCOPE_LABEL[t.scope]}</Tag>
+      {t.can_read_secrets && <Tag tone="warn">Env values</Tag>}
+      {t.revoked_at ? (
+        <Tag tone="err">Revoked</Tag>
+      ) : t.expired ? (
+        <Tag tone="err">Expired</Tag>
+      ) : (
+        <span className="text-xs text-fg3">Expires {formatDate(t.expires_at)}</span>
+      )}
+      <span className="text-xs text-fg3">
+        {t.last_used_at ? `Used ${timeAgo(t.last_used_at)}${t.last_used_ip ? ` from ${t.last_used_ip}` : ""}` : "Never used"}
+      </span>
+    </ListRow>
+  );
+}
+
 function APITokensSection() {
   const qc = useQueryClient();
   const toast = useToast();
-  const confirm = useConfirm();
   const can = useCan();
   const tokens = useTokens();
 
@@ -1072,45 +1175,9 @@ function APITokensSection() {
 
       {tokens.data && tokens.data.length > 0 ? (
         <ul className="divide-y divide-hairline border-t border-hairline">
-          {tokens.data.map((t) => {
-            const active = !t.revoked_at && !t.expired;
-            return (
-              <ListRow
-                key={t.id}
-                removeLabel={`Revoke ${t.name}`}
-                onRemove={
-                  active
-                    ? async () => {
-                        if (
-                          await confirm({
-                            title: `Revoke ${t.name}?`,
-                            body: "Anything using it stops working straight away. This cannot be undone.",
-                            confirmLabel: "Revoke token",
-                          })
-                        )
-                          revoke.mutate(t.id);
-                      }
-                    : undefined
-                }
-              >
-                <Icon name="key" size={16} className={active ? "text-fg2" : "text-fg3"} />
-                <span className={cn("font-medium", active ? "text-fg" : "text-fg3")}>{t.name}</span>
-                <span className="font-mono text-xs text-fg3">{t.prefix}…</span>
-                <Tag tone={t.scope === "admin" ? "accent" : "idle"}>{SCOPE_LABEL[t.scope]}</Tag>
-                {t.can_read_secrets && <Tag tone="warn">Env values</Tag>}
-                {t.revoked_at ? (
-                  <Tag tone="err">Revoked</Tag>
-                ) : t.expired ? (
-                  <Tag tone="err">Expired</Tag>
-                ) : (
-                  <span className="text-xs text-fg3">Expires {formatDate(t.expires_at)}</span>
-                )}
-                <span className="text-xs text-fg3">
-                  {t.last_used_at ? `Used ${timeAgo(t.last_used_at)}${t.last_used_ip ? ` from ${t.last_used_ip}` : ""}` : "Never used"}
-                </span>
-              </ListRow>
-            );
-          })}
+          {tokens.data.map((t) => (
+            <TokenRow key={t.id} t={t} onRevoke={(id) => revoke.mutate(id)} />
+          ))}
         </ul>
       ) : (
         tokens.data && <CardFooter note="No tokens yet." />
@@ -1136,7 +1203,7 @@ function UsersSection() {
   const confirm = useConfirm();
   const can = useCan();
   const me = useMe();
-  const users = useQuery<AdminUser[]>({ queryKey: ["users"], queryFn: () => api("/users"), retry: false, enabled: can("admin") });
+  const users = useQuery(usersQuery(can("admin")));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState("member");
@@ -1162,6 +1229,18 @@ function UsersSection() {
     mutationFn: (id: number) => api(`/users/${id}`, { method: "DELETE" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["users"] }),
     onError: (e) => toast.err("Could not remove the user", errorText(e)),
+  });
+  // One user's tokens are open at a time; the list loads only once it is opened.
+  const [openTokensFor, setOpenTokensFor] = useState<number | null>(null);
+  const userTokens = useQuery<APIToken[]>({
+    queryKey: userTokensKey(openTokensFor),
+    queryFn: () => api(`/users/${openTokensFor}/tokens`),
+    enabled: openTokensFor !== null,
+    retry: false,
+  });
+  const revokeUserToken = useMutation({
+    mutationFn: ({ userId, id }: { userId: number; id: number }) => deleteUserToken(qc, userId, id),
+    onError: (e) => toast.err("Could not revoke the token", errorText(e)),
   });
 
   if (!can("admin") || users.isError) return null;
@@ -1209,8 +1288,8 @@ function UsersSection() {
       {users.data && users.data.length > 0 && (
         <ul className="divide-y divide-hairline border-t border-hairline">
           {users.data.map((u) => (
+            <Fragment key={u.id}>
             <ListRow
-              key={u.id}
               removeLabel={`Remove ${u.email}`}
               onRemove={
                 u.id === me.data?.id
@@ -1255,7 +1334,36 @@ function UsersSection() {
                   Reset 2FA
                 </Button>
               )}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setOpenTokensFor(openTokensFor === u.id ? null : u.id)}
+              >
+                {openTokensFor === u.id ? "Hide tokens" : "Tokens"}
+              </Button>
             </ListRow>
+            {openTokensFor === u.id && (
+              <li className="px-5 pb-4">
+                <div className="overflow-hidden rounded-lg border border-hairline">
+                  {userTokens.isError ? (
+                    <p className="px-4 py-3 text-sm text-err">{errorText(userTokens.error)}</p>
+                  ) : userTokens.data ? (
+                    userTokens.data.length > 0 ? (
+                      <ul className="divide-y divide-hairline">
+                        {userTokens.data.map((t) => (
+                          <TokenRow key={t.id} t={t} onRevoke={(id) => revokeUserToken.mutate({ userId: u.id, id })} />
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="px-4 py-3 text-sm text-fg3">No tokens yet.</p>
+                    )
+                  ) : (
+                    <p className="px-4 py-3 text-sm text-fg3">Loading…</p>
+                  )}
+                </div>
+              </li>
+            )}
+            </Fragment>
           ))}
         </ul>
       )}
@@ -1272,56 +1380,285 @@ interface ImageDiskUsage {
   reclaimable_bytes: number;
 }
 
+interface SystemDisk {
+  docker?: { build_cache: { bytes: number; reclaimable_bytes: number } };
+}
+
+interface CleanupSettings {
+  auto: boolean;
+  image_days: number;
+  keep_deployments: number;
+  build_cache_gb: number;
+}
+
+interface CleanupRun {
+  trigger: "deploy" | "manual";
+  project?: string;
+  finished_at: string;
+  images: { deleted: number; reclaimed_bytes: number; failed: number; errors?: string[] };
+  build_cache: { reclaimed_bytes: number; errors?: string[] };
+  error?: string;
+  skipped?: string;
+}
+
+interface CleanupState {
+  settings: CleanupSettings;
+  defaults: CleanupSettings;
+  last: CleanupRun | null;
+}
+
+/** One sentence on what a run removed, or why it removed nothing. */
+function describeRun(r: CleanupRun): string {
+  if (r.skipped) return `Skipped, because ${r.skipped}. The next successful deployment runs it.`;
+  const parts = [`removed ${plural(r.images.deleted, "image")} (${formatBytes(r.images.reclaimed_bytes)})`];
+  parts.push(`freed ${formatBytes(r.build_cache.reclaimed_bytes)} of build cache`);
+  let text = parts.join(" and ") + ".";
+  if (r.images.failed > 0) text += ` ${plural(r.images.failed, "image")} could not be removed.`;
+  if (r.error) text += ` Problem: ${r.error}.`;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function runProblems(r: CleanupRun): string[] {
+  return [...(r.images.errors ?? []), ...(r.build_cache.errors ?? [])];
+}
+
 function DockerStorageSection() {
   const qc = useQueryClient();
   const toast = useToast();
   const confirm = useConfirm();
   const usage = useQuery<ImageDiskUsage>({ queryKey: ["system", "docker", "images"], queryFn: () => api("/system/docker/images"), retry: false });
-  const prune = useMutation<{ deleted: number; reclaimed_bytes: number }>({
-    mutationFn: () => api("/system/docker/images/prune", { method: "POST", body: JSON.stringify({ retention_days: 7, keep_deployments: 5 }) }),
+  const disk = useQuery<SystemDisk>({ queryKey: ["system", "disk"], queryFn: () => api("/system/disk"), retry: false });
+  const state = useQuery(cleanupQuery);
+  const [form, setForm] = useState<CleanupSettings | null>(state.data?.settings ?? null);
+  useEffect(() => {
+    if (state.data) setForm(state.data.settings);
+  }, [state.data]);
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["system", "docker"] });
+    qc.invalidateQueries({ queryKey: ["system", "disk"] });
+  };
+  const save = useMutation<CleanupState, Error, CleanupSettings>({
+    mutationFn: (value) => api("/system/docker/cleanup", { method: "PUT", body: JSON.stringify(value) }),
+    onSuccess: () => toast.ok("Clean-up settings saved"),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["system", "docker", "cleanup"] }),
+  });
+  const run = useMutation<CleanupRun>({
+    mutationFn: () => api("/system/docker/cleanup/run", { method: "POST" }),
     onSuccess: (r) => {
-      toast.ok(`Removed ${r.deleted} images`, `${formatBytes(r.reclaimed_bytes)} reclaimed.`);
-      qc.invalidateQueries({ queryKey: ["system", "docker", "images"] });
+      if (r.error || runProblems(r).length > 0) toast.err("Clean-up finished with problems", describeRun(r));
+      else toast.ok("Clean-up finished", describeRun(r));
+      refresh();
     },
-    onError: (e) => toast.err("Cleanup failed", errorText(e)),
+    onError: (e) => toast.err("Clean-up failed", errorText(e)),
   });
 
-  if (usage.isError) return null;
+  if (usage.isError || state.isError) return null;
   const u = usage.data;
+  const cache = disk.data?.docker?.build_cache;
+  const saved = state.data?.settings;
+  const dirty = !!form && !!saved && JSON.stringify(form) !== JSON.stringify(saved);
+  const last = state.data?.last;
+  const number = (key: keyof Omit<CleanupSettings, "auto">) => (e: ChangeEvent<HTMLInputElement>) =>
+    setForm((f) => (f ? { ...f, [key]: e.target.value === "" ? 0 : Number(e.target.value) } : f));
+
   return (
     <Card>
-      <CardHeader title="Docker image storage" description="Old images pile up with every build and pull." />
-      <div className="grid grid-cols-2 divide-x divide-hairline border-b border-hairline sm:grid-cols-3">
+      <CardHeader
+        title="Docker storage"
+        description="Every build and pull leaves old images and build cache behind. Windlass clears them after each successful deployment."
+      />
+      <div className="grid grid-cols-2 divide-x divide-hairline border-b border-hairline sm:grid-cols-4">
         {[
           ["Images", u ? `${u.total_count}` : "…", u ? `${u.active_count} in use` : ""],
-          ["Total size", u ? formatBytes(u.total_bytes) : "…", ""],
-          ["Reclaimable", u ? formatBytes(u.reclaimable_bytes) : "…", "potentially"],
+          ["Image size", u ? formatBytes(u.total_bytes) : "…", ""],
+          ["Unused images", u ? formatBytes(u.reclaimable_bytes) : "…", "no container uses them"],
+          ["Build cache", cache ? formatBytes(cache.bytes) : "…", "BuildKit included"],
         ].map(([label, value, sub]) => (
           <div key={label} className="px-5 py-4">
             <div className="text-xs text-fg3">{label}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums tracking-[-0.02em] text-fg">{value}</div>
-            {sub && <div className="text-xs text-fg3">{sub}</div>}
+            {/* Always one line, so the tile keeps its height while Docker answers. */}
+            <div className="text-xs text-fg3">{sub || "\u00a0"}</div>
           </div>
         ))}
       </div>
-      <CardFooter note="Removes unused images older than 7 days, keeping those behind each project's last 5 successful deployments so rollback still works.">
-        <Button
-          size="sm"
-          loading={prune.isPending}
-          onClick={async () => {
-            if (
-              await confirm({
-                title: "Clean unused images?",
-                body: "Unused images older than 7 days are removed. The images behind each project's last 5 successful deployments are kept.",
-                confirmLabel: "Clean images",
-              })
-            )
-              prune.mutate();
+      {form && (
+        <form
+          id="docker-cleanup"
+          className="space-y-4 px-5 py-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate(form);
           }}
         >
-          Clean unused images
+          <Switch
+            checked={form.auto}
+            onChange={(auto) => setForm({ ...form, auto })}
+            label="Clean up after each successful deployment"
+            description="A failed deployment cleans nothing. While another deployment is running it waits for the next successful one."
+          />
+          <div className="flex flex-wrap gap-4">
+            <Field label="Keep unused images for" hint="days" className="w-44">
+              <Input type="number" min={1} max={3650} required value={form.image_days} onChange={number("image_days")} />
+            </Field>
+            <Field label="Keep images of the last" hint="successful deployments per project" className="w-56">
+              <Input type="number" min={1} max={100} required value={form.keep_deployments} onChange={number("keep_deployments")} />
+            </Field>
+            <Field label="Build cache limit" hint="GB; 0 clears all unused cache" className="w-48">
+              <Input type="number" min={0} max={10000} required value={form.build_cache_gb} onChange={number("build_cache_gb")} />
+            </Field>
+          </div>
+          {last && (
+            <div className="text-xs text-fg3">
+              <span className="text-fg2">
+                Last run {formatDateTime(last.finished_at)}
+                {last.trigger === "deploy" && last.project ? `, after deploying ${last.project}` : ", started by hand"}:
+              </span>{" "}
+              {describeRun(last)}
+              {runProblems(last).length > 0 && (
+                <ul className="mt-1 list-disc pl-4 font-mono">
+                  {runProblems(last).map((p) => (
+                    <li key={p}>{p}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          <div className="empty:hidden">
+            <FormError error={save.error} fallback="Could not save the clean-up settings" />
+          </div>
+        </form>
+      )}
+      <CardFooter note="The images behind each project's recent deployments are always kept, so rollback and promotion still work.">
+        <Button
+          size="sm"
+          loading={run.isPending}
+          disabled={dirty}
+          title={dirty ? "Save the settings first" : undefined}
+          onClick={async () => {
+            if (!saved) return;
+            if (
+              await confirm({
+                title: "Clean up Docker storage now?",
+                body: `Unused images older than ${plural(saved.image_days, "day")} are removed, except those behind each project's last ${plural(saved.keep_deployments, "successful deployment")}. Build cache is trimmed to ${saved.build_cache_gb} GB.`,
+                confirmLabel: "Clean up",
+              })
+            )
+              run.mutate();
+          }}
+        >
+          Clean up now
+        </Button>
+        <Button type="submit" form="docker-cleanup" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
+          Save
         </Button>
       </CardFooter>
+    </Card>
+  );
+}
+
+// ---------- Disk warning ----------
+
+interface AttentionSettings {
+  settings: { disk_percent: number };
+  defaults: { disk_percent: number };
+  min: number;
+  max: number;
+}
+
+function DiskWarningSection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const state = useQuery(attentionSettingsQuery);
+  const [value, setValue] = useState(state.data ? String(state.data.settings.disk_percent) : "");
+  useEffect(() => {
+    if (state.data) setValue(String(state.data.settings.disk_percent));
+  }, [state.data]);
+  const save = useMutation<AttentionSettings, Error, number>({
+    mutationFn: (disk_percent) =>
+      api("/system/attention/settings", { method: "PUT", body: JSON.stringify({ disk_percent }) }),
+    onSuccess: () => toast.ok("Disk warning saved"),
+    // The prefix also refreshes the Needs you list, which the server rebuilt.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["system", "attention"] }),
+  });
+
+  // Cached data stays on screen if a background refetch fails.
+  if (!state.data) return null;
+  const { min, max, defaults, settings } = state.data;
+  const dirty = value === "" || Number(value) !== settings.disk_percent;
+
+  return (
+    <Card>
+      <CardHeader
+        title="Disk warning"
+        description="Needs you shows a row when the projects volume is fuller than this."
+      />
+      <form
+        id="disk-warning"
+        className="space-y-4 px-5 py-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate(Number(value));
+        }}
+      >
+        <Field label="Warn when the disk is" hint={`% full, from ${min} to ${max}`} className="w-48">
+          <Input
+            type="number"
+            min={min}
+            max={max}
+            step={1}
+            required
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+        </Field>
+        <div className="empty:hidden">
+          <FormError error={save.error} fallback="Could not save the disk warning" />
+        </div>
+      </form>
+      <CardFooter note={`The default is ${defaults.disk_percent}%.`}>
+        <Button type="submit" form="disk-warning" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
+          Save
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
+interface DeploySettings {
+  tag_suggestions: boolean;
+}
+
+function TagSuggestionSection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const state = useQuery(deploySettingsQuery);
+  const save = useMutation<DeploySettings, Error, boolean>({
+    mutationFn: (tag_suggestions) =>
+      api("/system/deploy/settings", { method: "PUT", body: JSON.stringify({ tag_suggestions }) }),
+    onSuccess: (data) => {
+      qc.setQueryData(["system", "deploy", "settings"], data);
+      toast.ok(data.tag_suggestions ? "Tag suggestions on" : "Tag suggestions off");
+    },
+  });
+
+  if (!state.data) return null;
+  return (
+    <Card>
+      <CardHeader title="Missing image tags" />
+      <div className="space-y-3 px-5 py-4">
+        <Switch
+          checked={save.isPending ? save.variables : state.data.tag_suggestions}
+          disabled={save.isPending}
+          onChange={(next) => save.mutate(next)}
+          label="Suggest the nearest tag"
+          description="When a deploy fails because a Docker Hub image tag does not exist, Windlass asks Docker Hub for the image's tags and shows the closest ones. Only the image name is sent. Other registries are not asked."
+        />
+        <div className="empty:hidden">
+          <FormError error={save.error} fallback="Could not save the setting" />
+        </div>
+      </div>
     </Card>
   );
 }

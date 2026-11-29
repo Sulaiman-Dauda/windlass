@@ -23,21 +23,34 @@ type deploymentDTO struct {
 	TriggeredBy string `json:"triggered_by"`
 	GitCommit   string `json:"git_commit,omitempty"`
 	Error       string `json:"error,omitempty"`
-	StartedAt   string `json:"started_at,omitempty"`
-	FinishedAt  string `json:"finished_at,omitempty"`
-	CreatedAt   string `json:"created_at"`
+	// FailedStep, ExitCode and ErrorLine describe a failed deployment: the
+	// step it stopped in, the failing command's exit code, and the line of
+	// output to show first.
+	FailedStep string `json:"failed_step,omitempty"`
+	ExitCode   *int64 `json:"exit_code,omitempty"`
+	ErrorLine  string `json:"error_line,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	CreatedAt  string `json:"created_at"`
 	// PromotedFromNumber is the staging deployment this one promoted.
 	PromotedFromNumber int64 `json:"promoted_from_number,omitempty"`
 }
 
 func toDeploymentDTO(d db.Deployment) deploymentDTO {
+	var exitCode *int64
+	if d.ExitCode.Valid {
+		exitCode = &d.ExitCode.Int64
+	}
 	return deploymentDTO{
+		ExitCode:    exitCode,
 		ID:          d.ID,
 		Number:      d.Number,
 		Status:      d.Status,
 		TriggeredBy: d.TriggeredBy,
 		GitCommit:   d.GitCommit.String,
 		Error:       d.Error.String,
+		FailedStep:  d.FailedStep.String,
+		ErrorLine:   d.ErrorLine.String,
 		StartedAt:   d.StartedAt.String,
 		FinishedAt:  d.FinishedAt.String,
 		CreatedAt:   d.CreatedAt,
@@ -58,36 +71,92 @@ func (a *API) deploymentDTO(ctx context.Context, d db.Deployment) deploymentDTO 
 
 func (a *API) deploymentRoutes(r chi.Router) {
 	r.Get("/", a.handleListDeployments)
+	r.Get("/waiting", a.handleGetWaiting)
 	r.Get("/{number}", a.handleGetDeployment)
 	r.Get("/{number}/events", a.handleDeploymentEvents)
+	r.Get("/{number}/tag-suggestion", a.handleTagSuggestion)
 	// RequireDeployer, not RequireRole("member"): a deploy token may use
-	// these three, and nothing else that writes.
+	// these, and nothing else that writes.
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireDeployer)
 		r.Post("/", a.handleCreateDeployment)
+		r.Delete("/waiting", a.handleCancelWaiting)
 		r.Post("/{number}/rollback", a.handleRollback)
 		r.Post("/{number}/promote", a.handlePromote)
 	})
 }
 
+// handleTagSuggestion offers the nearest existing tags when a deployment
+// failed on an image tag Docker Hub does not have. Read-only.
+func (a *API) handleTagSuggestion(w http.ResponseWriter, r *http.Request) {
+	d, ok := a.resolveDeployment(w, r)
+	if !ok {
+		return
+	}
+	sug, err := a.Deploy.TagSuggestions(r.Context(), d)
+	switch {
+	case errors.Is(err, deploy.ErrNoTagSuggestion):
+		writeError(w, http.StatusNotFound, "no_suggestion", err.Error())
+	case err != nil:
+		writeError(w, http.StatusBadGateway, "docker_hub_unavailable", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"images": sug})
+	}
+}
+
 func (a *API) handleCreateDeployment(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
-	d, err := a.Deploy.Deploy(r.Context(), name, "manual")
+	d, waiting, err := a.Deploy.DeployOrQueue(r.Context(), name, "manual")
+	var adoption *projects.AdoptionError
 	switch {
+	case errors.As(err, &adoption):
+		writeError(w, http.StatusConflict, "adoption_conflict", adoption.Error())
+		return
 	case errors.Is(err, projects.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "project not found")
-		return
-	case errors.Is(err, deploy.ErrDeployInProgress):
-		writeError(w, http.StatusConflict, "conflict", err.Error())
 		return
 	case err != nil:
 		a.internalError(w, "create deployment", err)
 		return
 	}
 	user, _ := auth.UserFrom(r.Context())
+	if waiting != nil {
+		a.Audit.Write(r.Context(), user.ID, "deployment.queue", "project", name, remoteIP(r),
+			map[string]int{"requests": waiting.Requests})
+		writeJSON(w, http.StatusAccepted, map[string]any{"waiting": waiting})
+		return
+	}
 	a.Audit.Write(r.Context(), user.ID, "deployment.create", "project", name, remoteIP(r),
 		map[string]int64{"number": d.Number})
 	writeJSON(w, http.StatusCreated, toDeploymentDTO(d))
+}
+
+// handleGetWaiting answers {"waiting": null} when nothing waits.
+func (a *API) handleGetWaiting(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if _, err := a.Projects.Get(r.Context(), name); errors.Is(err, projects.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if err != nil {
+		a.internalError(w, "get project", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"waiting": a.Deploy.WaitingFor(name)})
+}
+
+// handleCancelWaiting drops the waiting deploy. A running deployment is
+// never cancelled here.
+func (a *API) handleCancelWaiting(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	dropped, err := a.Deploy.CancelWaiting(name)
+	if errors.Is(err, deploy.ErrNothingWaiting) {
+		writeError(w, http.StatusNotFound, "nothing_waiting", err.Error())
+		return
+	}
+	user, _ := auth.UserFrom(r.Context())
+	a.Audit.Write(r.Context(), user.ID, "deployment.queue_cancel", "project", name, remoteIP(r),
+		map[string]int{"requests": dropped.Requests})
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": dropped})
 }
 
 func (a *API) handleListDeployments(w http.ResponseWriter, r *http.Request) {
@@ -210,8 +279,38 @@ func (a *API) handleProjectServices(w http.ResponseWriter, r *http.Request) {
 			if service, ok := config.Services[statuses[i].Service]; ok {
 				statuses[i].MemoryLimit = service.MemoryLimit
 				statuses[i].CPULimit = service.CPULimit
+				statuses[i].ContainerPorts = service.ContainerPorts
 			}
 		}
 	}
+	if r.URL.Query().Get("stats") == "1" {
+		a.addServiceMemory(r.Context(), statuses)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"services": statuses})
+}
+
+// addServiceMemory fills MemoryBytes for running containers. Stats are an
+// extra, so a failed read leaves the services list as it was.
+func (a *API) addServiceMemory(ctx context.Context, statuses []agent.ServiceStatus) {
+	var names []string
+	for _, s := range statuses {
+		if s.State == "running" {
+			names = append(names, s.Name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	stats, err := a.Agent.Docker().Stats(ctx, names, false)
+	if err != nil {
+		a.Logger.Warn("services: container stats", "error", err)
+		return
+	}
+	byName := make(map[string]uint64, len(stats))
+	for _, st := range stats {
+		byName[st.ContainerID] = st.MemoryBytes
+	}
+	for i := range statuses {
+		statuses[i].MemoryBytes = byName[statuses[i].Name]
+	}
 }

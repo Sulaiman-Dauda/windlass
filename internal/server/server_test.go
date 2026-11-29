@@ -16,14 +16,17 @@ import (
 
 	"github.com/windlass-dev/windlass/internal/agent/fake"
 	"github.com/windlass-dev/windlass/internal/api"
+	"github.com/windlass-dev/windlass/internal/attention"
 	"github.com/windlass-dev/windlass/internal/audit"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/backups"
+	"github.com/windlass-dev/windlass/internal/cleanup"
 	"github.com/windlass-dev/windlass/internal/config"
 	"github.com/windlass-dev/windlass/internal/deploy"
 	"github.com/windlass-dev/windlass/internal/events"
 	"github.com/windlass-dev/windlass/internal/git"
 	"github.com/windlass-dev/windlass/internal/jobs"
+	"github.com/windlass-dev/windlass/internal/notify"
 	"github.com/windlass-dev/windlass/internal/plugins"
 	"github.com/windlass-dev/windlass/internal/projects"
 	"github.com/windlass-dev/windlass/internal/proxy"
@@ -119,7 +122,10 @@ func newTestEnv(t *testing.T) *testEnv {
 		Logger:     logger,
 		// A stand-in, so the route coverage test sees /mcp; withMCP
 		// mounts the real server.
-		MCP: http.NotFoundHandler(),
+		MCP:       http.NotFoundHandler(),
+		Attention: attention.New(queries, ag, proxySvc, nil, logger),
+		Cleanup:   cleanup.New(runnerCtx, queries, ag.Docker(), logger, nil),
+		Notify:    notify.New(queries, box, logger),
 	}
 	h, err := New(config.Config{Addr: ":0", DataDir: dir}, logger, a)
 	if err != nil {

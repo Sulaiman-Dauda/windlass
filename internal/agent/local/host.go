@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,11 +35,36 @@ func (h hostLocal) HTTPCheck(ctx context.Context, req agent.HTTPCheckReq) (agent
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodGet, req.URL, nil)
+	target := req.URL
+	if req.Dial != "" {
+		host, _, err := net.SplitHostPort(req.Dial)
+		if err != nil || net.ParseIP(host) == nil {
+			return agent.HTTPCheckResult{}, fmt.Errorf("invalid health-check dial address %q", req.Dial)
+		}
+		direct := *parsed
+		direct.Scheme, direct.Host, direct.User = "http", req.Dial, nil
+		target = direct.String()
+	}
+	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
 	if err != nil {
 		return agent.HTTPCheckResult{}, err
 	}
+	if req.Dial != "" {
+		httpReq.Host = parsed.Host
+		httpReq.Header.Set("X-Forwarded-Proto", parsed.Scheme)
+		httpReq.Header.Set("X-Forwarded-Host", parsed.Host)
+	}
 	response, err := http.DefaultClient.Do(httpReq)
+	viaURL := false
+	if err != nil && req.Dial != "" && dialFailed(err) {
+		// No route to the container from here; go through Caddy instead.
+		viaURL = true
+		httpReq, err = http.NewRequestWithContext(requestCtx, http.MethodGet, req.URL, nil)
+		if err != nil {
+			return agent.HTTPCheckResult{}, err
+		}
+		response, err = http.DefaultClient.Do(httpReq)
+	}
 	if err != nil {
 		return agent.HTTPCheckResult{}, err
 	}
@@ -47,7 +73,19 @@ func (h hostLocal) HTTPCheck(ctx context.Context, req agent.HTTPCheckReq) (agent
 	if err != nil {
 		return agent.HTTPCheckResult{}, err
 	}
-	return agent.HTTPCheckResult{StatusCode: response.StatusCode, Body: string(body)}, nil
+	return agent.HTTPCheckResult{
+		StatusCode: response.StatusCode,
+		Body:       string(body),
+		BehindPassword: viaURL && response.StatusCode == http.StatusUnauthorized &&
+			strings.Contains(response.Header.Get("WWW-Authenticate"), `realm="Staging"`),
+	}, nil
+}
+
+// dialFailed reports whether err is a failure to connect, as opposed to a
+// connection that was made and then failed.
+func dialFailed(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // GitSync clones or updates a repository inside the project directory.
@@ -78,7 +116,7 @@ func (h hostLocal) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.
 	}
 
 	run := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: git subcommands built in this function
+		cmd := checkoutGit(ctx, args...)
 		cmd.Dir = target
 		cmd.Env = env
 		return streamCmd(cmd, out)
@@ -154,10 +192,92 @@ func (h hostLocal) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.
 	} else if entries, err := os.ReadDir(target); err == nil && len(entries) > 0 {
 		// Files but no repository: what a restore leaves, since backups skip
 		// .git. Clone refuses a non-empty directory, so make it a checkout in
-		// place. Nothing is deleted; the checkout overwrites tracked files.
+		// place. The checkout overwrites tracked files and removes whatever
+		// stands where a tracked folder goes, so reportReplaced names both
+		// before it runs.
 		ref := req.Commit
 		if ref == "" {
 			ref = "origin/" + req.Branch
+		}
+		// reportReplaced logs each path the checkout would overwrite or remove
+		// that already exists in src, since neither the Git tab nor the
+		// deployment log would otherwise say that a project's own file was
+		// replaced. It runs after the fetch and before the checkout.
+		reportReplaced := func(ref string) {
+			gitOut := func(args ...string) ([]byte, error) {
+				cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: args are built in this function
+				cmd.Dir = target
+				cmd.Env = env
+				return cmd.Output()
+			}
+			// Listing is advisory; the checkout itself reports real failures.
+			fail := func(err error) {
+				logLine(out, "could not list files the checkout replaces: "+err.Error())
+			}
+			tracked, err := gitOut("ls-tree", "-r", "-z", "--name-only", ref)
+			if err != nil {
+				fail(err)
+				return
+			}
+			// Index the ref and compare src with it. A file whose content
+			// already matches is left alone by the checkout, so it is not
+			// reported. update-index exits 1 when a file differs, which is the
+			// answer diff-files gives, so its exit status is not an error.
+			if _, err := gitOut("read-tree", ref); err != nil {
+				fail(err)
+				return
+			}
+			_, _ = gitOut("update-index", "-q", "--refresh")
+			changed, err := gitOut("diff-files", "--name-only", "-z")
+			if err != nil {
+				fail(err)
+				return
+			}
+			differs := map[string]bool{}
+			for _, p := range strings.Split(string(changed), "\x00") {
+				differs[p] = true
+			}
+			reported := map[string]bool{}
+			report := func(p string) {
+				if !reported[p] {
+					reported[p] = true
+					logLine(out, "checkout replaces existing file: "+p)
+				}
+			}
+			for _, p := range strings.Split(string(tracked), "\x00") {
+				if p == "" {
+					continue
+				}
+				// Walk down from src, checking each element with Lstat. Lstat
+				// follows a symlink in the middle of the path, so a parent that
+				// is a symlink or a file is what the checkout replaces, and the
+				// walk stops there.
+				parts := strings.Split(p, "/")
+				path := target
+				for i, part := range parts {
+					path = filepath.Join(path, part)
+					name := strings.Join(parts[:i+1], "/")
+					info, err := os.Lstat(path)
+					if err != nil {
+						if !os.IsNotExist(err) {
+							logLine(out, "could not inspect "+name+": "+err.Error())
+						}
+						break // nothing here for the checkout to replace
+					}
+					if i < len(parts)-1 {
+						if !info.IsDir() {
+							report(name)
+							break
+						}
+						continue
+					}
+					// The tracked path itself: a folder is always in the way, a
+					// file or symlink only when its content differs.
+					if info.IsDir() || differs[p] {
+						report(name)
+					}
+				}
+			}
 		}
 		steps := []struct {
 			name string
@@ -173,6 +293,9 @@ func (h hostLocal) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.
 			var err error
 			if step.args == nil {
 				err = requireOnBranch()
+				if err == nil {
+					reportReplaced(ref)
+				}
 			} else if err = run(step.args...); err != nil {
 				err = fmt.Errorf("%s: %w", step.name, err)
 			}
@@ -186,7 +309,7 @@ func (h hostLocal) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.
 	} else {
 		// "--" keeps a URL from a hand-edited .windlass.json from being read as
 		// an option such as --upload-pack.
-		cmd := exec.CommandContext(ctx, "git", "clone", "--branch", req.Branch, "--single-branch", "--", req.URL, target) //nolint:gosec // G204: see above
+		cmd := checkoutGit(ctx, "clone", "--branch", req.Branch, "--single-branch", "--", req.URL, target)
 		cmd.Dir = dir
 		cmd.Env = env
 		if err := streamCmd(cmd, out); err != nil {
@@ -209,6 +332,23 @@ func (h hostLocal) GitSync(ctx context.Context, req agent.GitSyncReq, out agent.
 		return agent.GitSyncResult{}, fmt.Errorf("git rev-parse: %w", err)
 	}
 	return agent.GitSyncResult{Commit: strings.TrimSpace(string(outBytes))}, nil
+}
+
+// logLine sends one line to out, if there is a sink.
+func logLine(out agent.LogSink, text string) {
+	if out != nil {
+		out(agent.LogLine{Stream: "stdout", Text: text, Time: time.Now().UTC()})
+	}
+}
+
+// checkoutGit is git for the commands that write the working tree, run under
+// umask 022. The windlass unit's UMask=0077 would make the checkout
+// owner-only, and a build's COPY keeps those modes: an image that switches to
+// a non-root user then cannot read its own files, entrypoint included. The
+// project directory above stays 0700, so this exposes nothing on the host.
+// A shell sets the mask because Go's umask is process-wide.
+func checkoutGit(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", `umask 022 && exec git "$@"`, "git"}, args...)...) //nolint:gosec // G204: args reach git as "$@", never as shell text
 }
 
 // gitConfigEnv adds key=value to env as if passed with git -c. It uses

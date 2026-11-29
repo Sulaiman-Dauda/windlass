@@ -24,7 +24,7 @@ open a public issue for one.
 | `install.sh` | root | Installs Docker, Git and Caddy if missing, the binary and two systemd units, and creates the `windlass` user |
 | Docker | root | Docker's own daemon, unchanged |
 | `windlass-docker-proxy.service` | root, to run `docker run` | Starts the socket proxy container with every capability dropped and `no-new-privileges` |
-| The update hook in `windlass.service` | root | Before each start, moves a binary the panel staged in `/var/lib/windlass/data/update/` into `/usr/local/bin`, keeping the old one as `windlass.previous`. Nothing else |
+| The update hook in `windlass.service` | root | Before each start, installs a binary the panel staged in `/var/lib/windlass/data/update/` into `/usr/local/bin` owned by root, keeping the old one as `windlass.previous`, and removes the staged file. Nothing else |
 | `windlass` | the `windlass` system user | The panel. No login shell, no capabilities, and a systemd sandbox that lets it write only `/var/lib/windlass` |
 | Caddy | its package's own user, normally `caddy` | Serves your domains and the panel's |
 | Your containers | whatever their image and Compose file say | Your applications |
@@ -62,7 +62,9 @@ the Windlass container joins, rather than on host loopback. Self-update is off i
 Windlass talks to Caddy's admin API on `127.0.0.1:2019`. On a server without Caddy, the
 installer replaces the package's welcome site with a Caddyfile that only sets that admin
 address, keeping the original as `/etc/caddy/Caddyfile.default.bak`. A Caddy that was already
-installed is left as it was.
+installed keeps its own Caddyfile. When the Caddyfile is the admin-only one, the installer
+also adds a systemd drop-in so Caddy resumes its routes after a restart, on a fresh install, a
+rerun, or `--caddy-resume`.
 
 Windlass changes only the objects it owns, by `@id`: `windlass_routes`, `windlass_panel_route`
 and their `windlass_route_*` children. It never loads or replaces the whole configuration, so
@@ -79,12 +81,17 @@ sites and routes you add to Caddy yourself are not touched. See
 - Sessions last seven days and are rows on the server, so signing out or deleting a user ends
   them at once.
 - Requests that change state are refused when a browser marks them as cross-origin.
-- Stored credentials (S3 keys, Git, GitHub App and registry credentials, OAuth secrets,
+- Stored credentials (S3 keys, Git, GitHub App and registry credentials, alert channel
+  secrets, OAuth secrets,
   TOTP secrets and the copy of each project's env values in SQLite) are encrypted with
   `data/secret.key`. The key sits beside the database, so a copy of the data directory
   is a copy of every one of them. Registry credentials are also stored by `docker login`
   itself, unencrypted as Docker always keeps them, in
   `/var/lib/windlass/.docker/config.json`.
+
+- Alert webhooks are never sent to loopback, private or link-local addresses, checked after
+  DNS on the address being connected to, so an alert cannot be aimed at the socket proxy or
+  the Caddy admin API. Email may use a relay on the same host. See [Alerts](./alerts.md).
 
 Roles and what each can do are in [Users and access](./users-and-access.md).
 
@@ -133,7 +140,7 @@ bucket to the one key Windlass uses. See [Backups and restore](./backups-and-res
 
 1. **get.windlass.run**, a Cloudflare Worker that only redirects to `install.sh` attached to
    the latest GitHub release (or to the release named in the path, such as
-   `get.windlass.run/v0.60`). The script you run is the one that shipped with that release's
+   `get.windlass.run/v0.61`). The script you run is the one that shipped with that release's
    binaries, not whatever is on `main`.
 2. **get.docker.com**, Docker's own install script, only when Docker is missing and you say yes.
 3. **Caddy's package repository**, only when Caddy is missing: Cloudsmith for apt, the Caddy
@@ -155,7 +162,7 @@ release, which ties the exact bytes to the workflow run and commit that built th
 before anything runs as root:
 
 ```sh
-gh release download v0.60 --repo Sulaiman-Dauda/windlass \
+gh release download v0.61 --repo Sulaiman-Dauda/windlass \
   --pattern 'windlass-linux-amd64' --pattern install.sh
 gh attestation verify windlass-linux-amd64 --repo Sulaiman-Dauda/windlass
 less install.sh
@@ -168,7 +175,7 @@ place of `amd64` on ARM servers.
 ### Updates from the panel
 
 **Software updates** under **Settings, System** downloads the new binary and makes two checks
-before anything is swapped in. From v0.62 a binary that fails either is deleted and the running
+before anything is swapped in. From v0.65 a binary that fails either is deleted and the running
 version stays.
 
 1. The SHA-256 matches the release's `checksums.txt`. This catches a broken download.
@@ -192,7 +199,7 @@ it stops:
 - A fork that releases from another workflow file is refused: the workflow path is fixed.
 - It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
   push a tag and have the real workflow build it gets a valid attestation.
-- The check runs in the version you are updating from. Versions before v0.62 check the
+- The check runs in the version you are updating from. Versions before v0.65 check the
   checksum only, so verify by hand, as above, when updating from one.
 
 When the panel refuses, it says why. Set `WINDLASS_NO_SELF_UPDATE=1` to take updates out of

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 
 export interface User {
@@ -39,6 +39,23 @@ export function useSetup() {
   });
 }
 
+export interface PreflightCheck {
+  id: string;
+  status: "ok" | "warn" | "fail";
+  title: string;
+  detail?: string;
+}
+
+/** First-run checks. Before the claim the setup token opens them. */
+export function usePreflight() {
+  return useMutation({
+    mutationFn: (token: string) =>
+      api<{ version: string; checks: PreflightCheck[] }>("/system/preflight", {
+        headers: { "X-Setup-Token": token },
+      }),
+  });
+}
+
 export function useLogout() {
   const qc = useQueryClient();
   return useMutation({
@@ -72,6 +89,8 @@ export interface Me {
   has_password: boolean;
 }
 
+export const meQuery = queryOptions<Me>({ queryKey: ["auth", "me"], queryFn: () => api<Me>("/auth/me") });
+
 export function useMe() {
-  return useQuery<Me>({ queryKey: ["auth", "me"], queryFn: () => api<Me>("/auth/me") });
+  return useQuery(meQuery);
 }
