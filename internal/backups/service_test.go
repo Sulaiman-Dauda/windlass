@@ -296,7 +296,7 @@ func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 
 			ag.Files["shop"]["data/pg/PG_VERSION"] = []byte("18\n")
 			ag.Files["shop"]["added.txt"] = []byte("new")
-			if err := s.Restore(ctx, "shop", rec.ID, nil); err != nil {
+			if err := s.Restore(ctx, "shop", rec.ID, nil, ""); err != nil {
 				t.Fatal(err)
 			}
 			if string(ag.Files["shop"]["data/pg/PG_VERSION"]) != "18\n" {
@@ -356,7 +356,7 @@ func TestRestoreTakesTheProjectLock(t *testing.T) {
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	svc.start("shop")
-	if err := svc.Restore(ctx, "shop", rec.ID, nil); !errors.Is(err, ErrBackupInProgress) {
+	if err := svc.Restore(ctx, "shop", rec.ID, nil, ""); !errors.Is(err, ErrBackupInProgress) {
 		t.Fatalf("restore during a backup = %v, want ErrBackupInProgress", err)
 	}
 	for _, call := range ag.Calls {
@@ -367,7 +367,7 @@ func TestRestoreTakesTheProjectLock(t *testing.T) {
 	svc.done("shop")
 
 	ag.Fail["fs.restore"] = fmt.Errorf("%w: /projects/.windlass-replaced-1: permission denied", agent.ErrRestoreLeftover)
-	if err := svc.Restore(ctx, "shop", rec.ID, nil); err != nil {
+	if err := svc.Restore(ctx, "shop", rec.ID, nil, ""); err != nil {
 		t.Fatalf("restore with a leftover = %v, want success", err)
 	}
 	if !svc.start("shop") {
@@ -421,7 +421,7 @@ func TestRestoreHoldsDeploys(t *testing.T) {
 
 	busy := errors.New("a deployment is already running for this project")
 	svc.SetDeployHold(&fakeHold{err: busy})
-	if err := svc.Restore(ctx, "shop", rec.ID, nil); !errors.Is(err, busy) {
+	if err := svc.Restore(ctx, "shop", rec.ID, nil, ""); !errors.Is(err, busy) {
 		t.Fatalf("restore during a deploy = %v, want the hold's reason", err)
 	}
 	if restored() {
@@ -436,7 +436,7 @@ func TestRestoreHoldsDeploys(t *testing.T) {
 	h := &fakeHold{}
 	h.released = func() { releasedAfterRestore = restored() }
 	svc.SetDeployHold(h)
-	if err := svc.Restore(ctx, "shop", rec.ID, nil); err != nil {
+	if err := svc.Restore(ctx, "shop", rec.ID, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !h.held || !releasedAfterRestore {

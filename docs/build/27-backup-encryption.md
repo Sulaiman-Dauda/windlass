@@ -1,0 +1,54 @@
+# 27 Backup encryption
+
+Status: built 30/11/2026 on `feat/backup-encryption`, stacked on `feat/verified-restore`.
+U4 of the v0.64 plan (#88).
+
+## Goal
+
+An admin can have new backups encrypted with age to one or two public keys. Windlass holds
+only public keys. A key is used only once its owner has opened a code encrypted to it. A
+restore of an encrypted backup takes the secret key in the request, checks it against the
+backup's keys first, and decrypts and authenticates the whole archive before the project
+is touched. A change of keys between a project's backups shows under Needs you and alerts
+as `backup_key_changed`.
+
+## Touches
+
+- `go.mod`, `go.sum`: `filippo.io/age` v1.3.2.
+- `migrations/0018_backup_encryption.sql`: `backups.encrypted_to`. Plain ADD COLUMN.
+- `internal/store/queries/backups.sql`: `FinishBackup` writes `encrypted_to`;
+  `ListBackupKeyChanges` for Needs you.
+- `internal/agent/agent.go`, `local/archive.go`, `local/encrypt.go`, `fake/fake.go`:
+  `ArchiveReq.Recipients`, `DecryptArchive`, `ErrWrongKey`, `ErrNotAKey`. The archive is
+  tar, gzip, then age, named `.tar.gz.age`; the SHA-256 is of the ciphertext. Decrypted
+  copies are `.windlass-decrypt-` files in the backups dir, removed after 6 hours if a crash
+  leaves one.
+- `internal/backups/encrypt.go`, `service.go`: the `backups_encryption_recipients`
+  setting, the key check (`StartKeyCheck`, `FinishKeyCheck`, `DisableEncryption`), keys
+  read at each backup, `Restore(..., identity)`.
+- `internal/attention`, `internal/notify`, `internal/alerts`: `backup_key_changed`.
+- `internal/api/backups.go`, `api.go`: `encrypted_to` on backups, `identity` on restore,
+  `/system/backups/encryption` (GET admin; POST check, PUT, DELETE admin and browser only),
+  audit `backup.encryption` with public keys only.
+- `web/src`: Settings, Backups, Encryption; Backups tab tag and the restore dialog's key
+  field; alert label and icon.
+- `api/openapi.yaml`, `docs/backups-and-restore.md`, `docs/life-without-the-panel.md`, `docs/security.md`,
+  `docs/alerts.md`.
+
+## Risk and rollback
+
+Off by default. A setting that cannot be read, or a stored key age cannot parse, fails the
+backup rather than writing a plain archive. The dump spool stays plain on disk while a
+backup runs, as before; the decrypted copy is plain on disk while a restore runs. Migration
+0018 is forward only; an older binary ignores the column and cannot restore an encrypted
+archive, which `age -d` still opens by hand. Rollback is the previous binary.
+
+## Done when
+
+`make test` passes with `TestEncryptedArchiveRoundTrip`, `TestEncryptedArchiveOpensByHand`,
+`TestDecryptRefusesATamperedArchive`, `TestDecryptRefusesTheWrongKey`,
+`TestArchiveRefusesABadRecipient`, `TestKeyCheck`, `TestEncryptedBackupAndRestore`,
+`TestEncryptionSettingUnreadableFailsTheBackup`, `TestBackupKeyChanged` and
+`TestBackupEncryptionAPI`; `make test-integration` passes
+`TestEncryptedS3BackupRestoresOnTheRealAgent`; an archive opens with the real `age` CLI; a
+fresh-context review and a Codex pass have read the diff.

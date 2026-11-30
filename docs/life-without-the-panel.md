@@ -133,3 +133,13 @@ or inspect/extract one with standard archive tools. Windlass attempts a native S
 any project with a PostgreSQL, MySQL or MariaDB container, recognised by service or image
 name, before archiving; failure of that best-effort dump does not prevent the filesystem
 archive.
+
+An archive ending in `.tar.gz.age` is encrypted with age. Decrypt it with the matching
+secret key, then extract it as usual:
+
+```sh
+age -d -i windlass-backups.key shop-20261130-020000-abc.tar.gz.age | tar -xz -C restore/
+```
+
+`age` is a single binary from https://age-encryption.org, or your package manager. Without
+the secret key the archive cannot be opened.

@@ -23,6 +23,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+
+	"filippo.io/age"
 )
 
 // backupsDir defaults to a sibling of the projects dir.
@@ -192,6 +194,14 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 		skip[clean] = reason
 	}
 	dropNested(skip)
+	recipients, err := parseRecipients(req.Recipients)
+	if err != nil {
+		return agent.ArchiveInfo{}, err
+	}
+	ext := ".tar.gz"
+	if len(recipients) > 0 {
+		ext += ".age"
+	}
 
 	backups := f.l.backupsDir()
 	if err := os.MkdirAll(backups, 0o700); err != nil {
@@ -201,7 +211,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	if _, err := rand.Read(nonce); err != nil {
 		return agent.ArchiveInfo{}, fmt.Errorf("backup filename: %w", err)
 	}
-	name := fmt.Sprintf("%s-%s-%s.tar.gz", project, time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(nonce))
+	name := fmt.Sprintf("%s-%s-%s%s", project, time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(nonce), ext)
 	dest := filepath.Join(backups, name)
 
 	out, err := os.CreateTemp(backups, ".windlass-*")
@@ -211,8 +221,19 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	tmpName := out.Name()
 	defer os.Remove(tmpName)
 
+	// The hash is of the file as written, so of the ciphertext when the
+	// archive is encrypted.
 	sum := sha256.New()
-	gz := gzip.NewWriter(io.MultiWriter(out, sum))
+	sink := io.MultiWriter(out, sum)
+	var enc io.WriteCloser
+	if len(recipients) > 0 {
+		if enc, err = age.Encrypt(sink, recipients...); err != nil {
+			_ = out.Close()
+			return agent.ArchiveInfo{}, fmt.Errorf("encrypt the archive: %w", err)
+		}
+		sink = enc
+	}
+	gz := gzip.NewWriter(sink)
 	tw := tar.NewWriter(gz)
 
 	// Files are opened through root: a container can swap a file for a
@@ -346,6 +367,12 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	}
 	if err := gz.Close(); err != nil && walkErr == nil {
 		walkErr = err
+	}
+	// Close writes age's last chunk, which marks the end of the file.
+	if enc != nil {
+		if err := enc.Close(); err != nil && walkErr == nil {
+			walkErr = err
+		}
 	}
 	if err := out.Close(); err != nil && walkErr == nil {
 		walkErr = err

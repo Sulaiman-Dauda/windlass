@@ -304,7 +304,8 @@ func (s *Service) CheckCerts(ctx context.Context) {
 // noBackup and drift need the container list, so they only count as
 // checked when it was read.
 var attentionKinds = []string{
-	notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified, notify.KindDisk, notify.KindProxy,
+	notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified, notify.KindBackupKeyChanged,
+	notify.KindDisk, notify.KindProxy,
 	notify.KindUpdate, notify.KindDNS, notify.KindCaddyResume, notify.KindBinaryOwner,
 }
 

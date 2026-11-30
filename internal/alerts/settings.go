@@ -103,7 +103,7 @@ func SaveSettings(ctx context.Context, q *db.Queries, in SettingsJSON) error {
 
 func (s Settings) debounce(kind string) time.Duration {
 	switch kind {
-	case notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified, notify.KindUpdate:
+	case notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified, notify.KindBackupKeyChanged, notify.KindUpdate:
 		return 0
 	}
 	return s.Debounce

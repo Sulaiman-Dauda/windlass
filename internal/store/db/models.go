@@ -67,6 +67,7 @@ type Backup struct {
 	VerifyTables sql.NullInt64
 	VerifyRows   sql.NullInt64
 	Sha256       string
+	EncryptedTo  string
 }
 
 type BackupSchedule struct {

@@ -151,7 +151,7 @@ when every backup kept failed to copy a volume whole, the newest older backup th
 whole is kept as well, so a volume that fails on every run still has one copy.
 
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
-they are secrets at rest wherever they land.
+they are secrets at rest wherever they land, unless you encrypt them (below).
 
 ## Off-server storage with S3
 
@@ -170,7 +170,52 @@ the upload is cancelled so the bucket keeps no stray parts.
 Backups on a server are a hedge against a mistake. Backups off the server are a hedge
 against losing the server. If the data matters, use the second kind.
 
+## Encrypting backups
+
+An admin can have every new backup encrypted with [age](https://age-encryption.org) before
+it is stored, on the server or in S3, under **Settings, Backups, Encryption**. Windlass
+holds only the public key. Anyone who gets the archive, from the bucket or a copy of the
+disk, needs your secret key to read it, and that includes the `.env` inside.
+
+Make a key where you keep secrets, not on the server:
+
+```sh
+age-keygen -o windlass-backups.key
+```
+
+It prints the public key, `age1...`. Paste that into **Public keys**. You can add a second
+key as a recovery key, kept somewhere else, so losing one does not lose the backups. Then
+**Check keys** shows a short challenge for each key. Save each as `challenge.age`, run
+`age -d -i windlass-backups.key challenge.age` and paste the code it prints. Encryption
+turns on only when every code matches, which shows you hold each secret key; a mistyped
+key cannot leave every backup locked to a key nobody has. The check runs out after 30
+minutes. Changing the keys works the same way, and **Turn off** makes new backups plain.
+
+Each backup records the keys it was encrypted to, and the Backups tab marks it
+**Encrypted**. Backups already made keep the keys they were made with: turning
+encryption on does not encrypt old archives, and turning it off or changing the keys does
+not decrypt them. When a project's latest backup has other keys than the one before it,
+including encryption turned on or off, **Needs you** shows it and the
+`backup_key_changed` alert goes out, so a key swapped by someone else does not go
+unseen.
+
+An encrypted archive ends in `.tar.gz.age`. Its SHA-256 is of the encrypted file, so the
+hash check works without the key. The database dump is written to a temporary file in
+the backups folder, plain, while the backup runs, as it was before encryption; it is
+deleted when the backup ends.
+
+**Keep the secret key safe and off the server.** Without it an encrypted backup cannot be
+restored, by Windlass or anyone else.
+
 ## Restoring
+
+To restore an encrypted backup, paste its secret key (the `AGE-SECRET-KEY-1...` line)
+into the restore dialog. Windlass checks it is one of the backup's keys before it
+downloads or opens anything, then decrypts the whole archive into a temporary file in the
+backups folder and checks age's authentication of every byte before the project is
+touched; a changed archive is refused. The temporary file is deleted when the restore
+ends, however it ends, and one a crash leaves is deleted after 6 hours. The key is used
+for that restore only: it is not stored, logged or written to the audit log.
 
 Each backup from v0.64 records the SHA-256 of its archive as written. A restore checks it
 before anything in the project changes, after any download from S3, and refuses an archive

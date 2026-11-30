@@ -46,6 +46,9 @@ type Service struct {
 	runningMu sync.Mutex
 	running   map[string]bool
 	deploys   DeployHold
+	// keyCheck is the encryption key check waiting for its codes.
+	keyMu    sync.Mutex
+	keyCheck *keyCheck
 }
 
 // DeployHold keeps a project's deployments, and starts and restarts of its
@@ -170,8 +173,9 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 		Volumes:      volumesJSON,
 		VerifyStatus: ver.status, VerifyDetail: ver.detail,
 		VerifyTables: verTables, VerifyRows: verRows,
-		Sha256: res.sha256,
-		ID:     rec.ID,
+		Sha256:      res.sha256,
+		EncryptedTo: res.encryptedTo,
+		ID:          rec.ID,
 	}); ferr != nil {
 		return db.Backup{}, ferr
 	}
@@ -187,6 +191,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	rec.VerifyStatus, rec.VerifyDetail = ver.status, ver.detail
 	rec.VerifyTables, rec.VerifyRows = verTables, verRows
 	rec.Sha256 = res.sha256
+	rec.EncryptedTo = res.encryptedTo
 	if err != nil {
 		return rec, err
 	}
@@ -218,6 +223,9 @@ type runResult struct {
 	volumes []agent.VolumeResult
 	verify  verifyResult
 	sha256  string
+	// encryptedTo is the age keys the archive was encrypted to, one per
+	// line, or empty.
+	encryptedTo string
 }
 
 func (s *Service) execute(ctx context.Context, p db.Project, destination string, verify bool) (runResult, error) {
@@ -239,6 +247,13 @@ func (s *Service) execute(ctx context.Context, p db.Project, destination string,
 		req.Skip = s.databaseBinds(ctx, p.Name, dump.service)
 	}
 	res := runResult{dump: dump}
+	// A setting that cannot be read fails the backup rather than writing a
+	// plain archive where an encrypted one was asked for.
+	recipients, err := s.EncryptionRecipients(ctx)
+	if err != nil {
+		return res, fmt.Errorf("read the encryption keys: %w", err)
+	}
+	req.Recipients = recipients
 	// Checked before the archive is written, so before it is encrypted.
 	if verify {
 		res.verify = s.verifyDump(ctx, p.Name, dump)
@@ -258,6 +273,7 @@ func (s *Service) execute(ctx context.Context, p db.Project, destination string,
 	res.skipped = info.Skipped
 	res.volumes = mergeVolumes(info.Volumes, left)
 	res.sha256 = info.SHA256
+	res.encryptedTo = strings.Join(recipients, "\n")
 
 	if destination == "s3" {
 		cfg, err := s.s3Config(ctx)
@@ -371,7 +387,10 @@ func DecodeSkipped(raw string) []agent.SkippedPath {
 // volumes are the keys of the backup's volumes to put back as well. None
 // are touched unless named, and each needs the services that use it
 // stopped.
-func (s *Service) Restore(ctx context.Context, projectName string, backupID int64, volumes []string) error {
+//
+// identity is the age secret key for an encrypted backup, used for this
+// restore and never kept; a plain backup ignores it.
+func (s *Service) Restore(ctx context.Context, projectName string, backupID int64, volumes []string, identity string) error {
 	b, err := s.q.GetBackup(ctx, db.GetBackupParams{Name: projectName, ID: backupID})
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -386,6 +405,25 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		i := slices.IndexFunc(DecodeVolumes(b.Volumes), func(v agent.VolumeResult) bool { return v.Key == key })
 		if i < 0 || DecodeVolumes(b.Volumes)[i].Status != agent.VolumeIncluded {
 			return fmt.Errorf("%w: this backup does not hold volume %q whole", ErrBadRestore, key)
+		}
+	}
+	// The key is checked against the row first, so a wrong one is refused
+	// before a download or a long decrypt.
+	encryptedTo := SplitKeys(b.EncryptedTo)
+	if len(encryptedTo) > 0 {
+		if strings.TrimSpace(identity) == "" {
+			return fmt.Errorf("%w: this backup is encrypted; paste the age secret key (AGE-SECRET-KEY-1...) for one of its keys", ErrBadRestore)
+		}
+		opens, err := identityOpens(identity, encryptedTo)
+		if err != nil {
+			return fmt.Errorf("%w: %s", ErrBadRestore, err.Error())
+		}
+		if !opens {
+			short := make([]string, len(encryptedTo))
+			for i, k := range encryptedTo {
+				short[i] = ShortKey(k)
+			}
+			return fmt.Errorf("%w: that key does not open this backup, which was encrypted to %s", ErrBadRestore, strings.Join(short, " and "))
 		}
 	}
 	// A backup walking the directory while a restore swaps it out would
@@ -405,13 +443,14 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		if err != nil {
 			return err
 		}
-		archivePath = filepath.Join(dir, "restore-"+filepath.Base(b.Path))
-		if err := newS3(cfg).GetFile(ctx, b.Path, archivePath); err != nil {
+		downloaded := filepath.Join(dir, "restore-"+filepath.Base(b.Path))
+		archivePath = downloaded
+		if err := newS3(cfg).GetFile(ctx, b.Path, downloaded); err != nil {
 			return err
 		}
 		defer func() {
-			if err := s.agent.FS().RemoveArchive(ctx, archivePath); err != nil {
-				s.logger.Warn("remove downloaded backup", "path", archivePath, "error", err)
+			if err := s.agent.FS().RemoveArchive(context.WithoutCancel(ctx), downloaded); err != nil {
+				s.logger.Warn("remove downloaded backup", "path", downloaded, "error", err)
 			}
 		}()
 	}
@@ -428,6 +467,25 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		}
 	}
 
+	// The whole archive is decrypted and authenticated before anything in
+	// the project moves, and the plain copy is removed however this ends.
+	restoreFrom := archivePath
+	if len(encryptedTo) > 0 {
+		plain, err := s.agent.FS().DecryptArchive(ctx, archivePath, identity)
+		if errors.Is(err, agent.ErrWrongKey) || errors.Is(err, agent.ErrNotAKey) {
+			return fmt.Errorf("%w: %s", ErrBadRestore, err.Error())
+		}
+		if err != nil {
+			return fmt.Errorf("decrypt the backup, nothing was restored: %w", err)
+		}
+		defer func() {
+			if err := s.agent.FS().RemoveArchive(context.WithoutCancel(ctx), plain); err != nil {
+				s.logger.Error("remove the decrypted backup", "path", plain, "error", err)
+			}
+		}()
+		restoreFrom = plain
+	}
+
 	// Taken after the download, so a slow S3 fetch does not hold deploys.
 	if s.deploys != nil {
 		release, err := s.deploys.HoldForRestore(ctx, projectName)
@@ -436,7 +494,7 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		}
 		defer release()
 	}
-	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath, volumes)
+	err = s.agent.FS().RestoreProject(ctx, projectName, restoreFrom, volumes)
 	if errors.Is(err, agent.ErrRestoreLeftover) {
 		s.logger.Warn("restore left replaced files behind", "project", projectName, "error", err)
 	} else if err != nil {

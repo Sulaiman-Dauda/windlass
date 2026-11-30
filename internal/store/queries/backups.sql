@@ -6,6 +6,7 @@ RETURNING *;
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
     verify_status = ?, verify_detail = ?, verify_tables = ?, verify_rows = ?, sha256 = ?,
+    encrypted_to = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 
@@ -114,4 +115,19 @@ WHERE b.verify_status IN ('unverified', 'not_run')
             WHERE s.project_id = p.id AND s.enabled = 1 AND s.verify <> 'off'
         )
     )
+ORDER BY p.name;
+
+-- name: ListBackupKeyChanges :many
+-- Projects whose latest finished backup was encrypted to other keys than
+-- the finished backup before it, including turned on or off.
+SELECT p.name AS project_name, b.id, b.encrypted_to, b.finished_at,
+    prev.encrypted_to AS previous_encrypted_to
+FROM projects p
+JOIN backups b ON b.id = (
+    SELECT MAX(l.id) FROM backups l WHERE l.project_id = p.id AND l.status = 'done'
+)
+JOIN backups prev ON prev.id = (
+    SELECT MAX(o.id) FROM backups o WHERE o.project_id = p.id AND o.status = 'done' AND o.id < b.id
+)
+WHERE b.encrypted_to <> prev.encrypted_to
 ORDER BY p.name;

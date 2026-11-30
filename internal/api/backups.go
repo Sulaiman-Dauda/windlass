@@ -42,8 +42,10 @@ type backupDTO struct {
 	VerifyTables *int64 `json:"verify_tables,omitempty"`
 	VerifyRows   *int64 `json:"verify_rows,omitempty"`
 	// SHA256 is the archive's hash as written; a restore checks it.
-	SHA256    string `json:"sha256,omitempty"`
-	CreatedAt string `json:"created_at"`
+	SHA256 string `json:"sha256,omitempty"`
+	// EncryptedTo are the age public keys the archive was encrypted to.
+	EncryptedTo []string `json:"encrypted_to,omitempty"`
+	CreatedAt   string   `json:"created_at"`
 }
 
 func toBackupDTO(b db.Backup) backupDTO {
@@ -55,8 +57,9 @@ func toBackupDTO(b db.Backup) backupDTO {
 		Volumes:      backups.DecodeVolumes(b.Volumes),
 		Verify:       b.VerifyStatus, VerifyDetail: b.VerifyDetail,
 		VerifyTables: nullInt(b.VerifyTables), VerifyRows: nullInt(b.VerifyRows),
-		SHA256:    b.Sha256,
-		CreatedAt: b.CreatedAt,
+		SHA256:      b.Sha256,
+		EncryptedTo: backups.SplitKeys(b.EncryptedTo),
+		CreatedAt:   b.CreatedAt,
 	}
 }
 
@@ -144,6 +147,9 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		// Volumes are the keys of the backup's volumes to put back too.
 		Volumes []string `json:"volumes"`
+		// Identity is the age secret key for an encrypted backup. It is
+		// used for this request alone: never stored, logged or audited.
+		Identity string `json:"identity"`
 	}
 	// An empty body restores the project's files alone, as before volumes.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -151,7 +157,7 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = a.Backups.Restore(r.Context(), name, id, req.Volumes)
+	err = a.Backups.Restore(r.Context(), name, id, req.Volumes, req.Identity)
 	if errors.Is(err, backups.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "backup not found")
 		return
@@ -172,7 +178,7 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := auth.UserFrom(r.Context())
 	a.Audit.Write(r.Context(), user.ID, "backup.restore", "project", name, remoteIP(r),
-		map[string]any{"backup": id, "volumes": req.Volumes})
+		map[string]any{"backup": id, "volumes": req.Volumes, "with_key": req.Identity != ""})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -297,6 +303,78 @@ func (a *API) handleSetBackupSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := auth.UserFrom(r.Context())
 	a.Audit.Write(r.Context(), user.ID, "backup.settings", "", "", remoteIP(r), req)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// encryptionState is the backup encryption settings: the age public keys
+// new backups are encrypted to, none when they are plain.
+type encryptionState struct {
+	Recipients []string `json:"recipients"`
+}
+
+func (a *API) handleGetBackupEncryption(w http.ResponseWriter, r *http.Request) {
+	keys, err := a.Backups.EncryptionRecipients(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if keys == nil {
+		keys = []string{}
+	}
+	writeJSON(w, http.StatusOK, encryptionState{Recipients: keys})
+}
+
+// handleStartKeyCheck takes one or two age public keys and returns a code
+// encrypted to each. Nothing changes until the codes come back.
+func (a *API) handleStartKeyCheck(w http.ResponseWriter, r *http.Request) {
+	var req encryptionState
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	challenges, err := a.Backups.StartKeyCheck(r.Context(), req.Recipients)
+	if errors.Is(err, backups.ErrKeyCheck) {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"challenges": challenges})
+}
+
+// handleFinishKeyCheck takes the decrypted codes and, when each matches,
+// encrypts new backups to the checked keys.
+func (a *API) handleFinishKeyCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Codes []string `json:"codes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	keys, err := a.Backups.FinishKeyCheck(r.Context(), req.Codes)
+	if errors.Is(err, backups.ErrKeyCheck) {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	user, _ := auth.UserFrom(r.Context())
+	a.Audit.Write(r.Context(), user.ID, "backup.encryption", "", "", remoteIP(r), map[string]any{"recipients": keys})
+	writeJSON(w, http.StatusOK, encryptionState{Recipients: keys})
+}
+
+func (a *API) handleDisableBackupEncryption(w http.ResponseWriter, r *http.Request) {
+	if err := a.Backups.DisableEncryption(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	user, _ := auth.UserFrom(r.Context())
+	a.Audit.Write(r.Context(), user.ID, "backup.encryption", "", "", remoteIP(r), map[string]any{"recipients": []string{}})
 	w.WriteHeader(http.StatusNoContent)
 }
 

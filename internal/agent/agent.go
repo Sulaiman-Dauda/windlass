@@ -526,8 +526,18 @@ type FSAgent interface {
 	// named in ArchiveInfo.Owned; where Docker cannot do that they are left
 	// out and named in ArchiveInfo.Skipped. The named volumes in
 	// req.Volumes are copied through Docker into the archive under
-	// VolumesArchiveDir, one directory per volume key.
+	// VolumesArchiveDir, one directory per volume key. With req.Recipients
+	// the tar.gz is encrypted with age as it is written, so no plaintext
+	// archive reaches the disk, and the name ends .tar.gz.age.
 	ArchiveProject(ctx context.Context, project string, req ArchiveReq) (ArchiveInfo, error)
+	// DecryptArchive decrypts an age archive in the backups dir with
+	// identity, an age secret key, into a new private file there and
+	// returns its path; the caller removes it with RemoveArchive. The whole
+	// file is decrypted, so every chunk's authentication is checked, before
+	// it returns, and on any error nothing is left behind. ErrWrongKey and
+	// ErrNotAKey say the identity was the problem. The identity is never
+	// stored or put in an error.
+	DecryptArchive(ctx context.Context, archivePath, identity string) (string, error)
 	// SpoolFile copies r into a new private file in the backups dir and
 	// returns its path and size. The caller removes it with RemoveArchive.
 	SpoolFile(ctx context.Context, r io.Reader) (path string, size int64, err error)
@@ -581,6 +591,12 @@ const VolumesArchiveDir = ".windlass/volumes"
 // error names the hidden directory those files were moved to.
 var ErrRestoreLeftover = errors.New("restored, but the replaced files could not all be removed")
 
+// ErrWrongKey is an age secret key that does not open the archive.
+var ErrWrongKey = errors.New("this key does not open the backup")
+
+// ErrNotAKey is text that is not an age secret key.
+var ErrNotAKey = errors.New("that is not an age secret key (AGE-SECRET-KEY-1...)")
+
 // ArchiveReq is what ArchiveProject adds to and leaves out of the project
 // directory.
 type ArchiveReq struct {
@@ -594,6 +610,9 @@ type ArchiveReq struct {
 	Skip map[string]string
 	// Volumes are the named volumes to copy into the archive.
 	Volumes []ArchiveVolume
+	// Recipients are the age public keys to encrypt the archive to; any
+	// one of their secret keys opens it. None leaves the archive plain.
+	Recipients []string
 }
 
 // ArchiveVolume is a named volume to back up: its compose key, which names

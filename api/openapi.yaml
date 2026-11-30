@@ -251,6 +251,10 @@ components:
         sha256:
           type: string
           description: SHA-256 of the archive as written. A restore refuses an archive whose hash differs. Absent for backups taken before v0.64.
+        encrypted_to:
+          type: array
+          items: { type: string }
+          description: The age public keys the archive was encrypted to. Absent when it is plain.
         created_at: { type: string }
 
 paths:
@@ -1031,6 +1035,68 @@ paths:
         "204": { description: Saved }
         "400": { description: "bad_request: outside 128 to 65536" }
 
+  /system/backups/encryption:
+    get:
+      summary: The age public keys new backups are encrypted to (admin)
+      operationId: getBackupEncryption
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{recipients}: empty when backups are plain" }
+    put:
+      summary: Finish a key check and encrypt new backups to its keys (admin, browser only)
+      operationId: finishBackupKeyCheck
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [codes]
+              properties:
+                codes:
+                  type: array
+                  items: { type: string }
+                  description: The code from each challenge, opened with age -d, in the order the check returned them
+      responses:
+        "200": { description: "{recipients}: the keys now in use" }
+        "400": { description: "bad_request: no check is waiting, it ran out after 30 minutes, or a code does not match" }
+        "403": { description: An API token, or not an admin }
+    delete:
+      summary: Store new backups plain again (admin, browser only). Backups already made stay encrypted.
+      operationId: disableBackupEncryption
+      security: [{ session: [] }]
+      responses:
+        "204": { description: Turned off }
+        "403": { description: An API token, or not an admin }
+
+  /system/backups/encryption/check:
+    post:
+      summary: Start a key check (admin, browser only)
+      description: |
+        Encrypts a random code to each key on its own and returns them armored.
+        Nothing changes until PUT /system/backups/encryption sends every code
+        back, which shows the keys' owner holds each secret key.
+      operationId: startBackupKeyCheck
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipients]
+              properties:
+                recipients:
+                  type: array
+                  items: { type: string }
+                  maxItems: 2
+                  description: One or two age public keys (age1...), such as yours and a recovery key
+      responses:
+        "200": { description: "{challenges: [{recipient, challenge}]}" }
+        "400": { description: "bad_request: not an age public key, a secret key, more than two keys, or keys age will not mix" }
+        "403": { description: An API token, or not an admin }
+
   /projects:
     get:
       summary: List projects
@@ -1620,12 +1686,18 @@ paths:
                     None by default. Every container that mounts one must be
                     stopped; each volume's old contents are kept until the
                     restore is in place.
+                identity:
+                  type: string
+                  description: |
+                    The age secret key (AGE-SECRET-KEY-1...) for an encrypted
+                    backup. Used for this restore only; never stored, logged
+                    or audited. Ignored for a plain backup.
       responses:
         "204": { description: Restored; deploy to apply }
-        "400": { description: The body is not valid JSON, or names a volume the backup does not hold whole }
+        "400": { description: "The body is not valid JSON, names a volume the backup does not hold whole, or the backup is encrypted and the identity is missing, not an age secret key, or not one of its keys" }
         "404": { description: No such backup for this project }
         "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting, restarting or being copied to a new staging" }
-        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read or its SHA-256 differs from the one recorded, a file in it could not be written, or a volume is in use or would not fit" }
+        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, its SHA-256 differs from the one recorded or it fails age's authentication check, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:
     get:

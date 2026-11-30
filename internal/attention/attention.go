@@ -37,6 +37,9 @@ const (
 	// KindBackupUnverified: the latest check of a project's database dump
 	// failed, or could not run.
 	KindBackupUnverified = "backup_unverified"
+	// KindBackupKeyChanged: a project's latest backup was encrypted to
+	// other keys than the one before it, so whoever changed them is seen.
+	KindBackupKeyChanged = "backup_key_changed"
 	KindProxy            = "proxy"
 	KindUpdate           = "update"
 	KindCaddyResume      = "caddy_resume"
@@ -190,6 +193,13 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	}
 	for _, b := range verifyProblems {
 		list.Items = append(list.Items, backupUnverifiedItem(b))
+	}
+	keyChanges, err := s.q.ListBackupKeyChanges(ctx)
+	if err != nil {
+		return List{}, fmt.Errorf("list backup key changes: %w", err)
+	}
+	for _, b := range keyChanges {
+		list.Items = append(list.Items, backupKeyChangedItem(b))
 	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
@@ -351,6 +361,42 @@ func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
 	}
 	return Item{Kind: KindBackupUnverified, Tone: tone, Project: b.ProjectName, Title: title,
 		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// backupKeyChangedItem says a project's latest backup was encrypted to
+// other keys than the backup before it. It clears once the next backup
+// uses the same keys.
+func backupKeyChangedItem(b db.ListBackupKeyChangesRow) Item {
+	var title, detail string
+	switch {
+	case b.PreviousEncryptedTo == "":
+		title = fmt.Sprintf("%s: backups are now encrypted", b.ProjectName)
+		detail = "The latest backup was encrypted to " + keyList(b.EncryptedTo) + ". Check these are your keys."
+	case b.EncryptedTo == "":
+		title = fmt.Sprintf("%s: backups are no longer encrypted", b.ProjectName)
+		detail = "The latest backup is plain. The one before it was encrypted to " + keyList(b.PreviousEncryptedTo) + "."
+	default:
+		title = fmt.Sprintf("%s: backups are encrypted to a new key", b.ProjectName)
+		detail = "The latest backup was encrypted to " + keyList(b.EncryptedTo) + ", the one before to " +
+			keyList(b.PreviousEncryptedTo) + ". Check these are your keys."
+	}
+	return Item{Kind: KindBackupKeyChanged, Tone: ToneWarn, Project: b.ProjectName, Title: title,
+		Detail: detail, Link: "/settings/backups", Action: "View encryption"}
+}
+
+// keyList names stored age keys by their start and end.
+func keyList(raw string) string {
+	var short []string
+	for line := range strings.Lines(raw) {
+		k := strings.TrimSpace(line)
+		if len(k) > 20 {
+			k = k[:10] + "…" + k[len(k)-6:]
+		}
+		if k != "" {
+			short = append(short, k)
+		}
+	}
+	return strings.Join(short, " and ")
 }
 
 func deployItem(f db.ListLatestFailedDeploymentsRow) Item {
