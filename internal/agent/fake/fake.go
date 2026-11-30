@@ -4,7 +4,12 @@
 package fake
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,6 +22,8 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+
+	"filippo.io/age"
 )
 
 // Fake implements agent.Agent. The zero value is usable; configure fields
@@ -81,8 +88,20 @@ type Fake struct {
 	UpGate chan struct{}
 	// CopiedVolumes records Docker().CopyVolume calls as "from>to".
 	CopiedVolumes []string
-	// Volumes is what Docker().VolumeSizes reports.
+	// Volumes is what Docker().VolumeSizes reports. A volume exists when it
+	// is listed here.
 	Volumes map[string]int64
+	// VolumeFiles holds each volume's files, by Docker volume name, for
+	// backups to copy and restores to put back.
+	VolumeFiles map[string]map[string][]byte
+	// VolumeBroken makes a backup's copy of the named volume fail with the
+	// reason given, as a file changing under the copy does.
+	VolumeBroken map[string]string
+	// VolumeUsers makes a restore of the named volume refuse, as a running
+	// container that mounts it does.
+	VolumeUsers map[string]string
+	// RestoredVolumes records the Docker names each restore put back.
+	RestoredVolumes []string
 	// DockerFree and ProjectsFree are the free bytes reported for Docker's
 	// root directory and the projects volume.
 	DockerFree   uint64
@@ -95,6 +114,22 @@ type Fake struct {
 	ExecScripts map[string]ExecScript
 	ExecInput   map[string][]byte
 	ExecCmds    map[string][]string
+	// ExecFunc, when set, answers an exec before ExecScripts: ok false
+	// falls through. It lets one container answer each command its own way.
+	ExecFunc func(containerID string, cmd []string) (ExecScript, bool)
+
+	// Scratch holds the containers StartScratch made and RemoveScratch has
+	// not removed, mapped to the container each copies; ScratchMemory is the
+	// memory each was given.
+	Scratch       map[string]string
+	ScratchMemory map[string]int64
+	// CorruptArchives makes ArchiveSHA256 report a different hash.
+	CorruptArchives map[string]bool
+	// EncryptedTo maps an encrypted archive's path to the recipients it
+	// was made for; DecryptArchive opens it with a matching age secret key.
+	// TamperedArchives fail DecryptArchive's authentication check.
+	EncryptedTo      map[string][]string
+	TamperedArchives map[string]bool
 
 	// Archives maps archive paths to project-file snapshots.
 	Archives map[string]map[string][]byte
@@ -105,6 +140,8 @@ type Fake struct {
 	// HashFiles records the extra files each call layered.
 	Hashes    map[string]map[string]string
 	HashFiles map[string][]string
+	// Unmatched is what Compose().UnmatchedHashes returns, keyed by project.
+	Unmatched map[string]map[string]bool
 	// ImageIDs maps an image reference to its local ID for Docker().ImageID;
 	// a reference not in it is an error, as an image not pulled is.
 	ImageIDs map[string]string
@@ -141,29 +178,38 @@ func New() *Fake {
 			Hostname: "fake-node", OS: "linux", Arch: "amd64",
 			DockerVersion: "27.0.0", ComposeVersion: "2.30.0", CaddyVersion: "2.8.0",
 		},
-		Fail:           map[string]error{},
-		Files:          map[string]map[string][]byte{},
-		Statuses:       map[string][]agent.ServiceStatus{},
-		Resolved:       map[string]agent.ResolvedConfig{},
-		ProxyAvailable: true,
-		GitCommit:      "0000000000000000000000000000000000000000",
-		Archives:       map[string]map[string][]byte{},
-		Spools:         map[string][]byte{},
-		HTTPResponses:  map[string]agent.HTTPCheckResult{},
-		OffBranch:      map[string]bool{},
-		History:        map[string][]agent.GitCommit{},
-		RemoteHeads:    map[string]string{},
-		Volumes:        map[string]int64{},
-		ExecScripts:    map[string]ExecScript{},
-		ExecInput:      map[string][]byte{},
-		ExecCmds:       map[string][]string{},
-		Hashes:         map[string]map[string]string{},
-		HashFiles:      map[string][]string{},
-		ImageIDs:       map[string]string{},
-		LogLines:       map[string][]agent.LogLine{},
-		LogOpts:        map[string][]agent.LogOpts{},
-		DockerFree:     100 << 30,
-		ProjectsFree:   100 << 30,
+		Fail:             map[string]error{},
+		Files:            map[string]map[string][]byte{},
+		Statuses:         map[string][]agent.ServiceStatus{},
+		Resolved:         map[string]agent.ResolvedConfig{},
+		ProxyAvailable:   true,
+		GitCommit:        "0000000000000000000000000000000000000000",
+		Archives:         map[string]map[string][]byte{},
+		EncryptedTo:      map[string][]string{},
+		TamperedArchives: map[string]bool{},
+		Spools:           map[string][]byte{},
+		HTTPResponses:    map[string]agent.HTTPCheckResult{},
+		OffBranch:        map[string]bool{},
+		History:          map[string][]agent.GitCommit{},
+		RemoteHeads:      map[string]string{},
+		Volumes:          map[string]int64{},
+		VolumeFiles:      map[string]map[string][]byte{},
+		VolumeBroken:     map[string]string{},
+		VolumeUsers:      map[string]string{},
+		ExecScripts:      map[string]ExecScript{},
+		ExecInput:        map[string][]byte{},
+		ExecCmds:         map[string][]string{},
+		Scratch:          map[string]string{},
+		ScratchMemory:    map[string]int64{},
+		CorruptArchives:  map[string]bool{},
+		Hashes:           map[string]map[string]string{},
+		HashFiles:        map[string][]string{},
+		Unmatched:        map[string]map[string]bool{},
+		ImageIDs:         map[string]string{},
+		LogLines:         map[string][]agent.LogLine{},
+		LogOpts:          map[string][]agent.LogOpts{},
+		DockerFree:       100 << 30,
+		ProjectsFree:     100 << 30,
 	}
 }
 
@@ -297,6 +343,15 @@ func (c composeFake) ConfigHashes(ctx context.Context, project string, extraFile
 	defer c.f.mu.Unlock()
 	c.f.HashFiles[project] = slices.Clone(extraFiles)
 	return maps.Clone(c.f.Hashes[project]), nil
+}
+
+func (c composeFake) UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error) {
+	if err := c.f.record(fmt.Sprintf("compose.unmatched(%s)", project), nil); err != nil {
+		return nil, err
+	}
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	return maps.Clone(c.f.Unmatched[project]), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -675,9 +730,15 @@ func (s fsFake) SpoolFile(ctx context.Context, r io.Reader) (string, int64, erro
 	return path, int64(len(data)), nil
 }
 
-func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles map[string]string) (agent.ArchiveInfo, error) {
+func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.ArchiveReq) (agent.ArchiveInfo, error) {
 	if err := s.f.record(fmt.Sprintf("fs.archive(%s)", project), nil); err != nil {
 		return agent.ArchiveInfo{}, err
+	}
+	// Like the real agent, a key age cannot parse fails the archive.
+	for _, r := range req.Recipients {
+		if _, err := age.ParseRecipients(strings.NewReader(r)); err != nil {
+			return agent.ArchiveInfo{}, fmt.Errorf("encryption key: %w", err)
+		}
 	}
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
@@ -687,11 +748,19 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles m
 	}
 	snapshot := map[string][]byte{}
 	var size int64
+	var skipped []agent.SkippedPath
 	for name, data := range files {
+		if under, reason := skippedBy(req.Skip, name); under != "" {
+			if !slices.ContainsFunc(skipped, func(p agent.SkippedPath) bool { return p.Path == under }) {
+				skipped = append(skipped, agent.SkippedPath{Path: under, Kind: agent.SkipRequested, Reason: reason})
+			}
+			continue
+		}
 		snapshot[name] = append([]byte(nil), data...)
 		size += int64(len(data))
 	}
-	for name, src := range extraFiles {
+	slices.SortFunc(skipped, func(a, b agent.SkippedPath) int { return strings.Compare(a.Path, b.Path) })
+	for name, src := range req.ExtraFiles {
 		data, ok := s.f.Spools[src]
 		if !ok {
 			return agent.ArchiveInfo{}, fmt.Errorf("extra %s: no spooled file %s", name, src)
@@ -699,9 +768,112 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, extraFiles m
 		snapshot[name] = append([]byte(nil), data...)
 		size += int64(len(data))
 	}
+	var results []agent.VolumeResult
+	var archived []fakeVolume
+	for _, v := range req.Volumes {
+		res := agent.VolumeResult{Key: v.Key, Name: v.Name, Status: agent.VolumeIncluded}
+		if _, ok := s.f.Volumes[v.Name]; !ok {
+			res.Status, res.Reason = agent.VolumeSkipped, "Docker has no volume "+v.Name+" yet"
+			results = append(results, res)
+			continue
+		}
+		fv := fakeVolume{Key: v.Key, Name: v.Name, Status: agent.VolumeIncluded}
+		if reason, ok := s.f.VolumeBroken[v.Name]; ok {
+			res.Status, res.Reason = agent.VolumeFailed, reason
+			fv.Status = agent.VolumeFailed
+		}
+		for name, data := range s.f.VolumeFiles[v.Name] {
+			snapshot[agent.VolumesArchiveDir+"/"+v.Key+"/"+name] = append([]byte(nil), data...)
+			res.Size += int64(len(data))
+			size += int64(len(data))
+		}
+		results = append(results, res)
+		archived = append(archived, fv)
+	}
+	if len(archived) > 0 {
+		raw, err := json.Marshal(archived)
+		if err != nil {
+			return agent.ArchiveInfo{}, err
+		}
+		snapshot[VolumesManifestPath] = raw
+	}
 	path := fmt.Sprintf("/fake/backups/%s-%d.tar.gz", project, len(s.f.Archives))
+	if len(req.Recipients) > 0 {
+		path += ".age"
+		s.f.EncryptedTo[path] = slices.Clone(req.Recipients)
+	}
 	s.f.Archives[path] = snapshot
-	return agent.ArchiveInfo{Path: path, Size: size}, nil
+	if len(skipped) > 0 {
+		// As the real archive does, the snapshot carries what it left out.
+		manifest, err := json.Marshal(skipped)
+		if err != nil {
+			return agent.ArchiveInfo{}, err
+		}
+		snapshot[ManifestPath] = manifest
+	}
+	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped, Volumes: results, SHA256: fakeSHA(path)}, nil
+}
+
+// fakeSHA is a fake archive's hash: the SHA-256 of its path.
+func fakeSHA(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s fsFake) OpenArchive(ctx context.Context, archivePath string) (io.ReadCloser, error) {
+	if err := s.f.record("fs.openarchive("+archivePath+")", nil); err != nil {
+		return nil, err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	data, ok := s.f.Spools[archivePath]
+	if !ok {
+		return nil, fmt.Errorf("open %s: %w", archivePath, fs.ErrNotExist)
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (s fsFake) ArchiveSHA256(ctx context.Context, archivePath string) (string, error) {
+	if err := s.f.record("fs.archivesha256("+archivePath+")", nil); err != nil {
+		return "", err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	if s.f.CorruptArchives[archivePath] {
+		return fakeSHA(archivePath + " corrupted"), nil
+	}
+	return fakeSHA(archivePath), nil
+}
+
+// ManifestPath is where a fake archive snapshot keeps the paths it left
+// out, as JSON, and VolumesManifestPath the volumes it copied.
+const (
+	ManifestPath        = ".windlass/backup/manifest.json"
+	VolumesManifestPath = ".windlass/backup/volumes.json"
+)
+
+// fakeVolume is a volume as a fake archive snapshot records it.
+type fakeVolume struct {
+	Key, Name, Status string
+}
+
+func skipMap(skipped []agent.SkippedPath) map[string]string {
+	m := make(map[string]string, len(skipped))
+	for _, s := range skipped {
+		m[s.Path] = s.Reason
+	}
+	return m
+}
+
+// skippedBy returns the entry of skip that name is at or under, and its
+// reason.
+func skippedBy(skip map[string]string, name string) (string, string) {
+	for p, reason := range skip {
+		if name == p || strings.HasPrefix(name, p+"/") {
+			return p, reason
+		}
+	}
+	return "", ""
 }
 
 func (s fsFake) BackupsDir(ctx context.Context) (string, error) {
@@ -719,7 +891,41 @@ func (s fsFake) RemoveArchive(ctx context.Context, archivePath string) error {
 	return nil
 }
 
-func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string) error {
+// DecryptArchive checks identity against the recipients the archive was
+// made for, with the real age parser, and puts a plain copy of the snapshot
+// at the archive's path plus ".plain".
+func (s fsFake) DecryptArchive(ctx context.Context, archivePath, identity string) (string, error) {
+	if err := s.f.record("fs.decrypt("+archivePath+")", nil); err != nil {
+		return "", err
+	}
+	ids, err := age.ParseIdentities(strings.NewReader(identity))
+	if err != nil {
+		return "", agent.ErrNotAKey
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	snapshot, ok := s.f.Archives[archivePath]
+	if !ok {
+		return "", fs.ErrNotExist
+	}
+	match := false
+	for _, id := range ids {
+		if x, ok := id.(*age.X25519Identity); ok && slices.Contains(s.f.EncryptedTo[archivePath], x.Recipient().String()) {
+			match = true
+		}
+	}
+	if !match {
+		return "", agent.ErrWrongKey
+	}
+	if s.f.TamperedArchives[archivePath] {
+		return "", errors.New("the archive failed age's authentication check")
+	}
+	plain := archivePath + ".plain"
+	s.f.Archives[plain] = snapshot
+	return plain, nil
+}
+
+func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error {
 	if err := s.f.record(fmt.Sprintf("fs.restore(%s)", project), nil); err != nil {
 		return err
 	}
@@ -729,9 +935,60 @@ func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string)
 	if !ok {
 		return fs.ErrNotExist
 	}
+	var archived []fakeVolume
+	if raw, ok := snapshot[VolumesManifestPath]; ok {
+		if err := json.Unmarshal(raw, &archived); err != nil {
+			return err
+		}
+	}
+	var putBack []fakeVolume
+	for _, key := range volumes {
+		i := slices.IndexFunc(archived, func(v fakeVolume) bool { return v.Key == key })
+		if i < 0 {
+			return fmt.Errorf("stopped before changing anything: this backup does not hold volume %s", key)
+		}
+		if archived[i].Status != agent.VolumeIncluded {
+			return fmt.Errorf("stopped before changing anything: this backup's copy of volume %s is incomplete", key)
+		}
+		if user, ok := s.f.VolumeUsers[archived[i].Name]; ok {
+			return fmt.Errorf("stopped before changing anything: container %s uses volume %s", user, archived[i].Name)
+		}
+		putBack = append(putBack, archived[i])
+	}
+	for _, v := range putBack {
+		prefix := agent.VolumesArchiveDir + "/" + v.Key + "/"
+		files := map[string][]byte{}
+		var size int64
+		for name, data := range snapshot {
+			if rest, ok := strings.CutPrefix(name, prefix); ok {
+				files[rest] = append([]byte(nil), data...)
+				size += int64(len(data))
+			}
+		}
+		s.f.VolumeFiles[v.Name] = files
+		s.f.Volumes[v.Name] = size
+		s.f.RestoredVolumes = append(s.f.RestoredVolumes, v.Name)
+	}
+	var skipped []agent.SkippedPath
+	if raw, ok := snapshot[ManifestPath]; ok {
+		if err := json.Unmarshal(raw, &skipped); err != nil {
+			return err
+		}
+	}
 	restored := map[string][]byte{}
 	for name, data := range snapshot {
+		if name == ManifestPath || name == VolumesManifestPath || strings.HasPrefix(name, agent.VolumesArchiveDir+"/") {
+			continue
+		}
+		if under, _ := skippedBy(skipMap(skipped), name); under != "" {
+			return fmt.Errorf("archive holds %s, which its manifest says it left out", name)
+		}
 		restored[name] = append([]byte(nil), data...)
+	}
+	for name, data := range s.f.Files[project] {
+		if under, _ := skippedBy(skipMap(skipped), name); under != "" {
+			restored[name] = data
+		}
 	}
 	s.f.Files[project] = restored
 	return nil
@@ -805,6 +1062,11 @@ func (e execFake) Start(ctx context.Context, req agent.ExecReq) (agent.ExecSessi
 	}
 	e.f.mu.Lock()
 	script, ok := e.f.ExecScripts[req.ContainerID]
+	if e.f.ExecFunc != nil {
+		if fs, fok := e.f.ExecFunc(req.ContainerID, req.Cmd); fok {
+			script, ok = fs, true
+		}
+	}
 	if ok {
 		e.f.ExecCmds[req.ContainerID] = append(e.f.ExecCmds[req.ContainerID], strings.Join(req.Cmd, " "))
 	}
@@ -815,10 +1077,13 @@ func (e execFake) Start(ctx context.Context, req agent.ExecReq) (agent.ExecSessi
 	return newEchoSession(), nil
 }
 
-// ExecScript is a scripted exec session's output and exit code.
+// ExecScript is a scripted exec session's output and exit code. Stderr, with
+// a non-zero Exit, is the message Wait's error carries, as the local agent's
+// does.
 type ExecScript struct {
 	Output string
 	Exit   int
+	Stderr string
 }
 
 // scriptedSession prints its script and exits. With Stdin it first reads
@@ -886,6 +1151,9 @@ func (s *scriptedSession) Output() <-chan []byte          { return s.out }
 func (s *scriptedSession) Wait() (int, error) {
 	<-s.finished
 	if s.script.Exit != 0 {
+		if s.script.Stderr != "" {
+			return s.script.Exit, fmt.Errorf("exit status %d: %s", s.script.Exit, s.script.Stderr)
+		}
 		return s.script.Exit, fmt.Errorf("exit %d", s.script.Exit)
 	}
 	return 0, nil
@@ -1043,6 +1311,31 @@ func (d dockerFake) CopyVolume(ctx context.Context, from, to string, out agent.L
 	d.f.mu.Lock()
 	defer d.f.mu.Unlock()
 	d.f.CopiedVolumes = append(d.f.CopiedVolumes, from+">"+to)
+	return nil
+}
+
+func (d dockerFake) StartScratch(ctx context.Context, from string, memoryBytes int64) (string, error) {
+	if err := d.f.record("docker.startscratch("+from+")", nil); err != nil {
+		return "", err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	id := fmt.Sprintf("scratch-%d", len(d.f.Calls))
+	d.f.Scratch[id] = from
+	d.f.ScratchMemory[id] = memoryBytes
+	return id, nil
+}
+
+func (d dockerFake) RemoveScratch(ctx context.Context, id string) error {
+	if err := d.f.record("docker.removescratch("+id+")", nil); err != nil {
+		return err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	if _, ok := d.f.Scratch[id]; !ok {
+		return fmt.Errorf("%s is not a verify container", id)
+	}
+	delete(d.f.Scratch, id)
 	return nil
 }
 

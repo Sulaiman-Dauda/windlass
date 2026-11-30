@@ -110,6 +110,10 @@ type Service struct {
 	// the run it waits for.
 	queueMu sync.Mutex
 	waiting map[string]*Waiting
+	// restoring holds the projects a restore is changing, and starting
+	// counts starts and restarts outside a deployment. Both under queueMu.
+	restoring map[string]bool
+	starting  map[string]int
 }
 
 // OnSucceeded sets a hook told of each successful deployment, after any
@@ -118,7 +122,7 @@ func (s *Service) OnSucceeded(fn func(project string)) { s.succeeded = fn }
 
 func New(q *db.Queries, ag agent.Agent, proj *projects.Service, gitSvc *git.Service, reg *registries.Service, runner *jobs.Runner, bus *events.Bus, logger *slog.Logger) *Service {
 	s := &Service{q: q, agent: ag, projects: proj, git: gitSvc, registry: reg, runner: runner, bus: bus, logger: logger,
-		waiting: map[string]*Waiting{}}
+		waiting: map[string]*Waiting{}, restoring: map[string]bool{}, starting: map[string]int{}}
 	runner.Register(JobType, s.runJob)
 	return s
 }
@@ -135,6 +139,9 @@ func (s *Service) deploy(ctx context.Context, projectName, trigger string, pl pa
 	p, err := s.projects.Get(ctx, projectName)
 	if err != nil {
 		return db.Deployment{}, err
+	}
+	if s.heldForRestore(projectName, pl.Seed) {
+		return db.Deployment{}, ErrRestoreInProgress
 	}
 
 	active, err := s.q.CountActiveDeployments(ctx, p.ID)
@@ -195,6 +202,9 @@ func (s *Service) Rollback(ctx context.Context, projectName string, number int64
 	}
 	if len(arts) == 0 && !target.GitCommit.Valid {
 		return db.Deployment{}, errors.New("deployment has no recorded image digests or Git commit to roll back to")
+	}
+	if s.heldForRestore(projectName, "") {
+		return db.Deployment{}, ErrRestoreInProgress
 	}
 
 	active, err := s.q.CountActiveDeployments(ctx, p.ID)

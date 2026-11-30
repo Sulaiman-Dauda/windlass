@@ -333,7 +333,7 @@ func (a *API) handleRollback(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, deploy.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "deployment not found")
 		return
-	case errors.Is(err, deploy.ErrDeployInProgress):
+	case errors.Is(err, deploy.ErrDeployInProgress), errors.Is(err, deploy.ErrRestoreInProgress):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 		return
 	case err != nil:

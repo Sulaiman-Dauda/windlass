@@ -1,18 +1,23 @@
 package backups
 
-// Minimal S3-compatible client: PUT and GET with AWS Signature V4. A full
-// SDK is not justified for two verbs (principle 10). Works with AWS S3,
-// Cloudflare R2, Backblaze B2, and MinIO.
+// Minimal S3-compatible client: PUT, multipart upload, GET and DELETE with
+// AWS Signature V4. A full SDK is not justified for so few calls (principle
+// 10). Works with AWS S3, Cloudflare R2, Backblaze B2, and MinIO.
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,9 +76,19 @@ func escapeS3Key(key string) string {
 	return b.String()
 }
 
+// S3 refuses a single PUT over 5 GiB, so a larger file goes up in parts.
+// Variables so tests can use small files.
+var (
+	multipartAbove int64 = 5 << 30
+	partSize       int64 = 64 << 20
+)
+
+// maxParts is the most parts S3 takes in one upload.
+const maxParts = 10000
+
 // PutFile uploads a local file.
 func (c *s3Client) PutFile(ctx context.Context, key, path string) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is an archive in the backups dir
 	if err != nil {
 		return err
 	}
@@ -82,25 +97,141 @@ func (c *s3Client) PutFile(ctx context.Context, key, path string) error {
 	if err != nil {
 		return err
 	}
+	if st.Size() > multipartAbove {
+		return c.putMultipart(ctx, key, f, st.Size())
+	}
+	_, err = c.putPart(ctx, http.MethodPut, c.objectURL(key), io.NewSectionReader(f, 0, st.Size()), "s3 put")
+	return err
+}
 
-	// SigV4 needs the payload hash; stream the file twice (hash, then send)
-	// rather than buffering archives in memory.
+// putPart sends the section r as the body of one signed request and returns
+// the response's ETag. SigV4 needs the payload hash, so the section is read
+// twice (hash, then send) rather than buffered in memory.
+func (c *s3Client) putPart(ctx context.Context, method, url string, r *io.SectionReader, what string) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
 	}
 	payloadHash := hex.EncodeToString(h.Sum(nil))
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, r)
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = r.Size()
+	c.sign(req, payloadHash)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return "", fmt.Errorf("%s: %s: %s", what, resp.Status, body)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return resp.Header.Get("ETag"), nil
+}
+
+// putMultipart uploads f in parts. A failure part way aborts the upload, so
+// the bucket does not keep paying for parts nothing will finish.
+func (c *s3Client) putMultipart(ctx context.Context, key string, f *os.File, size int64) error {
+	part := max(partSize, (size+maxParts-1)/maxParts)
+	var started struct {
+		UploadID string `xml:"UploadId"`
+	}
+	if err := c.post(ctx, c.objectURL(key)+"?"+s3Query("uploads", ""), nil, "s3 start upload", &started); err != nil {
 		return err
 	}
+	if started.UploadID == "" {
+		return errors.New("s3 start upload: no upload id in the answer")
+	}
+	upload := s3Query("uploadId", started.UploadID)
+	abort := func(cause error) error {
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := c.del(actx, c.objectURL(key)+"?"+upload, "s3 abort upload"); err != nil {
+			return fmt.Errorf("%w; the unfinished upload %s may hold parts in the bucket: %w", cause, started.UploadID, err)
+		}
+		return cause
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.objectURL(key), f)
+	type completedPart struct {
+		Number int    `xml:"PartNumber"`
+		ETag   string `xml:"ETag"`
+	}
+	var parts []completedPart
+	for n, off := 1, int64(0); off < size; n, off = n+1, off+part {
+		url := c.objectURL(key) + "?" + s3Query("partNumber", strconv.Itoa(n), "uploadId", started.UploadID)
+		etag, err := c.putPart(ctx, http.MethodPut, url, io.NewSectionReader(f, off, min(part, size-off)), fmt.Sprintf("s3 put part %d", n))
+		if err != nil {
+			return abort(err)
+		}
+		if etag == "" {
+			return abort(fmt.Errorf("s3 put part %d: no ETag in the answer", n))
+		}
+		parts = append(parts, completedPart{Number: n, ETag: etag})
+	}
+	body, err := xml.Marshal(struct {
+		XMLName xml.Name        `xml:"CompleteMultipartUpload"`
+		Parts   []completedPart `xml:"Part"`
+	}{Parts: parts})
+	if err != nil {
+		return abort(err)
+	}
+	if err := c.post(ctx, c.objectURL(key)+"?"+upload, body, "s3 finish upload", nil); err != nil {
+		return abort(err)
+	}
+	return nil
+}
+
+// post sends a signed POST with body and decodes the XML answer into out,
+// when given. S3 can answer a finishing upload with 200 and an error in the
+// body, so an Error element fails the call whatever the status.
+func (c *s3Client) post(ctx context.Context, url string, body []byte, what string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.ContentLength = st.Size()
-	c.sign(req, payloadHash)
+	req.ContentLength = int64(len(body))
+	c.sign(req, hashHex(body))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s: %s: %s", what, resp.Status, clip(string(data), 2048))
+	}
+	var failed struct {
+		XMLName xml.Name
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	}
+	if xml.Unmarshal(data, &failed) == nil && failed.XMLName.Local == "Error" {
+		return fmt.Errorf("%s: %s: %s", what, failed.Code, failed.Message)
+	}
+	if out != nil {
+		if err := xml.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("%s: read the answer: %w", what, err)
+		}
+	}
+	return nil
+}
 
+// del sends a signed DELETE.
+func (c *s3Client) del(ctx context.Context, url, what string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return err
+	}
+	c.sign(req, emptyPayloadHash)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -108,9 +239,27 @@ func (c *s3Client) PutFile(ctx context.Context, key, path string) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("s3 put: %s: %s", resp.Status, body)
+		return fmt.Errorf("%s: %s: %s", what, resp.Status, body)
 	}
 	return nil
+}
+
+// s3Query is a query string in SigV4's canonical form, given as name and
+// value pairs: each encoded, sorted by name. The request sends it as it is
+// signed.
+func s3Query(pairs ...string) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		parts = append(parts, s3Encode(pairs[i])+"="+s3Encode(pairs[i+1]))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, "&")
+}
+
+// s3Encode percent-encodes every byte outside A-Za-z0-9-_.~, as SigV4
+// wants for query names and values.
+func s3Encode(v string) string {
+	return strings.ReplaceAll(escapeS3Key(v), "/", "%2F")
 }
 
 // GetFile downloads an object to a local file.
@@ -144,21 +293,7 @@ func (c *s3Client) GetFile(ctx context.Context, key, path string) error {
 
 // DeleteObject removes a retained backup after a newer backup has completed.
 func (c *s3Client) DeleteObject(ctx context.Context, key string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.objectURL(key), nil)
-	if err != nil {
-		return err
-	}
-	c.sign(req, emptyPayloadHash)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("s3 delete: %s: %s", resp.Status, body)
-	}
-	return nil
+	return c.del(ctx, c.objectURL(key), "s3 delete")
 }
 
 const emptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

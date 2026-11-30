@@ -86,6 +86,9 @@ func (s *Service) Promote(ctx context.Context, stagingName string, number int64,
 			ErrNotPromotable, target.Number)
 	}
 
+	if s.heldForRestore(live.Name, "") {
+		return db.Deployment{}, ErrRestoreInProgress
+	}
 	active, err := s.q.CountActiveDeployments(ctx, live.ID)
 	if err != nil {
 		return db.Deployment{}, err

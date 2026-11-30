@@ -13,16 +13,16 @@ import { Skeleton } from "../ui/Skeleton";
 import { StableLabel } from "../ui/Stable";
 import { Card, CardHeader, CardFooter } from "../ui/Card";
 import { Button, IconButton, btn } from "../ui/Button";
-import { Input, Select, Field, Switch } from "../ui/Field";
+import { Input, Select, Field, Switch, Textarea } from "../ui/Field";
 import { StatusPill, Tag } from "../ui/Badge";
 import { Icon, type IconName } from "../ui/Icon";
 import { Segmented } from "../ui/Segmented";
-import { CopyField } from "../ui/Copy";
+import { CopyButton, CopyField } from "../ui/Copy";
 import { useTheme, type ThemeMode } from "../ui/theme";
 import { useConfirm } from "../ui/Modal";
 import { useToast, errorText } from "../ui/Toast";
 import { cn } from "../ui/cn";
-import { formatBytes, formatDate, formatDateTime, plural, timeAgo } from "../ui/format";
+import { formatBytes, formatDate, formatDateTime, plural, shortKey, timeAgo } from "../ui/format";
 
 interface Connection {
   id: number;
@@ -109,7 +109,13 @@ export default function Settings() {
           {tab === "tokens" && <APITokensSection />}
           {tab === "git" && <GitConnections />}
           {tab === "registries" && <RegistryCredentials />}
-          {tab === "backups" && <S3DestinationSection />}
+          {tab === "backups" && (
+            <>
+              <S3DestinationSection />
+              <VerifyMemorySection />
+              <EncryptionSection />
+            </>
+          )}
           {tab === "alerts" && <AlertChannels />}
           {tab === "audit" && <AuditLogSection />}
           {tab === "system" && (
@@ -1567,6 +1573,31 @@ interface AttentionSettings {
   max: number;
 }
 
+// WholeNumberField is a required whole number within min and max.
+function WholeNumberField(props: {
+  label: string;
+  hint: string;
+  className: string;
+  min: number;
+  max: number;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <Field label={props.label} hint={props.hint} className={props.className}>
+      <Input
+        type="number"
+        min={props.min}
+        max={props.max}
+        step={1}
+        required
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    </Field>
+  );
+}
+
 function DiskWarningSection() {
   const qc = useQueryClient();
   const toast = useToast();
@@ -1602,23 +1633,88 @@ function DiskWarningSection() {
           save.mutate(Number(value));
         }}
       >
-        <Field label="Warn when the disk is" hint={`% full, from ${min} to ${max}`} className="w-48">
-          <Input
-            type="number"
-            min={min}
-            max={max}
-            step={1}
-            required
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-          />
-        </Field>
+        <WholeNumberField
+          label="Warn when the disk is"
+          hint={`% full, from ${min} to ${max}`}
+          className="w-48"
+          min={min}
+          max={max}
+          value={value}
+          onChange={setValue}
+        />
         <div className="empty:hidden">
           <FormError error={save.error} fallback="Could not save the disk warning" />
         </div>
       </form>
       <CardFooter note={`The default is ${defaults.disk_percent}%.`}>
         <Button type="submit" form="disk-warning" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
+          Save
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
+interface BackupSettings {
+  verify_memory_mb: number;
+}
+
+interface BackupSettingsState {
+  settings: BackupSettings;
+  defaults: BackupSettings;
+  min: BackupSettings;
+  max: BackupSettings;
+}
+
+function VerifyMemorySection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const key = ["system", "backups", "settings"];
+  const state = useQuery<BackupSettingsState>({ queryKey: key, queryFn: () => api("/system/backups/settings") });
+  const [value, setValue] = useState(state.data ? String(state.data.settings.verify_memory_mb) : "");
+  useEffect(() => {
+    if (state.data) setValue(String(state.data.settings.verify_memory_mb));
+  }, [state.data]);
+  const save = useMutation<void, Error, number>({
+    mutationFn: (verify_memory_mb) =>
+      api("/system/backups/settings", { method: "PUT", body: JSON.stringify({ verify_memory_mb }) }),
+    onSuccess: () => toast.ok("Restore check memory saved"),
+    onSettled: () => qc.invalidateQueries({ queryKey: key }),
+  });
+
+  if (!state.data) return null;
+  const { min, max, defaults, settings } = state.data;
+  const dirty = value === "" || Number(value) !== settings.verify_memory_mb;
+
+  return (
+    <Card>
+      <CardHeader
+        title="Restore check"
+        description="A backup that checks its database dump loads it into a throwaway copy of the database, with no network, and counts the tables and rows. This is the most memory that copy may use. The check is skipped when the server has less than this plus 256 MiB free."
+      />
+      <form
+        id="verify-memory"
+        className="space-y-4 px-5 py-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate(Number(value));
+        }}
+      >
+        <WholeNumberField
+          label="Memory for the throwaway database"
+          hint={`MiB, from ${min.verify_memory_mb} to ${max.verify_memory_mb}`}
+          className="w-72"
+          min={min.verify_memory_mb}
+          max={max.verify_memory_mb}
+          value={value}
+          onChange={setValue}
+        />
+        <div className="empty:hidden">
+          <FormError error={save.error} fallback="Could not save the memory limit" />
+        </div>
+      </form>
+      <CardFooter note={`The default is ${defaults.verify_memory_mb} MiB.`}>
+        <Button type="submit" form="verify-memory" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
           Save
         </Button>
       </CardFooter>
@@ -1726,5 +1822,210 @@ function UpdateSection() {
         )}
       </Card>
     </div>
+  );
+}
+
+interface KeyChallenge {
+  recipient: string;
+  challenge: string;
+}
+
+/**
+ * Encrypts new backups to one or two age public keys. A key is only used
+ * once its owner has opened a code encrypted to it, so a typo cannot leave
+ * every backup locked to a key nobody holds.
+ */
+function EncryptionSection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const key = ["system", "backups", "encryption"];
+  const state = useQuery<{ recipients: string[] }>({ queryKey: key, queryFn: () => api("/system/backups/encryption") });
+  const [keys, setKeys] = useState("");
+  const [challenges, setChallenges] = useState<KeyChallenge[] | null>(null);
+  const [codes, setCodes] = useState<string[]>([]);
+
+  const start = useMutation<{ challenges: KeyChallenge[] }, Error, string[]>({
+    mutationFn: (recipients) =>
+      api("/system/backups/encryption/check", { method: "POST", body: JSON.stringify({ recipients }) }),
+    onSuccess: (res) => {
+      setChallenges(res.challenges);
+      setCodes(res.challenges.map(() => ""));
+    },
+  });
+  const finish = useMutation<{ recipients: string[] }, Error, string[]>({
+    mutationFn: (codes) => api("/system/backups/encryption", { method: "PUT", body: JSON.stringify({ codes }) }),
+    onSuccess: () => {
+      toast.ok("New backups will be encrypted");
+      setKeys("");
+      setChallenges(null);
+      setCodes([]);
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: key }),
+  });
+  const disable = useMutation<void, Error, void>({
+    mutationFn: () => api("/system/backups/encryption", { method: "DELETE" }),
+    onSuccess: () => toast.ok("New backups will be plain"),
+    onSettled: () => qc.invalidateQueries({ queryKey: key }),
+  });
+
+  if (!state.data) return null;
+  const current = state.data.recipients;
+  const on = current.length > 0;
+  const pasted = keys
+    .split("\n")
+    .map((k) => k.trim())
+    .filter(Boolean);
+
+  return (
+    <Card>
+      <CardHeader
+        title="Encryption"
+        description="Encrypts each new backup with age before it is stored, here or in S3, so the archive cannot be read without your secret key. Windlass keeps only the public key; you need the secret key to restore. Lose it, and the backups made with it are lost too. Add a recovery key kept somewhere else as a second key."
+      />
+      <div className="space-y-4 px-5 py-4">
+        {on ? (
+          <div className="space-y-2">
+            <p className="text-sm text-fg2">New backups are encrypted to:</p>
+            {current.map((k) => (
+              <CopyField key={k} value={k} className="max-w-xl" />
+            ))}
+          </div>
+        ) : (
+          <p className="text-sm text-fg2">Off. New backups are stored plain.</p>
+        )}
+
+        {challenges === null ? (
+          <form
+            id="encryption-keys"
+            className="space-y-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              start.mutate(pasted);
+            }}
+          >
+            <Field
+              label={on ? "Change the keys" : "Public keys"}
+              hint="One age public key per line (age1...), from age-keygen. Two at most: yours and a recovery key."
+            >
+              <Textarea
+                rows={2}
+                spellCheck={false}
+                autoComplete="off"
+                className="max-w-xl font-mono text-xs"
+                value={keys}
+                onChange={(e) => setKeys(e.target.value)}
+                placeholder="age1..."
+              />
+            </Field>
+            <div className="empty:hidden">
+              <FormError error={start.error} fallback="Could not check the keys" />
+            </div>
+          </form>
+        ) : (
+          <form
+            id="encryption-codes"
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              finish.mutate(codes);
+            }}
+          >
+            <p className="text-sm text-fg2">
+              Prove you hold each secret key. Save each challenge as <code>challenge.age</code>, run{" "}
+              <code>age -d -i key.txt challenge.age</code> where your secret key is, and paste the code it prints. This
+              runs out after 30 minutes.
+            </p>
+            {challenges.map((c, i) => (
+              <div key={c.recipient} className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs text-fg2">{shortKey(c.recipient)}</span>
+                  <CopyButton value={c.challenge} label="Copy challenge" />
+                </div>
+                <pre className="max-w-xl overflow-x-auto rounded-control border border-hairline bg-sunken p-3 font-mono text-[11px] leading-snug text-fg2">
+                  {c.challenge}
+                </pre>
+                <Field label={`Code for key ${i + 1}`}>
+                  <Input
+                    className="w-72 font-mono"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="xxxx-xxxx-xxxx-xxxx"
+                    value={codes[i] ?? ""}
+                    onChange={(e) => setCodes(codes.map((v, j) => (j === i ? e.target.value : v)))}
+                  />
+                </Field>
+              </div>
+            ))}
+            <div className="empty:hidden">
+              <FormError error={finish.error} fallback="Could not check the codes" />
+            </div>
+          </form>
+        )}
+        <div className="empty:hidden">
+          <FormError error={disable.error} fallback="Could not turn encryption off" />
+        </div>
+      </div>
+      <CardFooter note="Backups already made keep the keys they were made with.">
+        {challenges === null ? (
+          <>
+            {on && (
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={disable.isPending}
+                onClick={async () => {
+                  if (
+                    await confirm({
+                      title: "Turn off backup encryption?",
+                      body: "New backups will be stored plain, readable by anyone who reaches the backup folder or the bucket. Backups already made stay encrypted.",
+                      confirmLabel: "Turn off",
+                      tone: "danger",
+                    })
+                  )
+                    disable.mutate();
+                }}
+              >
+                Turn off
+              </Button>
+            )}
+            <Button
+              type="submit"
+              form="encryption-keys"
+              size="sm"
+              variant="primary"
+              loading={start.isPending}
+              disabled={pasted.length === 0}
+            >
+              Check keys
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setChallenges(null);
+                setCodes([]);
+                finish.reset();
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="encryption-codes"
+              size="sm"
+              variant="primary"
+              loading={finish.isPending}
+              disabled={codes.some((c) => c.trim() === "")}
+            >
+              {on ? "Use these keys" : "Turn on"}
+            </Button>
+          </>
+        )}
+      </CardFooter>
+    </Card>
   );
 }

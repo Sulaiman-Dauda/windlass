@@ -4,6 +4,7 @@ import { commitUrl, failureImpact } from "./OverviewTab";
 import { diskParts, panelTone } from "../pages/Dashboard";
 import { usageTone } from "../ui/Meter";
 import { formatStamp } from "../ui/format";
+import { needsYouVisible } from "./NeedsYou";
 
 const dep = (number: number, status: string, extra: Partial<Deployment> = {}): Deployment => ({
   id: number,
@@ -81,5 +82,16 @@ describe("panelTone", () => {
     expect(panelTone(200)).toBe("warn");
     expect(panelTone(299)).toBe("warn");
     expect(panelTone(300)).toBe("err");
+  });
+});
+
+describe("needsYouVisible", () => {
+  const row = (tone: "error" | "warn" | "info") => ({ kind: "x", tone, title: tone });
+  it("shows at most five rows when most are info", () => {
+    expect(needsYouVisible([row("error"), ...Array(9).fill(row("info"))])).toBe(5);
+    expect(needsYouVisible([row("info"), row("info")])).toBe(2);
+  });
+  it("never hides an error or a warning", () => {
+    expect(needsYouVisible([...Array(4).fill(row("error")), ...Array(3).fill(row("warn")), row("info")])).toBe(7);
   });
 });

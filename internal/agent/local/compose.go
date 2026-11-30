@@ -101,6 +101,66 @@ func (c composeLocal) ConfigHashes(ctx context.Context, project string, extraFil
 	return parseConfigHashes(stdout.String()), nil
 }
 
+func (c composeLocal) UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error) {
+	out, err := exec.CommandContext(ctx, c.l.cfg.DockerBin, "compose", "version", "--short").Output() //nolint:gosec // G204: the docker binary comes from the panel config and the arguments are fixed
+	if err != nil || !envFileHashBug(strings.TrimSpace(string(out))) {
+		return nil, nil
+	}
+	args, err := c.fileArgs(project, extraFiles)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := c.cmd(ctx, project, append(args, "config", "--format", "json", "--no-env-resolution")...)
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.Output()
+	if err != nil {
+		// Before v2.35.0 there is no --no-env-resolution, and the resolved
+		// config no longer names its env files. Report none, as before.
+		return nil, nil
+	}
+	var cfg struct {
+		Services map[string]struct {
+			EnvFile []json.RawMessage `json:"env_file"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(stdout, &cfg); err != nil {
+		return nil, fmt.Errorf("parse compose config: %w", err)
+	}
+	unmatched := map[string]bool{}
+	for name, svc := range cfg.Services {
+		if len(svc.EnvFile) > 0 {
+			unmatched[name] = true
+		}
+	}
+	return unmatched, nil
+}
+
+// envFileHashBug reports whether a `compose version --short` value is in
+// the range where `config --hash` leaves env_file out: v2.22.0 up to, not
+// including, v5.5.0. A version it cannot read is not.
+func envFileHashBug(version string) bool {
+	version = strings.TrimPrefix(version, "v")
+	if i := strings.IndexAny(version, "-+"); i >= 0 {
+		version = version[:i]
+	}
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	var major, minor int
+	var err error
+	if major, err = strconv.Atoi(parts[0]); err != nil {
+		return false
+	}
+	if minor, err = strconv.Atoi(parts[1]); err != nil {
+		return false
+	}
+	before := func(m, n int) bool { return major < m || major == m && minor < n }
+	return !before(2, 22) && before(5, 5)
+}
+
 // parseConfigHashes reads `compose config --hash` output: one line per
 // service, the name then the hash.
 func parseConfigHashes(out string) map[string]string {

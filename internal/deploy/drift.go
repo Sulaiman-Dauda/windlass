@@ -60,6 +60,10 @@ func (s *Service) Drift(ctx context.Context, project string) (Drift, error) {
 	if err != nil {
 		return Drift{}, err
 	}
+	unmatched, err := s.agent.Compose().UnmatchedHashes(ctx, project, extra)
+	if err != nil {
+		return Drift{}, err
+	}
 	cfg, err := s.agent.Compose().Config(ctx, project)
 	if err != nil {
 		return Drift{}, err
@@ -92,7 +96,9 @@ func (s *Service) Drift(ctx context.Context, project string) (Drift, error) {
 		if !declared {
 			row.Orphan = true
 		} else {
-			row.ConfigChanged = c.ConfigHash != "" && c.ConfigHash != want
+			// On a Compose whose hash leaves env_file out, the label never
+			// matches, so a config change cannot be told apart from none.
+			row.ConfigChanged = c.ConfigHash != "" && c.ConfigHash != want && !unmatched[c.ComposeService]
 			// A live rollback runs images pinned by digest, which cannot move;
 			// cfg is read without the override, so its tags would.
 			if ref := cfg.Services[c.ComposeService].Image; len(extra) == 0 && ref != "" && c.ImageID != "" {

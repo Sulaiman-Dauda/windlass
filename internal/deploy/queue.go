@@ -14,8 +14,8 @@ import (
 // deploy waiting.
 var ErrNothingWaiting = errors.New("no deploy is waiting for this project")
 
-// Waiting is a deploy asked for while another deployment of the same
-// project was running. It lives in memory only: a restart drops it, and the
+// Waiting is a deploy asked for while another deployment or a restore of
+// the same project was running. It lives in memory only: a restart drops it, and the
 // drop is logged. It has no deployment number until it starts.
 //
 // A project holds at most one. A deploy that does not pin a commit or
@@ -34,14 +34,14 @@ type Waiting struct {
 	Position int `json:"position"`
 }
 
-// DeployOrQueue starts a deployment, or, when one is already running for
-// the project, holds the request until it finishes. Exactly one of the
+// DeployOrQueue starts a deployment, or, when one or a restore is already
+// running for the project, holds the request until it finishes. Exactly one of the
 // deployment and the waiting entry is set when err is nil.
 func (s *Service) DeployOrQueue(ctx context.Context, projectName, trigger string) (db.Deployment, *Waiting, error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	d, err := s.deploy(ctx, projectName, trigger, payload{Project: projectName})
-	if !errors.Is(err, ErrDeployInProgress) {
+	if !errors.Is(err, ErrDeployInProgress) && !errors.Is(err, ErrRestoreInProgress) {
 		return d, nil, err
 	}
 	w := s.waiting[projectName]
@@ -50,8 +50,12 @@ func (s *Service) DeployOrQueue(ctx context.Context, projectName, trigger string
 		s.waiting[projectName] = w
 	}
 	w.Requests++
+	what := "the running deployment"
+	if errors.Is(err, ErrRestoreInProgress) {
+		what = "the running restore"
+	}
 	s.publish(0, projectName, "deployment.waiting",
-		fmt.Sprintf("deploy waiting for the running deployment to finish (%d request(s))", w.Requests))
+		fmt.Sprintf("deploy waiting for %s to finish (%d request(s))", what, w.Requests))
 	s.logger.Info("deploy waiting", "project", projectName, "trigger", trigger, "requests", w.Requests)
 	out := *w
 	return db.Deployment{}, &out, nil
@@ -96,7 +100,8 @@ func (s *Service) DropWaiting(reason string) {
 	}
 }
 
-// startWaiting runs once a deployment job of the project returns. If a
+// startWaiting runs once a deployment job of the project returns, and when
+// a restore releases its hold. If a
 // deploy is waiting and nothing else is active, it starts now. When ctx has
 // ended, Windlass is stopping: the entry stays for DropWaiting to log.
 func (s *Service) startWaiting(ctx context.Context, projectName string) {
@@ -112,9 +117,9 @@ func (s *Service) startWaiting(ctx context.Context, projectName string) {
 	}
 	d, err := s.deploy(ctx, projectName, w.Trigger, payload{Project: projectName})
 	switch {
-	case errors.Is(err, ErrDeployInProgress):
-		// Another deployment (a rollback, a promotion) began first; this
-		// one waits for it in turn.
+	case errors.Is(err, ErrDeployInProgress), errors.Is(err, ErrRestoreInProgress):
+		// Another deployment (a rollback, a promotion) or a restore began
+		// first; this one waits for it in turn.
 		return
 	case err != nil:
 		delete(s.waiting, projectName)

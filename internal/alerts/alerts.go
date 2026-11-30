@@ -112,6 +112,10 @@ func (s *Service) Run(ctx context.Context) {
 
 	ch, cancel := s.bus.Subscribe("deployment")
 	defer cancel()
+	// Its own subscription, so a deploy's steps cannot fill the buffer and
+	// drop a backup key change, which is sent only from its event.
+	bch, bcancel := s.bus.Subscribe("backup")
+	defer bcancel()
 	tick := time.NewTicker(s.SweepEvery)
 	defer tick.Stop()
 	for {
@@ -124,6 +128,13 @@ func (s *Service) Run(ctx context.Context) {
 			}
 			if e.Type == "deployment.done" {
 				s.deployDone(ctx, e)
+			}
+		case e, ok := <-bch:
+			if !ok {
+				return
+			}
+			if e.Type == "backup.key_changed" {
+				s.keyChanged(ctx)
 			}
 		case <-s.sweepNow:
 			s.Sweep(ctx)
@@ -164,6 +175,21 @@ func (s *Service) deployDone(ctx context.Context, e events.Event) {
 	s.send(ctx, notify.Event{Kind: notify.KindDeploySucceeded, Project: project,
 		Title:   fmt.Sprintf("deploy #%d succeeded", d.Number),
 		Message: fmt.Sprintf("Deploy #%d of %s finished and is live.", d.Number, project)})
+}
+
+// keyChanged sends the Needs you row for a change of backup keys at once,
+// with that row's words. The keys are one setting for every project, so it
+// goes to the channels not limited to one project, as a disk alert does.
+func (s *Service) keyChanged(ctx context.Context) {
+	s.att.Invalidate()
+	it, ok, err := attention.BackupKeyChanged(ctx, s.q, s.now().UTC())
+	if err != nil {
+		s.logger.Error("alerts: read the backup key change; it was not sent", "error", err)
+		return
+	}
+	if ok {
+		s.send(ctx, notify.Event{Kind: notify.KindBackupKeyChanged, Title: it.Title, Message: it.Detail})
+	}
 }
 
 func (s *Service) projectName(ctx context.Context, id int64) string {
@@ -302,10 +328,12 @@ func (s *Service) CheckCerts(ctx context.Context) {
 
 // attentionKinds are the Needs you kinds a sweep takes from the list.
 // noBackup and drift need the container list, so they only count as
-// checked when it was read.
+// checked when it was read. backup_key_changed is not one: it is sent once,
+// from its event, and has no recovery.
 var attentionKinds = []string{
-	notify.KindDeployFailed, notify.KindDisk, notify.KindProxy, notify.KindUpdate,
-	notify.KindDNS, notify.KindCaddyResume, notify.KindBinaryOwner,
+	notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified,
+	notify.KindDisk, notify.KindProxy,
+	notify.KindUpdate, notify.KindDNS, notify.KindCaddyResume, notify.KindBinaryOwner,
 }
 
 // Sweep compares what is wrong now with the open incidents and queues the
