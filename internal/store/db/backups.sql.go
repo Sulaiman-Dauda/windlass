@@ -350,10 +350,17 @@ FROM projects p
 JOIN backups b ON b.id = (
     SELECT l.id FROM backups l
     WHERE l.project_id = p.id AND l.status = 'done'
-        AND l.verify_status IN ('verified', 'unverified', 'not_run')
+        AND l.verify_status IN ('verified', 'unverified', 'not_run', 'nothing')
     ORDER BY l.id DESC LIMIT 1
 )
 WHERE b.verify_status IN ('unverified', 'not_run')
+    AND (
+        b.id = (SELECT MAX(m.id) FROM backups m WHERE m.project_id = p.id AND m.status = 'done')
+        OR EXISTS (
+            SELECT 1 FROM backup_schedules s
+            WHERE s.project_id = p.id AND s.enabled = 1 AND s.verify <> 'off'
+        )
+    )
 ORDER BY p.name
 `
 
@@ -367,7 +374,9 @@ type ListLatestVerifyProblemsRow struct {
 }
 
 // Projects whose latest backup that tried to verify its dump found it
-// unverified, or could not run the check. A later verified backup clears it.
+// unverified, or could not run the check. A later check that passed, or
+// found no database, clears it. So does any later backup once the
+// project's schedule no longer checks, since no check would come to.
 func (q *Queries) ListLatestVerifyProblems(ctx context.Context) ([]ListLatestVerifyProblemsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listLatestVerifyProblems)
 	if err != nil {

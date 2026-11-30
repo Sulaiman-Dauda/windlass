@@ -19,6 +19,8 @@ refuses an archive whose hash differs.
   `StartScratch`, `RemoveScratch`, `OpenArchive`, `ArchiveSHA256`, `ArchiveInfo.SHA256`.
   Scratch containers carry `windlass.helper=verify`; ones a crash left are removed after 6
   hours, and RemoveScratch refuses any container without the label.
+- `internal/store/queries/backups.sql`: `FinishBackup` writes the check and hash;
+  `ListLatestVerifyProblems` for Needs you; `LastVerifyAttempt` for the weekly rule.
 - `internal/dbdetect/dbdetect.go`: `TableCommands` (catalog only), `CountCommands`,
   `DumpTrailers`.
 - `internal/backups/verify.go`, `service.go`: the check, `Run(..., verify)`, the weekly
@@ -53,3 +55,10 @@ fresh-context review has read the diff.
 Found on real containers: an empty MySQL 8.4 was killed for memory at 512 MiB, which the
 first draft reported as a dump that did not load. The default is now 1024 MiB, and a
 throwaway that stops mid-load reports not_run.
+
+The fresh-context review found seven defects, all fixed before the PR: no disk check before
+the load (now twice the dump plus 1 GiB on Docker's disk), the Postgres table list without
+`ON_ERROR_STOP` (an error read as zero live tables), a spool read error reported as a cut
+dump, quoted row values in the stored ERROR line (now blanked), MySQL's password warning
+given as the reason, a Needs you row that never cleared once checks were turned off, and two
+checks at once both passing the memory check (now one at a time).

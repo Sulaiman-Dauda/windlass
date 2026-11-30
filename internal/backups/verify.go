@@ -54,6 +54,11 @@ const (
 	// verifyHeadroom is the memory the host must keep free beyond the
 	// throwaway's own limit, so the check cannot starve the live services.
 	verifyHeadroom = 256 << 20
+	// verifyDiskFactor times the dump's size, plus verifyDiskHeadroom, is
+	// the disk Docker must have free for the throwaway's data directory: a
+	// loaded database with its indexes outgrows its dump.
+	verifyDiskFactor   = 2
+	verifyDiskHeadroom = 1 << 30
 	// verifyTimeout bounds the whole check, load included.
 	verifyTimeout = time.Hour
 	// maxCommandOutput caps what a listing or count command may print.
@@ -64,6 +69,11 @@ const (
 	// maxVerifyDetail caps the stored reason.
 	maxVerifyDetail = 500
 )
+
+// verifySlot lets one dump check run at a time on the server, so two
+// cannot both pass the free memory and disk checks and then use twice the
+// room.
+var verifySlot = make(chan struct{}, 1)
 
 // Variables so tests need not wait.
 var (
@@ -156,6 +166,24 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 	}
 	live := parseTables(out)
 
+	select {
+	case verifySlot <- struct{}{}:
+		defer func() { <-verifySlot }()
+	case <-ctx.Done():
+		return notRun("another backup's check was still running when this one had to stop")
+	}
+
+	// The throwaway's data directory is an anonymous volume under Docker's
+	// root, often the live database's disk, so a load that fills it would
+	// stop the live database writing.
+	if free, err := s.agent.Docker().FreeSpace(ctx); err == nil {
+		need := verifyDiskFactor*dump.size + verifyDiskHeadroom
+		if int64(min(free, math.MaxInt64)) < need {
+			return notRun("the check needs about %s of free disk where Docker keeps its data and there is %s; free some disk",
+				mib(need), mib(int64(min(free, math.MaxInt64))))
+		}
+	}
+
 	limitMB := s.VerifyMemoryMB(ctx)
 	limit := int64(limitMB) << 20
 	if m, err := s.agent.Host().Metrics(ctx); err == nil && m.MemoryTotal > 0 {
@@ -182,7 +210,13 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 		return notRun("the throwaway copy of the database did not start: %s", err)
 	}
 
-	end, err := s.loadDump(ctx, id, load, dump.path)
+	end, readErr, err := s.loadDump(ctx, id, load, dump.path)
+	if readErr != nil {
+		if ctx.Err() != nil {
+			return notRun("the check took longer than %s", verifyTimeout)
+		}
+		return notRun("could not read the spooled dump: %s", errorLine(readErr))
+	}
 	if !bytes.Contains(end, []byte(trailer)) {
 		if ctx.Err() != nil {
 			return notRun("the check took longer than %s", verifyTimeout)
@@ -278,21 +312,39 @@ func lostServer(err error) bool {
 }
 
 // loadDump streams the spooled dump into the load command and returns the
-// dump's last bytes, read whether or not the load took them all.
-func (s *Service) loadDump(ctx context.Context, id, load, spool string) ([]byte, error) {
+// dump's last bytes, read whether or not the load took them all. readErr is
+// a failure to read the spool, which says nothing about the dump; loadErr
+// is the load command's.
+func (s *Service) loadDump(ctx context.Context, id, load, spool string) (end []byte, readErr, loadErr error) {
 	f, err := s.agent.FS().OpenArchive(ctx, spool)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	defer f.Close()
 	tail := &tailBuffer{max: trailerWindow}
-	_, err = s.runCommand(ctx, id, load, io.TeeReader(f, tail))
+	src := &readRecorder{r: f}
+	_, loadErr = s.runCommand(ctx, id, load, io.TeeReader(src, tail))
 	// A load that stopped early leaves the rest unread; the trailer check
 	// needs the end, so it is read through.
-	if _, cerr := io.Copy(tail, f); cerr != nil && err == nil {
-		err = cerr
+	if _, err := io.Copy(tail, src); err != nil && src.err == nil {
+		src.err = err
 	}
-	return tail.bytes(), err
+	return tail.bytes(), src.err, loadErr
+}
+
+// readRecorder keeps the first error, other than the end of the file, that
+// reading r returned.
+type readRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (rr *readRecorder) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && err != io.EOF && rr.err == nil {
+		rr.err = err
+	}
+	return n, err
 }
 
 // runCommand runs a shell command in a container, feeding it in when not
@@ -399,16 +451,49 @@ func parseCounts(out string) map[string]int64 {
 
 // errorLine is the line of a command's error that says what went wrong.
 // psql and mysql print an ERROR line; the lines after it can quote the
-// row that failed, so they are dropped.
+// row that failed, so they are dropped. The ERROR line itself can quote a
+// value, as in MySQL's "Duplicate entry 'a@b.com'", so anything in quotes
+// is blanked: the reason is stored, shown and sent to alert channels.
 func errorLine(err error) string {
 	msg := strings.TrimSpace(err.Error())
+	first := ""
 	for line := range strings.Lines(msg) {
 		if i := strings.Index(line, "ERROR"); i >= 0 {
-			return strings.TrimSpace(line[i:])
+			return blankQuoted(strings.TrimSpace(line[i:]))
+		}
+		// mysql warns about a password on its command line before any
+		// error, which would otherwise be the reason given.
+		if first == "" && !strings.Contains(line, "[Warning]") && !strings.Contains(line, "WARNING:") &&
+			!strings.Contains(line, "NOTICE:") && strings.TrimSpace(line) != "" {
+			first = strings.TrimSpace(line)
 		}
 	}
-	first, _, _ := strings.Cut(msg, "\n")
-	return strings.TrimSpace(first)
+	if first == "" {
+		return "it failed without saying why"
+	}
+	return blankQuoted(first)
+}
+
+// blankQuoted replaces whatever is in quotes with an ellipsis, and ends
+// the line at a quote left open.
+func blankQuoted(s string) string {
+	var b strings.Builder
+	for {
+		i := strings.IndexAny(s, `'"`)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		q := s[i]
+		b.WriteString(s[:i+1])
+		b.WriteString("…")
+		j := strings.IndexByte(s[i+1:], q)
+		if j < 0 {
+			return b.String()
+		}
+		b.WriteByte(q)
+		s = s[i+2+j:]
+	}
 }
 
 // mib formats bytes as whole MiB.

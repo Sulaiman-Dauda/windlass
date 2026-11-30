@@ -165,7 +165,8 @@ func TestDumpDatabaseRealContainers(t *testing.T) {
 	for name, compose := range dumpStacks {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			// Checks take turns, so the last waits for the others.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
 
 			dir := t.TempDir()

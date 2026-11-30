@@ -462,6 +462,8 @@ type dumpResult struct {
 	// service is the compose service the dump was taken from, container
 	// its container's ID and engine its database engine.
 	service, container, engine string
+	// size is the spooled dump's length in bytes.
+	size int64
 }
 
 // dumpDatabase takes a native dump from the project's database container,
@@ -550,7 +552,7 @@ func (s *Service) dumpDatabase(ctx context.Context, project string) dumpResult {
 		remove()
 		return failed("the dump produced no output")
 	}
-	return dumpResult{status: dumpIncluded, path: path, service: target.ComposeService, container: target.ID, engine: engine}
+	return dumpResult{status: dumpIncluded, path: path, size: size, service: target.ComposeService, container: target.ID, engine: engine}
 }
 
 // maxDumpReason caps the stored reason; the stderr tail a failed dump

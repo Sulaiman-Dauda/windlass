@@ -103,16 +103,19 @@ tables from the database's catalog, which scans no table. Then it loads the dump
 rows in every table. Each backup row then says one of:
 
 - **Restore check passed**, with the tables and rows counted, such as `14 tables, 52,301 rows`.
-- **Restore check failed**: the dump did not load (the first `ERROR` line is shown, never the
-  rows after it), the dump ends without the line its tool writes last so it was cut short, or
+- **Restore check failed**: the dump did not load (the first `ERROR` line is shown, with
+  anything in quotes blanked to `'…'` so no row value reaches an alert, and never the rows
+  after it), the dump ends without the line its tool writes last so it was cut short, or
   a table in the live database is not in the restored copy.
-- **Restore check could not run**: the server had too little free memory, or the throwaway
-  database did not start or answer within 5 minutes. The backup is fine; the dump is unchecked.
+- **Restore check could not run**: the server had too little free memory or disk, the spooled
+  dump could not be read, or the throwaway database did not start or answer within 5 minutes. The backup is fine; the dump is unchecked.
 - **No restore check**: there was no dump to check.
 
 A failed or skipped check never fails the backup, which is kept either way. The latest check
-of each project decides the **Needs you** row and the `backup_unverified` alert, so a later
-backup that did not check leaves a failed check showing, and a later passed check clears it.
+of each project decides the **Needs you** row and the `backup_unverified` alert. A later passed
+check clears it, and so does a check that finds no database. While the project's schedule
+still checks, a backup in between that did not check leaves it showing; once the schedule's
+check is set to **Never**, or the schedule is off, the next backup clears it.
 
 The throwaway database may use 1,024 MiB unless an admin changes it under **Settings,
 Backups**. The check is skipped when the server has less free memory than that limit plus
@@ -120,6 +123,11 @@ Backups**. The check is skipped when the server has less free memory than that l
 its own; Postgres and MariaDB need far less. A large database needs a larger limit, and the
 load takes about as long as a restore would. A throwaway that runs out of memory and stops
 mid-load reports **could not run**, not a failed check, and says to raise the limit.
+
+The throwaway's data lives under Docker's data directory, often the live database's disk, so
+the check is skipped unless that disk has twice the dump's size plus 1 GiB free. One check
+runs at a time across the server, so two projects backing up together cannot both pass the
+memory and disk checks and then use twice the room; the second waits for the first.
 
 Known limit: a Postgres dump that grants to roles the image does not create, such as extra
 roles made by hand, fails the check with `role "..." does not exist`. The dump itself is

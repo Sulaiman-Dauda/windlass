@@ -533,8 +533,17 @@ func TestBackupUnverified(t *testing.T) {
 		}
 	}
 	shop, blog, wiki, api := e.project(t, "shop"), e.project(t, "blog"), e.project(t, "wiki"), e.project(t, "api")
+	docs := e.project(t, "docs")
+	// shop checks weekly, so a backup in between without a check keeps the
+	// problem; docs no longer checks, so its next backup clears it.
+	if err := e.q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{ProjectID: shop.ID, Interval: "daily",
+		Destination: "local", RetentionCount: 7, Enabled: 1, Verify: "weekly"}); err != nil {
+		t.Fatal(err)
+	}
 	finish(shop, "unverified", "the dump did not load into a fresh database: ERROR:  syntax error")
 	finish(shop, "", "")
+	finish(docs, "unverified", "x")
+	finish(docs, "", "")
 	finish(blog, "unverified", "x")
 	finish(blog, "verified", "3 tables, 9 rows")
 	finish(wiki, "not_run", "the check needs 768 MiB of free memory and the server has 300 MiB")

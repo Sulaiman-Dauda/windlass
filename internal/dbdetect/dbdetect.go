@@ -182,7 +182,7 @@ const (
 
 // TableCommands list a database's application tables, one per line.
 var TableCommands = map[string]string{
-	"postgres": pgUser + `exec psql -X -q -A -t -w -U "$u" -d "$db" <<'SQL'` + "\n" + pgTables + ";\nSQL\n",
+	"postgres": pgUser + `exec psql -X -q -A -t -w -v ON_ERROR_STOP=1 -U "$u" -d "$db" <<'SQL'` + "\n" + pgTables + ";\nSQL\n",
 	"mysql":    mysqlRoot + `exec "$cli" "$@" -N -B <<'SQL'` + "\n" + mysqlTables + ";\nSQL\n",
 }
 

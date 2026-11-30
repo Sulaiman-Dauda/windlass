@@ -2,6 +2,7 @@ package backups
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,32 @@ func TestVerifyDump(t *testing.T) {
 			edit: func(e *verifyEnv, _ *fake.Fake) {
 				e.load = fake.ExecScript{Exit: 3, Stderr: "psql:<stdin>:12: ERROR:  relation \"x\" does not exist\nLINE 1: INSERT INTO x VALUES ('secret');"}
 			},
-			status: verifyBad, detail: `the dump did not load into a fresh database: ERROR:  relation "x" does not exist`,
+			status: verifyBad, detail: `the dump did not load into a fresh database: ERROR:  relation "…" does not exist`,
+		},
+		{
+			name: "a value quoted in the ERROR line is blanked",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 1, Stderr: "mysql: [Warning] Using a password on the command line interface can be insecure.\n" +
+					"ERROR 1062 (23000) at line 5: Duplicate entry 'secret@x.com' for key 'users.email'"}
+			},
+			status: verifyBad, detail: "ERROR 1062 (23000) at line 5: Duplicate entry '…' for key '…'",
+		},
+		{
+			name: "a password warning is not the reason",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 1, Stderr: "mysql: [Warning] Using a password on the command line interface can be insecure."}
+			},
+			status: verifyBad, detail: "it failed without saying why",
+		},
+		{
+			name:   "spool cannot be read",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Fail["fs.openarchive"] = errors.New("read failed") },
+			status: verifyNotRun, detail: "could not read the spooled dump: read failed",
+		},
+		{
+			name:   "too little disk",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.DockerFree = 1 << 30 },
+			status: verifyNotRun, detail: "free disk where Docker keeps its data and there is 1024 MiB", noScratch: true,
 		},
 		{
 			name: "throwaway killed for memory",
