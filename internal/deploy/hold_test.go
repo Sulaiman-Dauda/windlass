@@ -3,7 +3,10 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/windlass-dev/windlass/internal/projects"
 )
@@ -57,7 +60,7 @@ func TestRestoreHoldStopsDeploys(t *testing.T) {
 		t.Fatalf("%d deployments of app during the restore, want the first only", n)
 	}
 
-	release()
+	release(true)
 	if n := e.countDeployments(t); n != 2 {
 		t.Fatalf("%d deployments after the restore, want the waiting one", n)
 	}
@@ -105,7 +108,7 @@ func TestRestoreHoldWaitsForNothingRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore once idle = %v", err)
 	}
-	release()
+	release(true)
 }
 
 // A staging's first deployment copies the project's volumes from its own
@@ -128,5 +131,45 @@ func TestRestoreHoldWaitsForStagingCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore once the copy ended = %v", err)
 	}
-	release()
+	release(true)
+}
+
+// A restore that fails may leave the project part restored, so the deploy
+// that waited for it is dropped with an event, not started on top.
+func TestFailedRestoreDropsTheWaitingDeploy(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	first, err := e.deploy.Deploy(ctx, "app", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.runUntilFinished(t, first.ID)
+	evs, stop := e.deploy.bus.Subscribe("deployment")
+	defer stop()
+	release, err := e.deploy.HoldForRestore(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, w, err := e.deploy.DeployOrQueue(ctx, "app", "webhook"); err != nil || w == nil {
+		t.Fatalf("webhook during a restore = %+v, %v; want waiting", w, err)
+	}
+	release(false)
+	if n := e.countDeployments(t); n != 1 {
+		t.Fatalf("%d deployments after a failed restore, want the first only", n)
+	}
+	if w := e.deploy.WaitingFor("app"); w != nil {
+		t.Errorf("still waiting after a failed restore: %+v", w)
+	}
+	for found := false; !found; {
+		select {
+		case ev := <-evs:
+			found = ev.Type == "deployment.waiting_failed" && strings.Contains(fmt.Sprint(ev.Data), "part restored")
+		case <-time.After(2 * time.Second):
+			t.Fatal("no deployment.waiting_failed event")
+		}
+	}
+	// The project is free again for a deploy someone starts by hand.
+	if _, err := e.deploy.Deploy(ctx, "app", "manual"); err != nil {
+		t.Fatalf("deploy after the failed restore = %v", err)
+	}
 }

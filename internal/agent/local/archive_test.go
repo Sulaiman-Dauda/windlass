@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -607,5 +608,171 @@ func TestUnescapeMountPath(t *testing.T) {
 		if got := unescapeMountPath(in); got != want {
 			t.Errorf("unescapeMountPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Bytes damaged in a way that still inflates pass tar; only the gzip
+// checksum at the end of the stream catches them, so a restore reads to it.
+func TestRestoreRefusesADamagedArchive(t *testing.T) {
+	f, _ := newFS(t)
+	ctx := context.Background()
+	if _, err := f.EnsureProject(ctx, "app"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("backed up"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(info.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-8] ^= 0xff                                    // the CRC-32 of the whole stream
+	if err := os.WriteFile(info.Path, data, 0o600); err != nil { // #nosec G703 -- the test's own archive in its temp dir
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = f.RestoreProject(ctx, "app", info.Path, nil)
+	if err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Fatalf("restore of a damaged archive = %v", err)
+	}
+	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
+		t.Fatalf("project after a refused restore: %q, %v", got, err)
+	}
+}
+
+// Files and directories come back with their archived modes whatever the
+// umask, and the project directory keeps its own.
+func TestRestoreKeepsModes(t *testing.T) {
+	f, _ := newFS(t)
+	ctx := context.Background()
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := unix.Umask(0o077)
+	defer unix.Umask(old)
+	want := map[string]os.FileMode{
+		"config":          0o755,
+		"config/app.conf": 0o644,
+		"run.sh":          0o755,
+		"private":         0o700,
+		"private/key":     0o600,
+		"shared":          0o775,
+		"shared/r.txt":    0o444,
+	}
+	for _, name := range []string{"config", "private", "shared"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{"config/app.conf", "run.sh", "private/key", "shared/r.txt"}
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range append(files, "config", "private", "shared") {
+		if err := os.Chmod(filepath.Join(dir, name), want[name]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0o751); err != nil { // #nosec G302 -- a directory; the restore must keep this mode
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	for name, mode := range want {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != mode {
+			t.Errorf("%s = %v, want %v", name, fi.Mode().Perm(), mode)
+		}
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o751 {
+		t.Errorf("project dir = %v, %v; want 0751", fi.Mode().Perm(), err)
+	}
+}
+
+// A path the live project holds that this user cannot read, as a database
+// directory a container owns, is kept by a restore when the archive does
+// not hold it, and not when the archive has it or leaves out a path above.
+func TestOwnedNotInArchive(t *testing.T) {
+	live, staging := t.TempDir(), t.TempDir()
+	for _, d := range []string{"data/pg", "data/redis", "cache/x", "keep/db/inner"} {
+		if err := os.MkdirAll(filepath.Join(live, d), 0o755); err != nil { // #nosec G301 -- test directories, made unreadable below
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(staging, "data", "redis"), 0o755); err != nil { // #nosec G301 -- a test directory
+		t.Fatal(err)
+	}
+	locked := []string{"data/pg", "data/redis", "cache/x", "keep/db"}
+	for _, d := range locked {
+		if err := os.Chmod(filepath.Join(live, d), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, d := range locked {
+			_ = os.Chmod(filepath.Join(live, d), 0o755) // #nosec G302 -- a directory, made readable for cleanup
+		}
+	})
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	got, err := ownedNotInArchive(live, staging,
+		[]agent.SkippedPath{{Path: "keep", Kind: agent.SkipRequested}},
+		map[string]byte{"cache/x/file": tar.TypeReg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, p := range got {
+		paths = append(paths, p.Path)
+	}
+	if !slices.Equal(paths, []string{"data/pg"}) {
+		t.Fatalf("kept %v, want [data/pg]", paths)
+	}
+}
+
+// A link in staging on the way to a live path is not followed: the path is
+// not held, so it is found, and planCarry refuses rather than deleting it.
+func TestOwnedNotInArchiveFollowsNoLink(t *testing.T) {
+	live, staging, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(live, "a", "db"), 0o755); err != nil { // #nosec G301 -- a test directory, made unreadable below
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(elsewhere, "db"), 0o755); err != nil { // #nosec G301 -- a test directory
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(staging, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(live, "a", "db"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(live, "a", "db"), 0o755) }) // #nosec G302 -- a directory, made readable for cleanup
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	got, err := ownedNotInArchive(live, staging, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "a/db" {
+		t.Fatalf("found %+v, want a/db", got)
 	}
 }

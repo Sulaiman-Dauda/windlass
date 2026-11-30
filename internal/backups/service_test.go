@@ -378,10 +378,10 @@ func TestRestoreTakesTheProjectLock(t *testing.T) {
 type fakeHold struct {
 	err      error
 	held     bool
-	released func()
+	released func(restored bool)
 }
 
-func (h *fakeHold) HoldForRestore(context.Context, string) (func(), error) {
+func (h *fakeHold) HoldForRestore(context.Context, string) (func(bool), error) {
 	if h.err != nil {
 		return nil, h.err
 	}
@@ -434,12 +434,24 @@ func TestRestoreHoldsDeploys(t *testing.T) {
 
 	releasedAfterRestore := false
 	h := &fakeHold{}
-	h.released = func() { releasedAfterRestore = restored() }
+	h.released = func(ok bool) { releasedAfterRestore = restored() && ok }
 	svc.SetDeployHold(h)
 	if err := svc.Restore(ctx, "shop", rec.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !h.held || !releasedAfterRestore {
 		t.Fatalf("held = %v, released after the restore = %v", h.held, releasedAfterRestore)
+	}
+
+	// A restore that fails releases the hold as not restored.
+	var gotOK *bool
+	h = &fakeHold{released: func(ok bool) { gotOK = &ok }}
+	svc.SetDeployHold(h)
+	ag.Fail["fs.restore"] = errors.New("disk full")
+	if err := svc.Restore(ctx, "shop", rec.ID, nil); err == nil {
+		t.Fatal("restore with the agent failing = nil")
+	}
+	if gotOK == nil || *gotOK {
+		t.Fatalf("released as restored = %v, want false", gotOK)
 	}
 }

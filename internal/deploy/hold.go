@@ -23,10 +23,13 @@ var (
 // project's services, from beginning until release is called. It fails
 // when one is already running, as a restore must not change files or
 // volumes a running deploy reads or a starting container mounts. A deploy
-// asked for through DeployOrQueue meanwhile waits, and starts on release.
+// asked for through DeployOrQueue meanwhile waits, and starts on release
+// when the restore put the project in place. When it did not, the project
+// may be half restored, so the waiting deploy is dropped and
+// deployment.waiting_failed says why: someone checks the project first.
 //
 // The hold lives in memory: a restart of Windlass ends the restore with it.
-func (s *Service) HoldForRestore(ctx context.Context, projectName string) (release func(), err error) {
+func (s *Service) HoldForRestore(ctx context.Context, projectName string) (release func(restored bool), err error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	p, err := s.projects.Get(ctx, projectName)
@@ -57,11 +60,24 @@ func (s *Service) HoldForRestore(ctx context.Context, projectName string) (relea
 	}
 	s.restoring[projectName] = true
 	after := context.WithoutCancel(ctx)
-	return func() {
+	return func(restored bool) {
 		s.queueMu.Lock()
 		delete(s.restoring, projectName)
+		w := s.waiting[projectName]
+		if !restored {
+			delete(s.waiting, projectName)
+		}
 		s.queueMu.Unlock()
-		s.startWaiting(after, projectName)
+		if restored {
+			s.startWaiting(after, projectName)
+			return
+		}
+		if w != nil {
+			s.logger.Warn("waiting deploy dropped: the restore failed", "project", projectName,
+				"trigger", w.Trigger, "requests", w.Requests)
+			s.publish(0, projectName, "deployment.waiting_failed",
+				"waiting deploy dropped: the restore did not finish; if it had begun changing files the project may be part restored, so check it, then deploy")
+		}
 	}, nil
 }
 

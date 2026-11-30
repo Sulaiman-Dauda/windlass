@@ -52,7 +52,7 @@ type Service struct {
 // services, from beginning while a restore changes it. The deploy service
 // implements it.
 type DeployHold interface {
-	HoldForRestore(ctx context.Context, project string) (release func(), err error)
+	HoldForRestore(ctx context.Context, project string) (release func(restored bool), err error)
 }
 
 // SetDeployHold makes each restore hold the project's deployments. main
@@ -429,14 +429,17 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 	}
 
 	// Taken after the download, so a slow S3 fetch does not hold deploys.
+	// A deploy that waited starts only on a project that was restored.
+	restored := false
 	if s.deploys != nil {
 		release, err := s.deploys.HoldForRestore(ctx, projectName)
 		if err != nil {
 			return fmt.Errorf("restore not started: %w", err)
 		}
-		defer release()
+		defer func() { release(restored) }()
 	}
 	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath, volumes)
+	restored = err == nil || errors.Is(err, agent.ErrRestoreLeftover)
 	if errors.Is(err, agent.ErrRestoreLeftover) {
 		s.logger.Warn("restore left replaced files behind", "project", projectName, "error", err)
 	} else if err != nil {
@@ -771,11 +774,15 @@ func pruneable(rows []db.Backup, keep int64) []db.Backup {
 		return nil
 	}
 	failed, whole := map[string]bool{}, map[string]bool{}
+	// A failure with no key, such as a compose file that could not be read,
+	// may have missed any volume, so it holds a whole copy of each.
+	anyFailed := false
 	for _, r := range rows[:keep] {
 		for _, v := range DecodeVolumes(r.Volumes) {
 			switch v.Status {
 			case agent.VolumeFailed:
 				failed[v.Key] = true
+				anyFailed = anyFailed || v.Key == ""
 			case agent.VolumeIncluded:
 				whole[v.Key] = true
 			}
@@ -785,7 +792,7 @@ func pruneable(rows []db.Backup, keep int64) []db.Backup {
 	for _, r := range rows[keep:] {
 		held := false
 		for _, v := range DecodeVolumes(r.Volumes) {
-			if v.Status == agent.VolumeIncluded && failed[v.Key] && !whole[v.Key] {
+			if v.Status == agent.VolumeIncluded && (failed[v.Key] || anyFailed) && !whole[v.Key] {
 				whole[v.Key], held = true, true
 			}
 		}

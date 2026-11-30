@@ -261,8 +261,8 @@ func TestExtractOwnedEntries(t *testing.T) {
 		{Typeflag: tar.TypeDir, Name: "pg", Mode: 0o700, Uid: 999, Gid: 999},
 		reg("pg/bin", 0o4755),
 	}), dst, &spool, volumeSpool{w: io.Discard})
-	if err != nil || !has {
-		t.Fatalf("extract = %v, %v", has, err)
+	if err != nil || !has.hasOwned {
+		t.Fatalf("extract = %v, %v", has.hasOwned, err)
 	}
 	if _, err := os.Lstat(filepath.Join(dst, "pg")); !os.IsNotExist(err) {
 		t.Errorf("owned pg was extracted as this user: %v", err)
@@ -416,6 +416,24 @@ func TestRestoreFailureAfterCarryPutsSkippedPathsBack(t *testing.T) {
 	err := f.RestoreProject(context.Background(), "app", src, nil)
 	if err == nil || !strings.Contains(err.Error(), "Docker") {
 		t.Fatalf("RestoreProject = %v, want the owned-files refusal", err)
+	}
+	assertLive(t, f, dir)
+}
+
+// A failed swap puts the carried paths back even from a folder the archive
+// holds without write access, whose mode is set just before the swap.
+func TestRestoreSwapFailurePutsPathsBackFromReadOnlyDir(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"},
+		rawEntry{tar.Header{Name: "data", Typeflag: tar.TypeDir, Mode: 0o555}, ""},
+	)
+	swapFault = func() error { return errors.New("swap refused") }
+	t.Cleanup(func() { swapFault = nil })
+	err := f.RestoreProject(context.Background(), "app", src, nil)
+	if err == nil || !strings.Contains(err.Error(), "swap refused") || strings.Contains(err.Error(), "still in") {
+		t.Fatalf("RestoreProject = %v, want the swap failure alone", err)
 	}
 	assertLive(t, f, dir)
 }

@@ -45,8 +45,11 @@ func (s *Service) chooseVolumes(ctx context.Context, p db.Project, dump dumpResu
 	optOut := s.skipVolumes(ctx, p.ID)
 	dumped := map[string]bool{}
 	if dump.status == dumpIncluded && dump.service != "" {
-		for _, m := range cfg.Services[dump.service].Mounts {
-			if m.Type == "volume" {
+		svc := cfg.Services[dump.service]
+		for _, m := range svc.Mounts {
+			// Only the volume the database keeps its data in: one holding
+			// WAL archives, init scripts or config is not in the dump.
+			if m.Type == "volume" && holdsDatabaseData(m.Target, svc.Environment) {
 				dumped[m.Source] = true
 			}
 		}

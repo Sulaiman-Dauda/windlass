@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,6 +47,11 @@ func helperFS(t *testing.T) (fsLocal, context.Context) {
 // Postgres container leaves its data directory.
 func ownAs(t *testing.T, f fsLocal, ctx context.Context, project, rel string) {
 	t.Helper()
+	// The parent is this user's, as when Windlass wrote it; one Docker made
+	// as root would itself go through the helper.
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(f.l.cfg.ProjectsDir, project, rel)), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	p := helperMount + "/" + project + "/" + rel
 	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
 		"mkdir -p "+p+"/base && echo 17 > "+p+"/PG_VERSION && echo rows > "+p+"/base/1 && "+
@@ -276,4 +282,139 @@ func tarEntries(rc io.ReadCloser, fn func(name string, uid int, body string)) er
 		}
 		fn(hdr.Name, hdr.Uid, string(b))
 	}
+}
+
+// A directory or file another user owns but this user can read, such as
+// WordPress uploads at uid 33, goes through Docker too, so a restore gives
+// it back to its owner rather than to Windlass.
+func TestReadableForeignFilesKeepTheirOwnerRealDocker(t *testing.T) {
+	f, ctx := helperFS(t)
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := helperMount + "/app"
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"mkdir -p "+p+"/uploads/2026 && echo img > "+p+"/uploads/2026/a.jpg && chown -R 33:33 "+p+"/uploads && "+
+			"chmod 755 "+p+"/uploads "+p+"/uploads/2026 && chmod 644 "+p+"/uploads/2026/a.jpg && "+
+			"echo other > "+p+"/config/cache.txt && chown 1234:1234 "+p+"/config/cache.txt && chmod 644 "+p+"/config/cache.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(filepath.Join(dir, "uploads", "2026", "a.jpg")); err != nil {
+		t.Fatalf("uploads should be readable here: %v", err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatalf("ArchiveProject: %v", err)
+	}
+	if !slicesEqualSorted(info.Owned, []string{"config/cache.txt", "uploads"}) {
+		t.Fatalf("Owned = %v", info.Owned)
+	}
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c", "rm -rf "+p+"/uploads "+p+"/config/cache.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	for rel, uid := range map[string]uint32{"uploads": 33, "uploads/2026": 33, "uploads/2026/a.jpg": 33, "config/cache.txt": 1234, "config": uint32(os.Geteuid())} { // #nosec G115 -- a uid fits
+		if got := ownerOf(t, filepath.Join(dir, rel)); got != uid {
+			t.Errorf("%s owner = %d, want %d", rel, got, uid)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "uploads", "2026", "a.jpg")); err != nil || string(b) != "img\n" {
+		t.Errorf("a.jpg = %q, %v", b, err)
+	}
+}
+
+// A directory a container owns that the backup does not hold, such as a
+// database added after the backup, is kept by a restore rather than
+// deleted from under the running database.
+func TestRestoreKeepsOwnedPathsTheBackupLacksRealDocker(t *testing.T) {
+	f, ctx := helperFS(t)
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ownAs(t, f, ctx, "app", "data/pg")
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	if got, _ := f.ReadFile(ctx, "app", "compose.yaml"); string(got) != "old" {
+		t.Errorf("compose.yaml = %q", got)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data", "pg")); uid != 999 {
+		t.Errorf("data/pg owner = %d, want 999 (kept)", uid)
+	}
+	h, err := f.l.newFileHelper(ctx, dir, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	rc, err := h.copyOut(ctx, "data/pg/PG_VERSION")
+	if err != nil {
+		t.Fatalf("data/pg/PG_VERSION after restore: %v", err)
+	}
+	_ = rc.Close()
+}
+
+// A database added inside a container's folder the backup holds is kept by
+// a restore; a file a container wrote since the backup is not.
+func TestRestoreLooksInsideHeldOwnedDirRealDocker(t *testing.T) {
+	f, ctx := helperFS(t)
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := helperMount + "/app"
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"mkdir -p "+p+"/data/redis && echo r > "+p+"/data/redis/dump.rdb && chown -R 999:999 "+p+"/data && chmod 755 "+p+"/data"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slicesEqualSorted(info.Owned, []string{"data"}) {
+		t.Fatalf("Owned = %v", info.Owned)
+	}
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"mkdir -p "+p+"/data/mysql && echo rows > "+p+"/data/mysql/ibdata1 && chown -R 999:999 "+p+"/data/mysql && chmod 700 "+p+"/data/mysql && "+
+			"echo shell > "+p+"/planted.php && chown 33:33 "+p+"/planted.php"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data", "mysql")); uid != 999 {
+		t.Errorf("data/mysql owner = %d, want 999 (kept)", uid)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data", "redis")); uid != 999 {
+		t.Errorf("data/redis owner = %d, want 999", uid)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "planted.php")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("planted.php after restore: %v, want it gone", err)
+	}
+}
+
+func slicesEqualSorted(a, b []string) bool {
+	a, b = append([]string(nil), a...), append([]string(nil), b...)
+	sort.Strings(a)
+	sort.Strings(b)
+	return strings.Join(a, "\n") == strings.Join(b, "\n")
 }
