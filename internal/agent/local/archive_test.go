@@ -630,8 +630,8 @@ func TestRestoreRefusesADamagedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data[len(data)-8] ^= 0xff // the CRC-32 of the whole stream
-	if err := os.WriteFile(info.Path, data, 0o600); err != nil {
+	data[len(data)-8] ^= 0xff                                    // the CRC-32 of the whole stream
+	if err := os.WriteFile(info.Path, data, 0o600); err != nil { // #nosec G703 -- the test's own archive in its temp dir
 		t.Fatal(err)
 	}
 	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("live"), 0o644); err != nil {
@@ -682,7 +682,7 @@ func TestRestoreKeepsModes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chmod(dir, 0o751); err != nil {
+	if err := os.Chmod(dir, 0o751); err != nil { // #nosec G302 -- a directory; the restore must keep this mode
 		t.Fatal(err)
 	}
 	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
@@ -712,11 +712,11 @@ func TestRestoreKeepsModes(t *testing.T) {
 func TestOwnedNotInArchive(t *testing.T) {
 	live, staging := t.TempDir(), t.TempDir()
 	for _, d := range []string{"data/pg", "data/redis", "cache/x", "keep/db/inner"} {
-		if err := os.MkdirAll(filepath.Join(live, d), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(live, d), 0o755); err != nil { // #nosec G301 -- test directories, made unreadable below
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(staging, "data", "redis"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(staging, "data", "redis"), 0o755); err != nil { // #nosec G301 -- a test directory
 		t.Fatal(err)
 	}
 	locked := []string{"data/pg", "data/redis", "cache/x", "keep/db"}
@@ -727,7 +727,7 @@ func TestOwnedNotInArchive(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, d := range locked {
-			_ = os.Chmod(filepath.Join(live, d), 0o755)
+			_ = os.Chmod(filepath.Join(live, d), 0o755) // #nosec G302 -- a directory, made readable for cleanup
 		}
 	})
 	if os.Geteuid() == 0 {
