@@ -18,11 +18,11 @@ backup.
 
 When the database's dump is in the archive, the database service's bind mounts inside the
 project that hold its data, such as `./data/postgres` mounted at `/var/lib/postgresql/data`,
-are left out: the dump covers them, and a copy of a running database's files is not a backup
-of it. Config and init files bound into the database stay in the archive. Each row lists what it left out, and a
-restore keeps those paths as they are. If Docker cannot copy an unreadable file, because it
-is not running or runs rootless or with user namespaces, which change file owners, the file
-is left out and the row shows **Some files left out** with the reason.
+are left out: the dump covers them, and a copy of a running database's files is not a backup of
+it. Config and init files bound into the database stay in the archive. Each row lists what it
+left out, and a restore keeps those paths as they are. If Docker cannot copy an unreadable
+file, because it is not running or runs rootless or with user namespaces, which change file
+owners, the file is left out and the row shows **Some files left out** with the reason.
 
 ## Taking one
 
@@ -98,7 +98,9 @@ Files the backup copied through Docker go back through Docker with their owners 
 without setuid or setgid bits. A backup without a database dump holds a copy of any database
 directory in the project, taken while the database ran; a restore replaces the running
 database's files with it. Stop the database before restoring such a backup, and prefer one
-with a dump. Paths the backup left out, such as the database's files, are
+with a dump. If a restore stops part way and cannot put a kept path back, its error names the
+holding directory the path is in, and later restores of that project refuse until the files
+are moved back and the `.windlass-carry-*` directory is deleted. Paths the backup left out, such as the database's files, are
 kept from the project as it is now rather than deleted. Files Windlass cannot delete itself,
 such as a database directory a container owns, are deleted through Docker. Where Docker
 cannot do that, the restore stops before changing anything and names up to three of them:

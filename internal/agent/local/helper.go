@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -244,13 +245,18 @@ func (h *fileHelper) run(ctx context.Context) error {
 	select {
 	case res := <-wait.Result:
 		if res.StatusCode != 0 {
-			return fmt.Errorf("%s through Docker: exit status %d", h.cmd[0], res.StatusCode)
+			return fmt.Errorf("%s through Docker: %w", h.cmd[0], exitStatus(res.StatusCode))
 		}
 		return nil
 	case err := <-wait.Error:
 		return fmt.Errorf("%s through Docker: %w", h.cmd[0], err)
 	}
 }
+
+// exitStatus is a helper command's non-zero exit status.
+type exitStatus int64
+
+func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", int64(e)) }
 
 // helperRemove deletes rels, slash paths under hostDir, as root. busybox rm
 // does not follow links, and a link in a path's middle resolves inside the
@@ -276,7 +282,8 @@ func (l *Local) helperRemove(ctx context.Context, hostDir string, rels ...string
 
 // helperMove renames from to to, slash paths under hostDir, as root. A
 // directory another user owns cannot be moved to a new parent by the panel,
-// since the move rewrites the directory's own "..".
+// since the move rewrites the directory's own "..". A missing from returns
+// fs.ErrNotExist.
 func (l *Local) helperMove(ctx context.Context, hostDir, from, to string) error {
 	src, err := helperPath(from)
 	if err != nil {
@@ -289,5 +296,11 @@ func (l *Local) helperMove(ctx context.Context, hostDir, from, to string) error 
 	if slices.Contains([]string{src, dst}, helperMount) {
 		return errors.New("the helper does not move its whole directory")
 	}
-	return l.helperRun(ctx, hostDir, "mv", "-f", "--", src, dst)
+	err = l.helperRun(ctx, hostDir, "sh", "-c",
+		`[ -e "$1" ] || [ -L "$1" ] || exit 3; exec mv -f -- "$1" "$2"`, "sh", src, dst)
+	var code exitStatus
+	if errors.As(err, &code) && code == 3 {
+		return fmt.Errorf("%s: %w", from, fs.ErrNotExist)
+	}
+	return err
 }

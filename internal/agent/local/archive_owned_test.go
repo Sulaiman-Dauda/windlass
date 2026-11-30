@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -481,5 +483,87 @@ func TestRestoreRefusesBadSkippedPaths(t *testing.T) {
 			}
 			assertLive(t, f, dir)
 		})
+	}
+}
+
+// A skip path inside another is covered by it, so only the outer one is
+// kept; a restore refuses a manifest that lists both.
+func TestDropNested(t *testing.T) {
+	skip := map[string]string{"data": "outer", "data/pg": "inner", "data/pg/base": "deeper", "db": "other"}
+	dropNested(skip)
+	if want := map[string]string{"data": "outer", "db": "other"}; !maps.Equal(skip, want) {
+		t.Errorf("dropNested = %v, want %v", skip, want)
+	}
+}
+
+// A holding dir an earlier restore left may hold project files, so a
+// restore refuses before changing anything while it is there.
+func TestRestoreRefusesLeftoverCarryDir(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"})
+	if err := f.WriteFile(context.Background(), "app", ".windlass-carry-1/x/PG_VERSION", []byte("17"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := f.RestoreProject(context.Background(), "app", src)
+	if err == nil || !strings.Contains(err.Error(), "left by a restore") {
+		t.Fatalf("RestoreProject = %v, want the leftover refusal", err)
+	}
+	if got, _ := f.ReadFile(context.Background(), "app", "compose.yaml"); string(got) != "live" {
+		t.Errorf("compose.yaml = %q, want live", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".windlass-carry-1", "x", "PG_VERSION")); err != nil {
+		t.Errorf("leftover holding dir: %v", err)
+	}
+}
+
+// A shift that leaves a path in a holding dir inside staging keeps staging,
+// so the path the error names is not deleted with it.
+func TestRestoreStrandedShiftKeepsStaging(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"})
+	shiftFault = func(rel string) error {
+		if rel == "data/my" {
+			return fmt.Errorf("injected; %w", errStranded)
+		}
+		return nil
+	}
+	t.Cleanup(func() { shiftFault = nil })
+	if err := f.RestoreProject(context.Background(), "app", src); !errors.Is(err, errStranded) {
+		t.Fatalf("RestoreProject = %v, want the stranded error", err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), ".windlass-restore-*"))
+	if len(kept) != 1 {
+		t.Fatalf("staging dirs kept = %v, want one", kept)
+	}
+	if got, _ := f.ReadFile(context.Background(), "app", "data/pg/PG_VERSION"); string(got) != "17" {
+		t.Errorf("data/pg/PG_VERSION = %q, want it carried back", got)
+	}
+}
+
+// A kept path that is gone from the project, which a check could not see
+// under a directory only Docker reads, is nothing to keep, not a failure.
+func TestRestoreSkipsKeptPathThatIsGone(t *testing.T) {
+	f, _ := newFS(t)
+	liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"})
+	shiftFault = func(rel string) error {
+		if rel == "data/my" {
+			return fmt.Errorf("%w: gone", errNothingToKeep)
+		}
+		return nil
+	}
+	t.Cleanup(func() { shiftFault = nil })
+	if err := f.RestoreProject(context.Background(), "app", src); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	for name, want := range map[string]string{"compose.yaml": "old", "data/pg/PG_VERSION": "17"} {
+		if got, _ := f.ReadFile(context.Background(), "app", name); string(got) != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
 }

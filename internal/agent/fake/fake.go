@@ -733,8 +733,6 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped}, nil
 }
 
-// skippedBy returns the entry of skip that name is at or under, and its
-// reason.
 // ManifestPath is where a fake archive snapshot keeps the paths it left
 // out, as JSON.
 const ManifestPath = ".windlass/backup/manifest.json"
@@ -747,6 +745,8 @@ func skipMap(skipped []agent.SkippedPath) map[string]string {
 	return m
 }
 
+// skippedBy returns the entry of skip that name is at or under, and its
+// reason.
 func skippedBy(skip map[string]string, name string) (string, string) {
 	for p, reason := range skip {
 		if name == p || strings.HasPrefix(name, p+"/") {

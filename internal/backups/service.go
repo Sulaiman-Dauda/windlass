@@ -223,6 +223,10 @@ var databaseDataDirs = []string{
 	"/bitnami/postgresql", "/bitnami/mysql", "/bitnami/mariadb",
 }
 
+// broadParents are directories above a data dir whose bind holds far more
+// than the database; a bind of one of them is archived, not skipped.
+var broadParents = []string{"/", "/var", "/var/lib", "/home", "/bitnami"}
+
 // holdsDatabaseData reports whether a mount at target holds the database's
 // data directory, or lies inside it.
 func holdsDatabaseData(target string, env map[string]string) bool {
@@ -232,7 +236,8 @@ func holdsDatabaseData(target string, env map[string]string) bool {
 	}
 	target = path.Clean(target)
 	for _, d := range dirs {
-		if target == d || strings.HasPrefix(target, d+"/") || strings.HasPrefix(d, target+"/") {
+		if target == d || strings.HasPrefix(target, d+"/") ||
+			(strings.HasPrefix(d, target+"/") && !slices.Contains(broadParents, target)) {
 			return true
 		}
 	}

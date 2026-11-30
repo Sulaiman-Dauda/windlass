@@ -167,6 +167,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 		}
 		skip[clean] = reason
 	}
+	dropNested(skip)
 
 	backups := f.l.backupsDir()
 	if err := os.MkdirAll(backups, 0o700); err != nil {
@@ -520,6 +521,9 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	if err := f.checkRemovable(ctx, dir); err != nil {
 		return err
 	}
+	if err := noCarryLeft(dir); err != nil {
+		return err
+	}
 	// Extract to a staging dir first so a corrupt archive can't leave a
 	// half-restored project.
 	staging, err := os.MkdirTemp(parent, ".windlass-restore-*")
@@ -563,6 +567,9 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	// From here a failure puts back what was carried out of the project.
 	var carried []string
 	fail := func(err error) error {
+		if errors.Is(err, errStranded) {
+			keepStaging = true
+		}
 		if uerr := f.uncarry(ctx, dir, staging, carried); uerr != nil {
 			keepStaging = true
 			return fmt.Errorf("%w; files kept from the project are still in %s: %w", err, staging, uerr)
@@ -571,6 +578,9 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	}
 	for _, rel := range keep {
 		if err := f.shift(ctx, dir, staging, rel); err != nil {
+			if errors.Is(err, errNothingToKeep) {
+				continue
+			}
 			return fail(fmt.Errorf("keep %s from the project: %w", rel, err))
 		}
 		carried = append(carried, rel)
@@ -581,14 +591,46 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		}
 	}
 	if err := f.swapDir(ctx, staging, dir); err != nil {
+		if errors.Is(err, agent.ErrRestoreLeftover) {
+			// staging is the project now, carried paths included; only
+			// the old files are left to delete.
+			return err
+		}
 		return fail(err)
 	}
 	return nil
 }
 
+// dropNested deletes each path of skip that lies inside another. The outer
+// one covers it, and the copy through Docker would otherwise record both
+// in map order, which a restore refuses.
+func dropNested(skip map[string]string) {
+	for p := range skip {
+		for q := range skip {
+			if p != q && atOrUnder(p, q) {
+				delete(skip, p)
+				break
+			}
+		}
+	}
+}
+
+// noCarryLeft refuses a restore while the project holds a holding dir an
+// earlier restore left when it stopped part way: a path it was keeping may
+// still be inside, and the restore would delete it with the old files.
+func noCarryLeft(dir string) error {
+	left, err := filepath.Glob(filepath.Join(dir, ".windlass-carry-*"))
+	if err != nil || len(left) == 0 {
+		return err
+	}
+	return fmt.Errorf("stopped before changing anything: %s was left by a restore that stopped part way and may hold project files; move what it holds back into the project, then delete it", left[0])
+}
+
 // restoreOwned copies the owned entries spooled at src into staging through
 // the Docker file helper, which gives them back their owners and modes. The
-// helper mounts staging alone, which no container can reach.
+// helper mounts staging alone. A kept database dir in staging may still be
+// written by its container, but no owned entry reaches it: planCarry
+// refused any at or under a kept path.
 func (f fsLocal) restoreOwned(ctx context.Context, staging, src string) error {
 	in, err := os.Open(src) // #nosec G304 -- src is a temp file this restore created in the backups dir
 	if err != nil {
@@ -709,7 +751,8 @@ func planCarry(dir, staging string, skipped []agent.SkippedPath, owned map[strin
 // noLinkOnPath checks each directory on the way to rel under root is a real
 // directory. With absent, rel itself must not exist; otherwise it must, and
 // fs.ErrNotExist says it does not. A directory this user cannot read ends
-// the check: the Docker file helper resolves what is below it inside root.
+// the check: the Docker file helper that moves rel mounts root's directory
+// alone, so a link below it resolves inside that directory.
 func noLinkOnPath(root *os.Root, rel string, absent bool) error {
 	parts := strings.Split(rel, "/")
 	for i := range parts {
@@ -753,6 +796,14 @@ func (f fsLocal) uncarry(ctx context.Context, dir, staging string, carried []str
 // shiftFault, set only by tests, fails a shift of the rel it names.
 var shiftFault func(rel string) error
 
+// errStranded marks a shift that failed and could not put rel back either:
+// rel is in a holding dir the error names, which must not be deleted.
+var errStranded = errors.New("files were left in a holding directory")
+
+// errNothingToKeep marks a shift whose rel no longer exists in the project,
+// which a check by this user could not see under a directory it cannot read.
+var errNothingToKeep = errors.New("nothing to keep")
+
 // shift moves rel from the directory from to the same place in to. Neither
 // move reaches past its own directory: rel goes into a fresh holding dir
 // inside from, the holding dir, which this user owns, is renamed into to,
@@ -772,11 +823,14 @@ func (f fsLocal) shift(ctx context.Context, from, to, rel string) error {
 	held := name + "/x"
 	if err := f.moveWithin(ctx, from, rel, held); err != nil {
 		_ = os.Remove(hold)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %w", errNothingToKeep, err)
+		}
 		return err
 	}
 	back := func(err error) error {
 		if uerr := f.moveWithin(context.WithoutCancel(ctx), from, held, rel); uerr != nil {
-			return fmt.Errorf("%w; %s is now at %s/x: %w", err, rel, hold, uerr)
+			return fmt.Errorf("%w; %w: %s is now at %s/x: %w", err, errStranded, rel, hold, uerr)
 		}
 		_ = os.Remove(hold)
 		return err
@@ -797,7 +851,7 @@ func (f fsLocal) shift(ctx context.Context, from, to, rel string) error {
 	}
 	if err != nil {
 		if rerr := os.Rename(filepath.Join(to, name), hold); rerr != nil {
-			return fmt.Errorf("%w; %s is now at %s/x: %w", err, rel, filepath.Join(to, name), rerr)
+			return fmt.Errorf("%w; %w: %s is now at %s/x: %w", err, errStranded, rel, filepath.Join(to, name), rerr)
 		}
 		return back(err)
 	}

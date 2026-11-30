@@ -72,7 +72,7 @@ export default function BackupsTab({ project }: { project: string }) {
         (b.skipped_paths?.length
           ? ` ${b.skipped_paths.map((s) => s.path).join(", ")} ${b.skipped_paths.length === 1 ? "is" : "are"} not in this backup and stay as they are now.`
           : "") +
-        (b.db_dump !== "included"
+        (b.db_dump === "failed" || !b.db_dump
           ? " This backup has no database dump. If the project keeps a database directory, it is replaced with the copy in the backup while the database runs, so stop the database first."
           : ""),
       confirmLabel: "Restore files",

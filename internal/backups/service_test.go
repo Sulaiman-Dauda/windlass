@@ -222,15 +222,14 @@ func TestBackupRecordsWhatHappenedToTheDatabaseDump(t *testing.T) {
 	}
 }
 
-// With the dump in the archive, the database's bind mounts inside the
-// project are left out, recorded on the row and kept by a restore. Binds
-// outside the project, or of the whole project, are not touched.
 func TestHoldsDatabaseData(t *testing.T) {
 	for target, want := range map[string]bool{
 		"/var/lib/postgresql/data":             true,
 		"/var/lib/postgresql":                  true,
 		"/var/lib/mysql":                       true,
-		"/var/lib":                             true,
+		"/var/lib":                             false, // far more than the database
+		"/home":                                false,
+		"/home/postgres":                       true,
 		"/srv/pg":                              true, // PGDATA below
 		"/etc/mysql/conf.d/my.cnf":             false,
 		"/docker-entrypoint-initdb.d/init.sql": false,
@@ -242,6 +241,9 @@ func TestHoldsDatabaseData(t *testing.T) {
 	}
 }
 
+// With the dump in the archive, the database's bind mounts inside the
+// project are left out, recorded on the row and kept by a restore. Binds
+// outside the project, or of the whole project, are not touched.
 func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 	pg := agent.Container{ID: "pg", Name: "shop-db-1", ComposeProject: "shop", ComposeService: "db", Image: "postgres:17", State: "running"}
 	for _, tt := range []struct {
