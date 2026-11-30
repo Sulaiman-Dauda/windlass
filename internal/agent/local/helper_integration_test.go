@@ -373,6 +373,45 @@ func TestRestoreKeepsOwnedPathsTheBackupLacksRealDocker(t *testing.T) {
 	_ = rc.Close()
 }
 
+// A database added inside a container's folder the backup holds is kept by
+// a restore; a file a container wrote since the backup is not.
+func TestRestoreLooksInsideHeldOwnedDirRealDocker(t *testing.T) {
+	f, ctx := helperFS(t)
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := helperMount + "/app"
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"mkdir -p "+p+"/data/redis && echo r > "+p+"/data/redis/dump.rdb && chown -R 999:999 "+p+"/data && chmod 755 "+p+"/data"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slicesEqualSorted(info.Owned, []string{"data"}) {
+		t.Fatalf("Owned = %v", info.Owned)
+	}
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"mkdir -p "+p+"/data/mysql && echo rows > "+p+"/data/mysql/ibdata1 && chown -R 999:999 "+p+"/data/mysql && chmod 700 "+p+"/data/mysql && "+
+			"echo shell > "+p+"/planted.php && chown 33:33 "+p+"/planted.php"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data", "mysql")); uid != 999 {
+		t.Errorf("data/mysql owner = %d, want 999 (kept)", uid)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data", "redis")); uid != 999 {
+		t.Errorf("data/redis owner = %d, want 999", uid)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "planted.php")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("planted.php after restore: %v, want it gone", err)
+	}
+}
+
 func slicesEqualSorted(a, b []string) bool {
 	a, b = append([]string(nil), a...), append([]string(nil), b...)
 	sort.Strings(a)

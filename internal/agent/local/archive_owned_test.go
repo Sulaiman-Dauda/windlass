@@ -420,6 +420,24 @@ func TestRestoreFailureAfterCarryPutsSkippedPathsBack(t *testing.T) {
 	assertLive(t, f, dir)
 }
 
+// A failed swap puts the carried paths back even from a folder the archive
+// holds without write access, whose mode is set just before the swap.
+func TestRestoreSwapFailurePutsPathsBackFromReadOnlyDir(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"},
+		rawEntry{tar.Header{Name: "data", Typeflag: tar.TypeDir, Mode: 0o555}, ""},
+	)
+	swapFault = func() error { return errors.New("swap refused") }
+	t.Cleanup(func() { swapFault = nil })
+	err := f.RestoreProject(context.Background(), "app", src, nil)
+	if err == nil || !strings.Contains(err.Error(), "swap refused") || strings.Contains(err.Error(), "still in") {
+		t.Fatalf("RestoreProject = %v, want the swap failure alone", err)
+	}
+	assertLive(t, f, dir)
+}
+
 // A carry that fails part way puts back the paths already carried, and the
 // staging dir is removed without taking them along.
 func TestRestoreCarryFailurePutsEarlierPathsBack(t *testing.T) {

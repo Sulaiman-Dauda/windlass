@@ -747,3 +747,32 @@ func TestOwnedNotInArchive(t *testing.T) {
 		t.Fatalf("kept %v, want [data/pg]", paths)
 	}
 }
+
+// A link in staging on the way to a live path is not followed: the path is
+// not held, so it is found, and planCarry refuses rather than deleting it.
+func TestOwnedNotInArchiveFollowsNoLink(t *testing.T) {
+	live, staging, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(live, "a", "db"), 0o755); err != nil { // #nosec G301 -- a test directory, made unreadable below
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(elsewhere, "db"), 0o755); err != nil { // #nosec G301 -- a test directory
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(staging, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(live, "a", "db"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(live, "a", "db"), 0o755) }) // #nosec G302 -- a directory, made readable for cleanup
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	got, err := ownedNotInArchive(live, staging, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "a/db" {
+		t.Fatalf("found %+v, want a/db", got)
+	}
+}

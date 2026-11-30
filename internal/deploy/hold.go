@@ -76,7 +76,7 @@ func (s *Service) HoldForRestore(ctx context.Context, projectName string) (relea
 			s.logger.Warn("waiting deploy dropped: the restore failed", "project", projectName,
 				"trigger", w.Trigger, "requests", w.Requests)
 			s.publish(0, projectName, "deployment.waiting_failed",
-				"waiting deploy dropped: the restore did not finish, so the project may be part restored; check it, then deploy")
+				"waiting deploy dropped: the restore did not finish; if it had begun changing files the project may be part restored, so check it, then deploy")
 		}
 	}, nil
 }

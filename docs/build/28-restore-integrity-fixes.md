@@ -52,3 +52,16 @@ previous binary.
 integration job passes `TestReadableForeignFilesKeepTheirOwnerRealDocker`,
 `TestRestoreKeepsOwnedPathsTheBackupLacksRealDocker` and
 `TestRestoreRefusesAnotherProjectsVolumeRealDocker`.
+
+A fresh-context review found five more, fixed here. A database added inside a container's
+folder that the backup holds was deleted, because the check stopped at that folder; it now
+looks inside. The check kept every file a container wrote since the backup, so a restore
+after a break-in kept a planted file; only folders are kept now, since that is what a
+database writes to. A folder archived without write access, with its mode set before the
+volumes went back, stopped a failed restore moving kept paths back out; modes are now set
+just before the swap and opened again on a failure. A link in the restored files on the way
+to a live path was followed, so the path counted as held and was deleted; each folder on the
+way is now checked. The message for a dropped deploy now allows that a refused restore
+changed nothing. `TestOwnedNotInArchiveFollowsNoLink` and
+`TestRestoreSwapFailurePutsPathsBackFromReadOnlyDir` each fail without their fix;
+`TestRestoreLooksInsideHeldOwnedDirRealDocker` runs in CI's integration job.

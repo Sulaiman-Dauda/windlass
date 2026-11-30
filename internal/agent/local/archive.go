@@ -639,9 +639,17 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 
 	// From here a failure puts back what was carried out of the project.
 	var carried []string
+	modesSet := false
 	fail := func(err error) error {
 		if errors.Is(err, errStranded) {
 			keepStaging = true
+		}
+		// A folder archived without write access would stop a carried path
+		// moving back out.
+		if modesSet {
+			if werr := f.stagingWritable(staging, ex.dirs); werr != nil {
+				err = fmt.Errorf("%w; make the restore's folders writable again: %w", err, werr)
+			}
 		}
 		if uerr := f.uncarry(ctx, dir, staging, carried); uerr != nil {
 			keepStaging = true
@@ -663,16 +671,18 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 			return fail(err)
 		}
 	}
-	// Modes last, once nothing more is written into staging. The project
-	// directory itself is not in the archive, so it keeps its mode.
-	if err := f.stagingModes(dir, staging, ex.dirs); err != nil {
-		return fail(err)
-	}
 	// Volumes go last before the swap: undoing them is a move inside each
 	// volume, and the swap is one rename.
 	put, err := f.l.putVolumes(ctx, project, vols.Name(), putBack)
 	if err != nil {
 		return fail(err)
+	}
+	// Modes just before the swap, once nothing more is written into
+	// staging. The project directory itself is not in the archive, so
+	// staging takes its mode.
+	modesSet = true
+	if err := f.stagingModes(dir, staging, ex.dirs); err != nil {
+		return fail(f.l.undoVolumes(ctx, put, err))
 	}
 	if err := f.swapDir(ctx, staging, dir); err != nil {
 		if !errors.Is(err, agent.ErrRestoreLeftover) {
@@ -691,10 +701,14 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	return nil
 }
 
-// ownedNotInArchive lists the outermost paths of the live project at dir
-// that another user owns, or this user cannot read, and that the archive
+// ownedNotInArchive lists the outermost directories of the live project at
+// dir that another user owns, or this user cannot read, and that the archive
 // extracted to staging does not hold: not as a file there, not as an owned
-// entry at or under it, and not inside a path the archive left out.
+// entry at or under it, and not inside a path the archive left out. A held
+// directory is looked inside, so a database added within one since the
+// backup is found. Only directories are kept: that is what a database
+// writes to, and a file a container wrote since the backup, such as one
+// planted in uploads, goes with the restore as any other file does.
 func ownedNotInArchive(dir, staging string, skipped []agent.SkippedPath, owned map[string]byte) ([]agent.SkippedPath, error) {
 	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid fits in 32 bits
 	var out []agent.SkippedPath
@@ -740,23 +754,47 @@ func ownedNotInArchive(dir, staging string, skipped []agent.SkippedPath, owned m
 		if slices.ContainsFunc(skipped, func(s agent.SkippedPath) bool { return atOrUnder(path.Clean(s.Path), slash) }) {
 			return nil
 		}
-		held := false
-		if _, err := os.Lstat(filepath.Join(staging, rel)); err == nil {
-			held = true
-		}
+		held := inStaging(staging, rel)
 		for name := range owned {
 			if atOrUnder(name, slash) {
 				held = true
 				break
 			}
 		}
-		if !held {
+		if held {
+			// Looked inside when it can be read; one this user cannot list
+			// comes back with err set, and stops there.
+			if err == nil && d.IsDir() {
+				return nil
+			}
+			return skipDirEntry(d)
+		}
+		if d.IsDir() {
 			out = append(out, agent.SkippedPath{Path: slash, Kind: agent.SkipRequested,
 				Reason: "a container owns it and the backup does not hold it"})
 		}
 		return skipDirEntry(d)
 	})
 	return out, err
+}
+
+// inStaging reports whether staging holds rel, with every folder on the way
+// a real folder: a link on the way would be followed, perhaps out of
+// staging, and say a path is held that is not.
+func inStaging(staging, rel string) bool {
+	p := staging
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return false
+		}
+		if i < len(parts)-1 && !fi.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 func skipDirEntry(d fs.DirEntry) error {
@@ -779,6 +817,32 @@ func (f fsLocal) stagingModes(dir, staging string, dirs []dirMode) error {
 	}
 	if fi, err := os.Stat(dir); err == nil {
 		return os.Chmod(staging, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// stagingWritable gives staging's archived folders owner access again, as
+// they were made during the restore, so a failed one can move carried
+// paths back. Shallowest first, so each folder can be reached.
+func (f fsLocal) stagingWritable(staging string, dirs []dirMode) error {
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if fi, err := os.Stat(staging); err == nil {
+		if err := os.Chmod(staging, fi.Mode().Perm()|0o700); err != nil {
+			return err
+		}
+	}
+	sorted := slices.Clone(dirs)
+	slices.SortFunc(sorted, func(a, b dirMode) int {
+		return strings.Count(a.rel, string(filepath.Separator)) - strings.Count(b.rel, string(filepath.Separator))
+	})
+	for _, d := range sorted {
+		if err := root.Chmod(d.rel, d.mode|0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -981,6 +1045,9 @@ func (f fsLocal) uncarry(ctx context.Context, dir, staging string, carried []str
 	}
 	return errors.Join(errs...)
 }
+
+// swapFault, set only by tests, fails the swap before it moves anything.
+var swapFault func() error
 
 // shiftFault, set only by tests, fails a shift of the rel it names.
 var shiftFault func(rel string) error
@@ -1363,6 +1430,11 @@ func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error 
 // only deleted once staging is in place, so a failure part way leaves the
 // project as it was rather than half deleted.
 func (f fsLocal) swapDir(ctx context.Context, staging, dir string) error {
+	if swapFault != nil {
+		if err := swapFault(); err != nil {
+			return err
+		}
+	}
 	if err := f.checkRemovable(ctx, dir); err != nil {
 		return err
 	}
