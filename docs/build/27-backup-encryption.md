@@ -35,6 +35,14 @@ as `backup_key_changed`.
 - `api/openapi.yaml`, `docs/backups-and-restore.md`, `docs/life-without-the-panel.md`, `docs/security.md`,
   `docs/alerts.md`.
 
+## Decisions
+
+- `filippo.io/age` v1.3.2, with `filippo.io/hpke` under it: Pablo chose age keys on 29/11.
+  It is the reference Go implementation from age's author, so an archive opens by hand with
+  the `age` CLI. It adds 333,540 bytes (0.8%) to the binary.
+- `github.com/containerd/errdefs` is not new: `internal/agent/local/volumes.go` has
+  imported it since unit 24, and `go mod tidy` moved it out of the indirect block.
+
 ## Risk and rollback
 
 Off by default. A setting that cannot be read, or a stored key age cannot parse, fails the
