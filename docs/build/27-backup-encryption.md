@@ -69,3 +69,11 @@ a project's two newest backups, so retention of 1 pruned the backup before the c
 backups between alert sweeps hid it; the change is now noticed as each backup finishes,
 against a stored record. A disk that filled while a restore decrypted was reported as a
 changed archive; it now says to check the backups directory's free disk.
+
+A fresh-context review of that fix found five more, fixed with tests. A backup that started
+before the keys changed and finished after a newer one was recorded as a second change, so it
+is now recorded only when its keys are the ones set. The same keys in another order were a
+change. A record that could not be read was written over, and also failed the whole Needs you
+list and every alert. The alert went only to channels set to the backup's project, though the
+keys are one setting for all projects. A deploy's steps could fill the alerts buffer and drop
+the change event, which is never sent again, so backup events now have their own buffer.

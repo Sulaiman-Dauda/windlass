@@ -231,6 +231,15 @@ func ShortKey(k string) string {
 	return k[:10] + "…" + k[len(k)-6:]
 }
 
+// sameKeys reports whether two stored key lists hold the same keys, in
+// any order.
+func sameKeys(a, b string) bool {
+	x, y := SplitKeys(a), SplitKeys(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
+}
+
 // KeysUsedSetting is the settings key for the keys the last finished
 // backup was encrypted to, and when they last changed.
 const KeysUsedSetting = "backups_encryption_last_used"
@@ -267,14 +276,27 @@ func LoadKeysUsed(ctx context.Context, q *db.Queries) (rec KeysUsed, found bool,
 // backup.key_changed, which alerts sends at once, so a key swapped by
 // someone else is seen even if retention prunes the backup before it. The
 // first backup Windlass records is a change only when it is encrypted.
+//
+// A backup reads the keys as it starts, so one that finishes after the
+// setting changed again holds old keys; it is not recorded, or a long
+// backup finishing late would undo the record and alert twice.
 func (s *Service) noteKeys(ctx context.Context, project, keys string) {
 	s.usedMu.Lock()
 	defer s.usedMu.Unlock()
+	now, err := s.EncryptionRecipients(ctx)
+	if err != nil {
+		s.logger.Warn("read the backup encryption keys", "error", err)
+		return
+	}
+	if !sameKeys(strings.Join(now, "\n"), keys) {
+		return
+	}
 	last, found, err := LoadKeysUsed(ctx, s.q)
 	if err != nil {
 		s.logger.Warn("read the keys the last backup used", "error", err)
+		return
 	}
-	if found && last.Keys == keys {
+	if found && sameKeys(last.Keys, keys) {
 		return
 	}
 	rec := KeysUsed{Keys: keys, Previous: last.Keys, Project: project}

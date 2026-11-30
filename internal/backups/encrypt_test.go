@@ -327,3 +327,58 @@ func TestKeyChangeNoticedOnce(t *testing.T) {
 		t.Fatalf("recorded %+v", u)
 	}
 }
+
+// A backup that finishes after the keys changed again holds the old keys and
+// is not recorded; the same keys in another order are no change; and a
+// record that cannot be read is left alone rather than written over.
+func TestKeyChangeIgnoresStaleOrderAndBadRecord(t *testing.T) {
+	s, _, q := newRunEnv(t)
+	ctx := context.Background()
+	ch, cancel := s.bus.Subscribe("backup")
+	defer cancel()
+	changes := func() int {
+		n := 0
+		for {
+			select {
+			case <-ch:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	set := func(key, value string) {
+		t.Helper()
+		if err := q.SetSetting(ctx, db.SetSettingParams{Key: key, Value: value}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const k1, k2, k3 = "age1aaaa", "age1bbbb", "age1cccc"
+
+	set(EncryptionSetting, k2)
+	s.noteKeys(ctx, "big", k1)
+	if _, found, _ := LoadKeysUsed(ctx, q); found || changes() != 0 {
+		t.Fatal("a backup holding keys no longer set was recorded")
+	}
+	s.noteKeys(ctx, "shop", k2)
+	if u, _, _ := LoadKeysUsed(ctx, q); u.Keys != k2 || changes() != 1 {
+		t.Fatalf("recorded %+v", u)
+	}
+
+	set(EncryptionSetting, k2+"\n"+k3)
+	s.noteKeys(ctx, "shop", k3+"\n"+k2)
+	if changes() != 1 {
+		t.Fatal("adding a key was not a change")
+	}
+	s.noteKeys(ctx, "shop", k2+"\n"+k3)
+	if n := changes(); n != 0 {
+		t.Fatalf("the same keys in another order sent %d changes", n)
+	}
+	set(EncryptionSetting, k3)
+
+	set(KeysUsedSetting, "{")
+	s.noteKeys(ctx, "shop", k3)
+	if raw, _ := q.GetSetting(ctx, KeysUsedSetting); raw != "{" || changes() != 0 {
+		t.Fatalf("an unreadable record became %q", raw)
+	}
+}

@@ -195,11 +195,11 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	for _, b := range verifyProblems {
 		list.Items = append(list.Items, backupUnverifiedItem(b))
 	}
-	used, _, err := backups.LoadKeysUsed(ctx, s.q)
-	if err != nil {
-		return List{}, fmt.Errorf("read backup keys used: %w", err)
-	}
-	if it, ok := backupKeyChangedItem(used, list.CheckedAt); ok {
+	// One unreadable record must not take the whole list, and every alert
+	// with it.
+	if it, ok, err := BackupKeyChanged(ctx, s.q, list.CheckedAt); err != nil {
+		s.logger.Warn("attention: read the backup keys used", "error", err)
+	} else if ok {
 		list.Items = append(list.Items, it)
 	}
 	projects, err := s.q.ListProjects(ctx)
@@ -362,6 +362,17 @@ func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
 	}
 	return Item{Kind: KindBackupUnverified, Tone: tone, Project: b.ProjectName, Title: title,
 		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// BackupKeyChanged is the backup key change row, when there is one. Alerts
+// reads it alone when the change happens, rather than the whole list.
+func BackupKeyChanged(ctx context.Context, q *db.Queries, now time.Time) (Item, bool, error) {
+	used, _, err := backups.LoadKeysUsed(ctx, q)
+	if err != nil {
+		return Item{}, false, err
+	}
+	it, ok := backupKeyChangedItem(used, now)
+	return it, ok, nil
 }
 
 // keyChangeShown is how long a key change stays in Needs you.

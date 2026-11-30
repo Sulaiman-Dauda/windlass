@@ -34,7 +34,7 @@ not send an old secret to a new server.
 | `deploy_failed` | A project's latest deploy failed. Sent at once. |
 | `backup_failed` | A project's latest backup failed, or finished without the database dump it should hold. Sent at once, and the recovery goes out when a later backup finishes well. |
 | `backup_unverified` | The latest restore check of a project's database dump failed, or could not run (too little free memory, or the throwaway database did not start). Sent at once; the recovery goes out when a later check passes. |
-| `backup_key_changed` | A finished backup, of any project, was encrypted to other keys than the finished backup before it, or encryption was turned on or off. Sent once, as that backup finishes, so a key swapped by someone else is seen; Needs you shows it for 7 days. There is no recovery message. |
+| `backup_key_changed` | A finished backup, of any project, was encrypted to other keys than the finished backup before it, or encryption was turned on or off. Sent once, as that backup finishes, so a key swapped by someone else is seen; it goes to every channel not limited to one project, since the keys are one setting for all of them. Needs you shows it for 7 days. There is no recovery message. |
 | `deploy_succeeded` | A deploy finished. Only to channels that pick it. |
 | `container_died` | A container exited with a non-zero code, was not stopped on purpose, and its service has no running container. |
 | `restart_loop` | One service crashed 3 times inside 10 minutes. |

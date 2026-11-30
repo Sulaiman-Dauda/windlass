@@ -573,6 +573,7 @@ func TestBackupKeyChanged(t *testing.T) {
 	tests := []struct {
 		name   string
 		rec    *backups.KeysUsed
+		raw    string
 		title  string
 		detail []string
 	}{
@@ -592,12 +593,17 @@ func TestBackupKeyChanged(t *testing.T) {
 			detail: []string{"age1bbbbbb…bb2222 and age1aaaaaa…aa1111, before to age1aaaaaa…aa1111", "blog's backup"},
 		},
 		{name: "a week on", rec: &backups.KeysUsed{Keys: keyA, Previous: keyB, Project: "shop", Changed: at(7 * 24 * time.Hour)}},
+		// An unreadable record is skipped, not the whole list.
+		{name: "unreadable", raw: "{"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)
-			if tt.rec != nil {
+			if tt.rec != nil || tt.raw != "" {
 				raw, _ := json.Marshal(tt.rec)
+				if tt.raw != "" {
+					raw = []byte(tt.raw)
+				}
 				if err := e.q.SetSetting(ctx, db.SetSettingParams{Key: backups.KeysUsedSetting, Value: string(raw)}); err != nil {
 					t.Fatal(err)
 				}

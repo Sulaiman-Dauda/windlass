@@ -110,8 +110,12 @@ func (s *Service) Run(ctx context.Context) {
 	go s.watchDocker(ctx)
 	go s.watchCerts(ctx)
 
-	ch, cancel := s.bus.Subscribe("deployment", "backup")
+	ch, cancel := s.bus.Subscribe("deployment")
 	defer cancel()
+	// Its own subscription, so a deploy's steps cannot fill the buffer and
+	// drop a backup key change, which is sent only from its event.
+	bch, bcancel := s.bus.Subscribe("backup")
+	defer bcancel()
 	tick := time.NewTicker(s.SweepEvery)
 	defer tick.Stop()
 	for {
@@ -122,11 +126,15 @@ func (s *Service) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
-			switch e.Type {
-			case "deployment.done":
+			if e.Type == "deployment.done" {
 				s.deployDone(ctx, e)
-			case "backup.key_changed":
-				s.keyChanged(ctx, e)
+			}
+		case e, ok := <-bch:
+			if !ok {
+				return
+			}
+			if e.Type == "backup.key_changed" {
+				s.keyChanged(ctx)
 			}
 		case <-s.sweepNow:
 			s.Sweep(ctx)
@@ -170,20 +178,17 @@ func (s *Service) deployDone(ctx context.Context, e events.Event) {
 }
 
 // keyChanged sends the Needs you row for a change of backup keys at once,
-// with that row's words.
-func (s *Service) keyChanged(ctx context.Context, e events.Event) {
+// with that row's words. The keys are one setting for every project, so it
+// goes to the channels not limited to one project, as a disk alert does.
+func (s *Service) keyChanged(ctx context.Context) {
 	s.att.Invalidate()
-	list, err := s.att.List(ctx)
+	it, ok, err := attention.BackupKeyChanged(ctx, s.q, s.now().UTC())
 	if err != nil {
-		s.logger.Warn("alerts: read the backup key change", "error", err)
+		s.logger.Error("alerts: read the backup key change; it was not sent", "error", err)
 		return
 	}
-	for _, it := range list.Items {
-		if it.Kind == attention.KindBackupKeyChanged {
-			s.send(ctx, notify.Event{Kind: notify.KindBackupKeyChanged, Project: e.Resource,
-				Title: it.Title, Message: it.Detail})
-			return
-		}
+	if ok {
+		s.send(ctx, notify.Event{Kind: notify.KindBackupKeyChanged, Title: it.Title, Message: it.Detail})
 	}
 }
 
