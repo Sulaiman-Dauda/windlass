@@ -137,7 +137,7 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if errors.Is(err, backups.ErrBackupInProgress) {
+	if errors.Is(err, backups.ErrBackupInProgress) || errors.Is(err, backups.ErrRestoreBlocked) {
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 		return
 	}

@@ -707,7 +707,7 @@ paths:
       responses:
         "201": { description: Deployment triggered }
         "200": { description: Ignored (branch mismatch or auto-deploy off) }
-        "202": { description: "{result: waiting, position}: a deployment is already running, so this one waits and starts when it finishes" }
+        "202": { description: "{result: waiting, position}: a deployment or a restore is already running, so this one waits and starts when it finishes" }
         "403": { description: Signature verification failed }
 
   /events:
@@ -1173,6 +1173,7 @@ paths:
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
         "204": { description: Done }
+        "409": { description: "conflict: start or restart while a restore changes the project" }
         "502": { description: Compose command failed }
 
   /projects/{name}/actions/restart:
@@ -1186,6 +1187,7 @@ paths:
       responses:
         "204": { description: Done }
         "404": { description: "not_found: no such project" }
+        "409": { description: "conflict: a restore is changing the project" }
         "502": { description: Compose command failed }
 
   /projects/{name}/deployments:
@@ -1207,7 +1209,7 @@ paths:
         "201": { description: Deployment queued }
         "202":
           description: |
-            A deployment is already running, so this deploy waits and starts when it
+            A deployment or a restore is already running, so this deploy waits and starts when it
             finishes. It is held in memory: a restart drops it and logs that. A project
             holds one waiting deploy; asking again while one waits adds to its requests.
           content:
@@ -1296,7 +1298,7 @@ paths:
         "201": { description: Rollback deployment queued }
         "400": { description: "bad_request: the deployment did not succeed, or has no image digests or Git commit" }
         "404": { description: "not_found: no such deployment" }
-        "409": { description: "conflict: a deployment is already running" }
+        "409": { description: "conflict: a deployment or a restore is already running" }
 
   /projects/{name}/deployments/{number}/promote:
     post:
@@ -1311,7 +1313,7 @@ paths:
       responses:
         "201": { description: "Live deployment queued, with promoted_from_number" }
         "404": { description: "not_found: no such deployment" }
-        "409": { description: "conflict: live is deploying; not_promotable: the reason, such as a commit not on live's branch" }
+        "409": { description: "conflict: live is deploying or being restored; not_promotable: the reason, such as a commit not on live's branch" }
 
   /projects/{name}/staging/preflight:
     post:
@@ -1577,7 +1579,7 @@ paths:
         "204": { description: Restored; deploy to apply }
         "400": { description: The body is not valid JSON, or names a volume the backup does not hold whole }
         "404": { description: No such backup for this project }
-        "409": { description: "conflict: a backup or restore of this project is already running" }
+        "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting or restarting" }
         "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:

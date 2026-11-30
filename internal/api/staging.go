@@ -273,6 +273,9 @@ func (a *API) handlePromote(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, deploy.ErrDeployInProgress):
 		writeError(w, http.StatusConflict, "conflict", "live is already deploying")
 		return
+	case errors.Is(err, deploy.ErrRestoreInProgress):
+		writeError(w, http.StatusConflict, "conflict", "live is being restored from a backup")
+		return
 	case errors.Is(err, deploy.ErrNotPromotable):
 		writeError(w, http.StatusConflict, "not_promotable", err.Error())
 		return

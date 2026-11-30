@@ -167,8 +167,12 @@ contents from before an earlier restore, which either stopped before it finished
 went down, say) or could not delete it. It may be the only copy of that data, so a restore
 refuses the volume until you move the directory out or delete it. A backup copies the
 directory with the rest of the volume, but a restore never puts it back. As with project files, setuid and setgid bits are dropped.
-Deploy afterwards to start the services again, and not during the restore: a deploy does
-not wait for a restore, and each volume is checked only once more, just before it changes.
+Deploy afterwards to start the services again. While a restore changes a project, nothing
+else starts its services: Deploy and a push with auto-deploy on wait and start when the
+restore ends, and a rollback, a promotion to it, a staging copied from it, Start and Restart
+are refused. A restore does not begin while the project is deploying, starting or
+restarting. Stop is always allowed. The hold is per project: a container of another project
+that mounts the same volume is caught only by the check just before each volume changes.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
 which is when the restored compose file and `.env` take effect. A Git project fetches its

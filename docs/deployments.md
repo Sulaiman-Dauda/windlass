@@ -66,6 +66,8 @@ running one, and it starts as soon as that one finishes, whether it succeeded or
 - Cancel on the Waiting row drops it. It never stops the deployment that is running.
 - The waiting deploy is kept in memory. If Windlass restarts before it starts, it is lost and
   the log says so; deploy again.
+- A deploy asked for while a backup is being restored waits for the restore in the same way.
+  See [Backups and restore](backups-and-restore.md).
 - A push that arrives during a rollback waits too, and then deploys the branch head, which
   undoes the rollback. Turn auto-deploy off first if you mean the rollback to stay.
 - Rollback and Promote do not wait. They are refused while a deployment runs, because each

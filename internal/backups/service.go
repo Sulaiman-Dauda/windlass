@@ -32,6 +32,9 @@ var (
 	ErrBackupInProgress = errors.New("a backup or restore is already running for this project")
 	// ErrBadRestore is a restore request the backup cannot meet.
 	ErrBadRestore = errors.New("invalid restore")
+	// ErrRestoreBlocked wraps the reason a restore did not start: a
+	// deployment, or a start or restart, of the project is running.
+	ErrRestoreBlocked = errors.New("restore not started")
 )
 
 const s3SettingKey = "backups.s3"
@@ -45,7 +48,19 @@ type Service struct {
 	logger    *slog.Logger
 	runningMu sync.Mutex
 	running   map[string]bool
+	deploys   DeployHold
 }
+
+// DeployHold keeps a project's deployments, and starts and restarts of its
+// services, from beginning while a restore changes it. The deploy service
+// implements it.
+type DeployHold interface {
+	HoldForRestore(ctx context.Context, project string) (release func(), err error)
+}
+
+// SetDeployHold makes each restore hold the project's deployments. main
+// sets it; without it a restore holds nothing back.
+func (s *Service) SetDeployHold(h DeployHold) { s.deploys = h }
 
 func New(q *db.Queries, ag agent.Agent, proj *projects.Service, box *secrets.Box, bus *events.Bus, logger *slog.Logger) *Service {
 	return &Service{q: q, agent: ag, projects: proj, box: box, bus: bus, logger: logger,
@@ -379,6 +394,14 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		}()
 	}
 
+	// Taken after the download, so a slow S3 fetch does not hold deploys.
+	if s.deploys != nil {
+		release, err := s.deploys.HoldForRestore(ctx, projectName)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrRestoreBlocked, err)
+		}
+		defer release()
+	}
 	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath, volumes)
 	if errors.Is(err, agent.ErrRestoreLeftover) {
 		s.logger.Warn("restore left replaced files behind", "project", projectName, "error", err)
