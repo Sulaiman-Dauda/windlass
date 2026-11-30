@@ -194,10 +194,12 @@ minutes. Changing the keys works the same way, and **Turn off** makes new backup
 Each backup records the keys it was encrypted to, and the Backups tab marks it
 **Encrypted**. Backups already made keep the keys they were made with: turning
 encryption on does not encrypt old archives, and turning it off or changing the keys does
-not decrypt them. When a project's latest backup has other keys than the one before it,
-including encryption turned on or off, **Needs you** shows it and the
-`backup_key_changed` alert goes out, so a key swapped by someone else does not go
-unseen.
+not decrypt them. When a finished backup, of any project, has other keys than the finished
+backup before it, including encryption turned on or off, the `backup_key_changed` alert
+goes out once as that backup finishes and **Needs you** shows it for 7 days, so a key
+swapped by someone else does not go unseen. Windlass keeps the last keys used in the
+`backups_encryption_last_used` setting, so pruning old backups does not hide a change. The
+first backup after an upgrade is a change only when it is encrypted.
 
 An encrypted archive ends in `.tar.gz.age`. Its SHA-256 is of the encrypted file, so the
 hash check works without the key. The database dump is written to a temporary file in

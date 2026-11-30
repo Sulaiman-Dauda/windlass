@@ -167,59 +167,6 @@ func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (Backu
 	return i, err
 }
 
-const listBackupKeyChanges = `-- name: ListBackupKeyChanges :many
-SELECT p.name AS project_name, b.id, b.encrypted_to, b.finished_at,
-    prev.encrypted_to AS previous_encrypted_to
-FROM projects p
-JOIN backups b ON b.id = (
-    SELECT MAX(l.id) FROM backups l WHERE l.project_id = p.id AND l.status = 'done'
-)
-JOIN backups prev ON prev.id = (
-    SELECT MAX(o.id) FROM backups o WHERE o.project_id = p.id AND o.status = 'done' AND o.id < b.id
-)
-WHERE b.encrypted_to <> prev.encrypted_to
-ORDER BY p.name
-`
-
-type ListBackupKeyChangesRow struct {
-	ProjectName         string
-	ID                  int64
-	EncryptedTo         string
-	FinishedAt          sql.NullString
-	PreviousEncryptedTo string
-}
-
-// Projects whose latest finished backup was encrypted to other keys than
-// the finished backup before it, including turned on or off.
-func (q *Queries) ListBackupKeyChanges(ctx context.Context) ([]ListBackupKeyChangesRow, error) {
-	rows, err := q.db.QueryContext(ctx, listBackupKeyChanges)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListBackupKeyChangesRow
-	for rows.Next() {
-		var i ListBackupKeyChangesRow
-		if err := rows.Scan(
-			&i.ProjectName,
-			&i.ID,
-			&i.EncryptedTo,
-			&i.FinishedAt,
-			&i.PreviousEncryptedTo,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listBackupsForPrune = `-- name: ListBackupsForPrune :many
 SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256, encrypted_to FROM backups
 WHERE project_id = ? AND status = 'done' AND destination = ?

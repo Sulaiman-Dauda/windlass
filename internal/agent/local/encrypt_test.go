@@ -191,3 +191,60 @@ func TestArchiveRefusesABadRecipient(t *testing.T) {
 		t.Fatalf("left in backups dir: %v", entries)
 	}
 }
+
+// fullDisk takes limit bytes, then fails as a full disk does.
+type fullDisk struct{ limit int }
+
+func (d *fullDisk) Write(p []byte) (int, error) {
+	if len(p) > d.limit {
+		n := d.limit
+		d.limit = 0
+		return n, errors.New("no space left on device")
+	}
+	d.limit -= len(p)
+	return len(p), nil
+}
+
+// A disk that fills during decrypt is reported as the disk, not as a
+// changed archive; a changed archive still says so.
+func TestDecryptBlamesAFullDiskNotTheArchive(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sealed strings.Builder
+	w, err := age.Encrypt(&sealed, id.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(w, strings.NewReader(strings.Repeat("backup bytes ", 20000))); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func(raw string) io.Reader {
+		t.Helper()
+		r, err := age.Decrypt(strings.NewReader(raw), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	ctx := context.Background()
+
+	err = copyDecrypted(ctx, &fullDisk{limit: 70000}, open(sealed.String()))
+	if !errors.Is(err, errDecryptWrite) || !strings.Contains(err.Error(), "no space left on device") {
+		t.Fatalf("full disk: %v", err)
+	}
+
+	raw := []byte(sealed.String())
+	raw[len(raw)-40] ^= 1
+	err = copyDecrypted(ctx, io.Discard, open(string(raw)))
+	if err == nil || errors.Is(err, errDecryptWrite) {
+		t.Fatalf("changed archive: %v", err)
+	}
+	if err := copyDecrypted(ctx, io.Discard, open(sealed.String())); err != nil {
+		t.Fatalf("good archive: %v", err)
+	}
+}

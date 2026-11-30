@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
 )
@@ -37,8 +38,8 @@ const (
 	// KindBackupUnverified: the latest check of a project's database dump
 	// failed, or could not run.
 	KindBackupUnverified = "backup_unverified"
-	// KindBackupKeyChanged: a project's latest backup was encrypted to
-	// other keys than the one before it, so whoever changed them is seen.
+	// KindBackupKeyChanged: a finished backup was encrypted to other keys
+	// than the one before it, so whoever changed them is seen.
 	KindBackupKeyChanged = "backup_key_changed"
 	KindProxy            = "proxy"
 	KindUpdate           = "update"
@@ -194,12 +195,12 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	for _, b := range verifyProblems {
 		list.Items = append(list.Items, backupUnverifiedItem(b))
 	}
-	keyChanges, err := s.q.ListBackupKeyChanges(ctx)
+	used, _, err := backups.LoadKeysUsed(ctx, s.q)
 	if err != nil {
-		return List{}, fmt.Errorf("list backup key changes: %w", err)
+		return List{}, fmt.Errorf("read backup keys used: %w", err)
 	}
-	for _, b := range keyChanges {
-		list.Items = append(list.Items, backupKeyChangedItem(b))
+	if it, ok := backupKeyChangedItem(used, list.CheckedAt); ok {
+		list.Items = append(list.Items, it)
 	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
@@ -363,25 +364,34 @@ func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
 		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
 }
 
-// backupKeyChangedItem says a project's latest backup was encrypted to
-// other keys than the backup before it. It clears once the next backup
-// uses the same keys.
-func backupKeyChangedItem(b db.ListBackupKeyChangesRow) Item {
+// keyChangeShown is how long a key change stays in Needs you.
+const keyChangeShown = 7 * 24 * time.Hour
+
+// backupKeyChangedItem says backups are encrypted to other keys than
+// before, for keyChangeShown after the first backup that used them.
+// Encryption is one setting for every project, so the row is not one
+// project's.
+func backupKeyChangedItem(u backups.KeysUsed, now time.Time) (Item, bool) {
+	at, err := time.Parse(time.RFC3339, u.Changed)
+	if err != nil || now.Sub(at) >= keyChangeShown {
+		return Item{}, false
+	}
+	first := fmt.Sprintf("First seen on %s's backup of %s UTC", u.Project, at.UTC().Format("02/01/2006 at 15:04"))
 	var title, detail string
 	switch {
-	case b.PreviousEncryptedTo == "":
-		title = fmt.Sprintf("%s: backups are now encrypted", b.ProjectName)
-		detail = "The latest backup was encrypted to " + keyList(b.EncryptedTo) + ". Check these are your keys."
-	case b.EncryptedTo == "":
-		title = fmt.Sprintf("%s: backups are no longer encrypted", b.ProjectName)
-		detail = "The latest backup is plain. The one before it was encrypted to " + keyList(b.PreviousEncryptedTo) + "."
+	case u.Previous == "":
+		title = "Backups are now encrypted"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ". " + first + ". Check these are your keys."
+	case u.Keys == "":
+		title = "Backups are no longer encrypted"
+		detail = "Backups are plain. Before, they were encrypted to " + keyList(u.Previous) + ". " + first + "."
 	default:
-		title = fmt.Sprintf("%s: backups are encrypted to a new key", b.ProjectName)
-		detail = "The latest backup was encrypted to " + keyList(b.EncryptedTo) + ", the one before to " +
-			keyList(b.PreviousEncryptedTo) + ". Check these are your keys."
+		title = "Backups are encrypted to a new key"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ", before to " + keyList(u.Previous) + ". " +
+			first + ". Check these are your keys."
 	}
-	return Item{Kind: KindBackupKeyChanged, Tone: ToneWarn, Project: b.ProjectName, Title: title,
-		Detail: detail, Link: "/settings/backups", Action: "View encryption"}
+	return Item{Kind: KindBackupKeyChanged, Tone: ToneWarn, Title: title, Detail: detail,
+		Link: "/settings/backups", Action: "View encryption"}, true
 }
 
 // keyList names stored age keys by their start and end.

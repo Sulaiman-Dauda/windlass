@@ -110,7 +110,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.watchDocker(ctx)
 	go s.watchCerts(ctx)
 
-	ch, cancel := s.bus.Subscribe("deployment")
+	ch, cancel := s.bus.Subscribe("deployment", "backup")
 	defer cancel()
 	tick := time.NewTicker(s.SweepEvery)
 	defer tick.Stop()
@@ -122,8 +122,11 @@ func (s *Service) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
-			if e.Type == "deployment.done" {
+			switch e.Type {
+			case "deployment.done":
 				s.deployDone(ctx, e)
+			case "backup.key_changed":
+				s.keyChanged(ctx, e)
 			}
 		case <-s.sweepNow:
 			s.Sweep(ctx)
@@ -164,6 +167,24 @@ func (s *Service) deployDone(ctx context.Context, e events.Event) {
 	s.send(ctx, notify.Event{Kind: notify.KindDeploySucceeded, Project: project,
 		Title:   fmt.Sprintf("deploy #%d succeeded", d.Number),
 		Message: fmt.Sprintf("Deploy #%d of %s finished and is live.", d.Number, project)})
+}
+
+// keyChanged sends the Needs you row for a change of backup keys at once,
+// with that row's words.
+func (s *Service) keyChanged(ctx context.Context, e events.Event) {
+	s.att.Invalidate()
+	list, err := s.att.List(ctx)
+	if err != nil {
+		s.logger.Warn("alerts: read the backup key change", "error", err)
+		return
+	}
+	for _, it := range list.Items {
+		if it.Kind == attention.KindBackupKeyChanged {
+			s.send(ctx, notify.Event{Kind: notify.KindBackupKeyChanged, Project: e.Resource,
+				Title: it.Title, Message: it.Detail})
+			return
+		}
+	}
 }
 
 func (s *Service) projectName(ctx context.Context, id int64) string {
@@ -302,9 +323,10 @@ func (s *Service) CheckCerts(ctx context.Context) {
 
 // attentionKinds are the Needs you kinds a sweep takes from the list.
 // noBackup and drift need the container list, so they only count as
-// checked when it was read.
+// checked when it was read. backup_key_changed is not one: it is sent once,
+// from its event, and has no recovery.
 var attentionKinds = []string{
-	notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified, notify.KindBackupKeyChanged,
+	notify.KindDeployFailed, notify.KindBackupFailed, notify.KindBackupUnverified,
 	notify.KindDisk, notify.KindProxy,
 	notify.KindUpdate, notify.KindDNS, notify.KindCaddyResume, notify.KindBinaryOwner,
 }

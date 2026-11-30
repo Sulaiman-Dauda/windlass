@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"filippo.io/age"
 	"filippo.io/age/armor"
 
+	"github.com/windlass-dev/windlass/internal/events"
 	"github.com/windlass-dev/windlass/internal/store/db"
 )
 
@@ -227,4 +229,69 @@ func ShortKey(k string) string {
 		return k
 	}
 	return k[:10] + "…" + k[len(k)-6:]
+}
+
+// KeysUsedSetting is the settings key for the keys the last finished
+// backup was encrypted to, and when they last changed.
+const KeysUsedSetting = "backups_encryption_last_used"
+
+// KeysUsed is the KeysUsedSetting record. Changed is when a finished
+// backup was first encrypted to Keys rather than Previous, by Project's
+// backup; empty when nothing has changed since Windlass began recording.
+type KeysUsed struct {
+	Keys     string `json:"keys"`
+	Previous string `json:"previous"`
+	Project  string `json:"project"`
+	Changed  string `json:"changed"`
+}
+
+// LoadKeysUsed reads the record; found is false before the first
+// finished backup.
+func LoadKeysUsed(ctx context.Context, q *db.Queries) (rec KeysUsed, found bool, err error) {
+	raw, err := q.GetSetting(ctx, KeysUsedSetting)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KeysUsed{}, false, nil
+	}
+	if err != nil {
+		return KeysUsed{}, false, err
+	}
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return KeysUsed{}, false, fmt.Errorf("read %s: %w", KeysUsedSetting, err)
+	}
+	return rec, true, nil
+}
+
+// noteKeys compares the keys a finished backup was encrypted to with the
+// last finished backup's, of any project, since one setting holds the keys
+// for every project. On a change it records the new keys and publishes
+// backup.key_changed, which alerts sends at once, so a key swapped by
+// someone else is seen even if retention prunes the backup before it. The
+// first backup Windlass records is a change only when it is encrypted.
+func (s *Service) noteKeys(ctx context.Context, project, keys string) {
+	s.usedMu.Lock()
+	defer s.usedMu.Unlock()
+	last, found, err := LoadKeysUsed(ctx, s.q)
+	if err != nil {
+		s.logger.Warn("read the keys the last backup used", "error", err)
+	}
+	if found && last.Keys == keys {
+		return
+	}
+	rec := KeysUsed{Keys: keys, Previous: last.Keys, Project: project}
+	changed := found || keys != ""
+	if changed {
+		rec.Changed = time.Now().UTC().Format(time.RFC3339)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		s.logger.Warn("record the keys a backup used", "error", err)
+		return
+	}
+	if err := s.q.SetSetting(ctx, db.SetSettingParams{Key: KeysUsedSetting, Value: string(raw)}); err != nil {
+		s.logger.Warn("record the keys a backup used", "error", err)
+		return
+	}
+	if changed {
+		s.bus.Publish(events.Event{Topic: "backup", Type: "backup.key_changed", Resource: project})
+	}
 }

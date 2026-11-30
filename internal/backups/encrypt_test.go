@@ -254,3 +254,76 @@ func TestEncryptionSettingUnreadableFailsTheBackup(t *testing.T) {
 		t.Fatalf("backup with a broken key succeeded: %+v", rec)
 	}
 }
+
+// A change of keys is noticed at the backup that first uses them, once,
+// even when retention has already pruned every backup before it.
+func TestKeyChangeNoticedOnce(t *testing.T) {
+	s, _, q := newRunEnv(t)
+	ctx := context.Background()
+	ch, cancel := s.bus.Subscribe("backup")
+	defer cancel()
+	changes := func() int {
+		n := 0
+		for {
+			select {
+			case e := <-ch:
+				if e.Type == "backup.key_changed" {
+					n++
+				}
+			default:
+				return n
+			}
+		}
+	}
+	run := func() db.Backup {
+		t.Helper()
+		rec, err := s.Run(ctx, "shop", "scheduled", "local", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	used := func() KeysUsed {
+		t.Helper()
+		u, found, err := LoadKeysUsed(ctx, q)
+		if err != nil || !found {
+			t.Fatalf("keys used: %v, found %v", err, found)
+		}
+		return u
+	}
+
+	plain := run()
+	if n := changes(); n != 0 {
+		t.Fatalf("first plain backup sent %d changes", n)
+	}
+	if u := used(); u.Keys != "" || u.Changed != "" {
+		t.Fatalf("first plain backup recorded %+v", u)
+	}
+	// Retention 1: the plain backup is gone before the encrypted one.
+	if err := q.DeleteBackup(ctx, plain.ID); err != nil {
+		t.Fatal(err)
+	}
+	keys := turnOn(t, s, newKey(t))
+	run()
+	if n := changes(); n != 1 {
+		t.Fatalf("turning encryption on sent %d changes", n)
+	}
+	if u := used(); u.Keys != keys[0] || u.Previous != "" || u.Project != "shop" || u.Changed == "" {
+		t.Fatalf("recorded %+v", u)
+	}
+	run()
+	run()
+	if n := changes(); n != 0 {
+		t.Fatalf("the same keys sent %d changes", n)
+	}
+	if err := q.SetSetting(ctx, db.SetSettingParams{Key: EncryptionSetting, Value: ""}); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if n := changes(); n != 1 {
+		t.Fatalf("turning encryption off sent %d changes", n)
+	}
+	if u := used(); u.Keys != "" || u.Previous != keys[0] {
+		t.Fatalf("recorded %+v", u)
+	}
+}

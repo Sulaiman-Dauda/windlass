@@ -3,6 +3,7 @@ package attention
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/agent/fake"
+	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/store"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
@@ -563,55 +565,62 @@ func TestBackupUnverified(t *testing.T) {
 }
 
 func TestBackupKeyChanged(t *testing.T) {
-	e := newEnv(t)
-	ctx := context.Background()
 	const keyA = "age1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1111"
 	const keyB = "age1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2222"
-	finish := func(p db.Project, status, to string) {
-		t.Helper()
-		b, err := e.q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: "scheduled", Destination: "local"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.q.FinishBackup(ctx, db.FinishBackupParams{Status: status,
-			DbDump: sql.NullString{String: "none", Valid: true}, EncryptedTo: to, ID: b.ID}); err != nil {
-			t.Fatal(err)
-		}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	at := func(ago time.Duration) string { return now.Add(-ago).Format(time.RFC3339) }
+	tests := []struct {
+		name   string
+		rec    *backups.KeysUsed
+		title  string
+		detail []string
+	}{
+		{name: "nothing recorded"},
+		{name: "first plain backup", rec: &backups.KeysUsed{Project: "shop"}},
+		{
+			name: "turned on", rec: &backups.KeysUsed{Keys: keyA, Project: "shop", Changed: at(time.Hour)},
+			title: "Backups are now encrypted", detail: []string{"encrypted to age1aaaaaa…aa1111", "First seen on shop's backup of "},
+		},
+		{
+			name: "turned off", rec: &backups.KeysUsed{Previous: keyA, Project: "shop", Changed: at(time.Hour)},
+			title: "Backups are no longer encrypted", detail: []string{"Before, they were encrypted to age1aaaaaa…aa1111"},
+		},
+		{
+			name: "swapped", rec: &backups.KeysUsed{Keys: keyB + "\n" + keyA, Previous: keyA, Project: "blog", Changed: at(6 * 24 * time.Hour)},
+			title:  "Backups are encrypted to a new key",
+			detail: []string{"age1bbbbbb…bb2222 and age1aaaaaa…aa1111, before to age1aaaaaa…aa1111", "blog's backup"},
+		},
+		{name: "a week on", rec: &backups.KeysUsed{Keys: keyA, Previous: keyB, Project: "shop", Changed: at(7 * 24 * time.Hour)}},
 	}
-	on, off, swapped, same, first, failed := e.project(t, "on"), e.project(t, "off"), e.project(t, "swapped"),
-		e.project(t, "same"), e.project(t, "first"), e.project(t, "failed")
-	finish(on, "done", "")
-	finish(on, "done", keyA)
-	finish(off, "done", keyA)
-	finish(off, "done", "")
-	finish(swapped, "done", keyA)
-	finish(swapped, "done", keyB+"\n"+keyA)
-	// A change already followed by a backup with the same keys has cleared.
-	finish(same, "done", "")
-	finish(same, "done", keyA)
-	finish(same, "done", keyA)
-	// The first backup ever has nothing to differ from.
-	finish(first, "done", keyA)
-	// A failed backup in between does not count.
-	finish(failed, "done", keyA)
-	finish(failed, "failed", "")
-	finish(failed, "done", keyA)
-
-	items := e.list(t)
-	if got := kinds(items); got != "backup_key_changed:off backup_key_changed:on backup_key_changed:swapped" {
-		t.Fatalf("items = %s", got)
-	}
-	want := map[string]string{
-		"on":      "on: backups are now encrypted",
-		"off":     "off: backups are no longer encrypted",
-		"swapped": "swapped: backups are encrypted to a new key",
-	}
-	for _, it := range items {
-		if it.Title != want[it.Project] || it.Tone != ToneWarn || it.Link != "/settings/backups" {
-			t.Errorf("%s = %+v", it.Project, it)
-		}
-	}
-	if d := items[2].Detail; !strings.Contains(d, "age1bbbbbb…bb2222 and age1aaaaaa…aa1111") || !strings.Contains(d, "the one before to age1aaaaaa…aa1111") {
-		t.Errorf("swapped detail = %q", d)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tt.rec != nil {
+				raw, _ := json.Marshal(tt.rec)
+				if err := e.q.SetSetting(ctx, db.SetSettingParams{Key: backups.KeysUsedSetting, Value: string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			items := e.list(t)
+			if tt.title == "" {
+				if len(items) != 0 {
+					t.Fatalf("items = %s", kinds(items))
+				}
+				return
+			}
+			if len(items) != 1 {
+				t.Fatalf("items = %s", kinds(items))
+			}
+			it := items[0]
+			if it.Kind != KindBackupKeyChanged || it.Title != tt.title || it.Tone != ToneWarn || it.Link != "/settings/backups" {
+				t.Fatalf("item = %+v", it)
+			}
+			for _, d := range tt.detail {
+				if !strings.Contains(it.Detail, d) {
+					t.Errorf("detail %q lacks %q", it.Detail, d)
+				}
+			}
+		})
 	}
 }

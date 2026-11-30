@@ -49,6 +49,8 @@ type Service struct {
 	// keyCheck is the encryption key check waiting for its codes.
 	keyMu    sync.Mutex
 	keyCheck *keyCheck
+	// usedMu makes noteKeys read and write its setting one at a time.
+	usedMu sync.Mutex
 }
 
 // DeployHold keeps a project's deployments, and starts and restarts of its
@@ -180,6 +182,9 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 		return db.Backup{}, ferr
 	}
 	s.bus.Publish(events.Event{Topic: "backup", Type: "backup." + status, Resource: projectName})
+	if status == "done" {
+		s.noteKeys(context.WithoutCancel(ctx), projectName, res.encryptedTo)
+	}
 
 	rec.Status = status
 	rec.Path = path

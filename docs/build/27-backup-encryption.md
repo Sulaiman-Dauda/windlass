@@ -9,15 +9,14 @@ An admin can have new backups encrypted with age to one or two public keys. Wind
 only public keys. A key is used only once its owner has opened a code encrypted to it. A
 restore of an encrypted backup takes the secret key in the request, checks it against the
 backup's keys first, and decrypts and authenticates the whole archive before the project
-is touched. A change of keys between a project's backups shows under Needs you and alerts
-as `backup_key_changed`.
+is touched. A change of keys between finished backups alerts once as
+`backup_key_changed` and shows under Needs you for 7 days.
 
 ## Touches
 
 - `go.mod`, `go.sum`: `filippo.io/age` v1.3.2.
 - `migrations/0018_backup_encryption.sql`: `backups.encrypted_to`. Plain ADD COLUMN.
-- `internal/store/queries/backups.sql`: `FinishBackup` writes `encrypted_to`;
-  `ListBackupKeyChanges` for Needs you.
+- `internal/store/queries/backups.sql`: `FinishBackup` writes `encrypted_to`.
 - `internal/agent/agent.go`, `local/archive.go`, `local/encrypt.go`, `fake/fake.go`:
   `ArchiveReq.Recipients`, `DecryptArchive`, `ErrWrongKey`, `ErrNotAKey`. The archive is
   tar, gzip, then age, named `.tar.gz.age`; the SHA-256 is of the ciphertext. Decrypted
@@ -25,8 +24,11 @@ as `backup_key_changed`.
   the next start.
 - `internal/backups/encrypt.go`, `service.go`: the `backups_encryption_recipients`
   setting, the key check (`StartKeyCheck`, `FinishKeyCheck`, `DisableEncryption`), keys
-  read at each backup, `Restore(..., identity)`.
-- `internal/attention`, `internal/notify`, `internal/alerts`: `backup_key_changed`.
+  read at each backup, `Restore(..., identity)`, and `noteKeys`, which compares each finished
+  backup's keys with the `backups_encryption_last_used` setting and publishes
+  `backup.key_changed` on a change.
+- `internal/attention`, `internal/notify`, `internal/alerts`: `backup_key_changed`, sent by
+  alerts from the event, not from its sweep.
 - `internal/api/backups.go`, `api.go`: `encrypted_to` on backups, `identity` on restore,
   `/system/backups/encryption` (GET admin; POST check, PUT, DELETE admin and browser only),
   audit `backup.encryption` with public keys only.
@@ -56,7 +58,14 @@ archive, which `age -d` still opens by hand. Rollback is the previous binary.
 `make test` passes with `TestEncryptedArchiveRoundTrip`, `TestEncryptedArchiveOpensByHand`,
 `TestDecryptRefusesATamperedArchive`, `TestDecryptRefusesTheWrongKey`,
 `TestArchiveRefusesABadRecipient`, `TestKeyCheck`, `TestEncryptedBackupAndRestore`,
-`TestEncryptionSettingUnreadableFailsTheBackup`, `TestBackupKeyChanged` and
-`TestBackupEncryptionAPI`; `make test-integration` passes
+`TestEncryptionSettingUnreadableFailsTheBackup`, `TestBackupKeyChanged`,
+`TestKeyChangeNoticedOnce`, `TestBackupKeyChangedSentFromItsEvent`,
+`TestDecryptBlamesAFullDiskNotTheArchive` and `TestBackupEncryptionAPI`; `make test-integration` passes
 `TestEncryptedS3BackupRestoresOnTheRealAgent`; an archive opens with the real `age` CLI; a
 fresh-context review and a Codex pass have read the diff.
+
+A Fable 5.2 review of v0.64 found two more, fixed on this branch. The key change row compared
+a project's two newest backups, so retention of 1 pruned the backup before the change and two
+backups between alert sweeps hid it; the change is now noticed as each backup finishes,
+against a stored record. A disk that filled while a restore decrypted was reported as a
+changed archive; it now says to check the backups directory's free disk.

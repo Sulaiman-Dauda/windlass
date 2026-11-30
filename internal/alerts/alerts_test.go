@@ -396,3 +396,40 @@ func TestSettingsRanges(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// A backup key change is sent once, from its event, with the Needs you
+// row's words; sweeps neither send it again nor send a recovery.
+func TestBackupKeyChangedSentFromItsEvent(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.att.items = []attention.Item{{Kind: attention.KindBackupKeyChanged, Tone: attention.ToneWarn,
+		Title: "Backups are encrypted to a new key", Detail: "Backups are encrypted to age1bbbb."}}
+	want(t, e.sweep(time.Minute))
+	e.svc.keyChanged(ctx, events.Event{Topic: "backup", Type: "backup.key_changed", Resource: "shop"})
+	got := e.sink.take()
+	want(t, got, notify.KindBackupKeyChanged)
+	if got[0].Title != "Backups are encrypted to a new key" || got[0].Message != "Backups are encrypted to age1bbbb." || got[0].Project != "shop" {
+		t.Fatalf("sent %+v", got[0])
+	}
+	want(t, e.sweep(time.Hour))
+
+	// The running service takes the event from the bus.
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { e.svc.Run(runCtx); close(done) }()
+	defer func() { stop(); <-done }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.bus.Publish(events.Event{Topic: "backup", Type: "backup.key_changed", Resource: "shop"})
+		time.Sleep(20 * time.Millisecond)
+		if got := e.sink.take(); len(got) > 0 {
+			if got[0].Kind != notify.KindBackupKeyChanged {
+				t.Fatalf("sent %+v", got[0])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the running service sent nothing for backup.key_changed")
+		}
+	}
+}
