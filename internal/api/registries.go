@@ -138,7 +138,9 @@ func (a *API) handleDeleteRegistryCredential(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid id")
 		return
 	}
-	if err := a.Registries.Delete(r.Context(), id); err != nil {
+	// Logs the host out as well as deleting the row. Without the logout the
+	// host keeps the token in the Docker config after the panel has dropped it.
+	if err := a.Registries.Remove(r.Context(), id, a.Agent.Docker()); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}

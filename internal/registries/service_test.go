@@ -36,8 +36,10 @@ func testService(t *testing.T) *Service {
 // recordingDocker stands in for the host, so a test never needs a real daemon
 // or a real token.
 type recordingDocker struct {
-	logins []login
-	fail   error
+	logins     []login
+	logouts    []string
+	fail       error
+	logoutFail error
 }
 
 type login struct{ host, username, secret string }
@@ -47,6 +49,14 @@ func (r *recordingDocker) RegistryLogin(_ context.Context, host, username, secre
 		return r.fail
 	}
 	r.logins = append(r.logins, login{host, username, secret})
+	return nil
+}
+
+func (r *recordingDocker) RegistryLogout(_ context.Context, host string) error {
+	if r.logoutFail != nil {
+		return r.logoutFail
+	}
+	r.logouts = append(r.logouts, host)
 	return nil
 }
 

@@ -639,6 +639,24 @@ func (d dockerLocal) RegistryLogin(ctx context.Context, host, username, secret s
 	return nil
 }
 
+// RegistryLogout removes the host's login from the host's Docker config, so a
+// deleted credential stops being used by a plain `docker compose pull`.
+func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("registry host is required")
+	}
+	if strings.HasPrefix(host, "-") {
+		return fmt.Errorf("invalid registry host")
+	}
+	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, "logout", host)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker logout %s: %w: %s",
+			host, err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 // copyHelperImage runs CopyVolume. It is pinned by digest so the copy is the
 // same on every host and a retagged image cannot change what runs with both
 // volumes mounted.

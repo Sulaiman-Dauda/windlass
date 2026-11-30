@@ -278,6 +278,10 @@ type DockerAgent interface {
 	// Holding it only inside the panel would make the panel load-bearing for
 	// the application runtime, which is the one thing it promises not to be.
 	RegistryLogin(ctx context.Context, host, username, secret string) error
+	// RegistryLogout removes the host's login from the host's Docker config,
+	// the reverse of RegistryLogin. Running containers are not affected; the
+	// next pull from that registry will need a new credential.
+	RegistryLogout(ctx context.Context, host string) error
 	// CopyVolume copies every file of volume from into volume to, keeping
 	// ownership and modes, in a short-lived helper container with no
 	// network that mounts from read-only. Both volumes must exist.

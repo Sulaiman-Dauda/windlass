@@ -126,6 +126,13 @@ Registries**. Windlass logs the host in before each pull, and warns in the deplo
 when an image's registry has no credential. A GitHub connection can fill in a `ghcr.io`
 credential directly, which saves generating a token by hand for the common case.
 
+Deleting a credential also logs its host out (`docker logout`), so a revoked or leaked
+token stops being used by the next pull. Running containers are not affected.
+
+The logout runs first. If it fails, for example because the Docker CLI is missing or the
+daemon is down, the delete returns an error and the credential is kept, so the panel still
+lists a login the host has. Fix the cause and delete again.
+
 ## Cleaning up Docker storage
 
 Every build and pull leaves old images and build cache behind, and on a server that builds
