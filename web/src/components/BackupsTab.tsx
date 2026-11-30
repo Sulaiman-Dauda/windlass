@@ -22,6 +22,8 @@ interface Backup {
   /** Absent for backups taken before v0.62, which did not record it. */
   db_dump?: "included" | "failed" | "none";
   db_dump_error?: string;
+  /** Paths the archive left out; a restore keeps them as they are. */
+  skipped_paths?: { path: string; kind: "requested" | "unreadable"; reason: string }[];
   created_at: string;
 }
 
@@ -65,7 +67,11 @@ export default function BackupsTab({ project }: { project: string }) {
   const doRestore = async (b: Backup) => {
     const ok = await confirm({
       title: `Restore backup #${b.id}?`,
-      body: `The project directory is replaced with the copy taken ${timeAgo(b.created_at)}. Running containers are not touched until you deploy.`,
+      body:
+        `The project directory is replaced with the copy taken ${timeAgo(b.created_at)}. Running containers are not touched until you deploy.` +
+        (b.skipped_paths?.length
+          ? ` ${b.skipped_paths.map((s) => s.path).join(", ")} ${b.skipped_paths.length === 1 ? "is" : "are"} not in this backup and stay as they are now.`
+          : ""),
       confirmLabel: "Restore files",
     });
     if (!ok) return;
@@ -133,6 +139,12 @@ export default function BackupsTab({ project }: { project: string }) {
                           {b.db_dump ? dumpNote[b.db_dump] : unrecordedDump}
                         </div>
                       )}
+                      {b.status === "done" &&
+                        b.skipped_paths?.map((s) => (
+                          <div key={s.path} className="mt-1 max-w-72 text-xs text-fg3">
+                            Left out <code className="font-mono text-fg2">{s.path}</code>: {s.reason}
+                          </div>
+                        ))}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-fg2">{b.destination === "s3" ? "S3" : "This server"}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-fg2">{formatBytes(b.size)}</td>
@@ -144,6 +156,8 @@ export default function BackupsTab({ project }: { project: string }) {
                             <div className="mt-1 max-w-56 text-xs text-fg3">{b.db_dump_error}</div>
                           )}
                         </>
+                      ) : b.status === "done" && b.skipped_paths?.some((s) => s.kind === "unreadable") ? (
+                        <StatusPill tone="warn">Some files left out</StatusPill>
                       ) : b.status === "done" ? (
                         <StatusPill tone="ok">Complete</StatusPill>
                       ) : b.status === "failed" ? (

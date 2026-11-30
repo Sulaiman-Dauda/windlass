@@ -198,6 +198,20 @@ components:
           type: string
           example: database container shop-db-1 is not running
           description: Why the dump was not taken, when db_dump is failed.
+        skipped_paths:
+          type: array
+          description: |
+            Project paths the archive left out, which a restore keeps as they
+            are. requested is a database's bind-mounted files when its dump is
+            in the archive; unreadable is files Windlass could not read and
+            Docker could not copy. Absent when nothing was left out.
+          items:
+            type: object
+            required: [path, kind, reason]
+            properties:
+              path: { type: string, example: data/postgres }
+              kind: { type: string, enum: [requested, unreadable] }
+              reason: { type: string }
         created_at: { type: string }
 
 paths:

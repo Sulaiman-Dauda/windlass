@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/projects"
@@ -26,7 +27,10 @@ type backupDTO struct {
 	// Windlass recorded it, when the panel cannot say.
 	DBDump      string `json:"db_dump,omitempty"`
 	DBDumpError string `json:"db_dump_error,omitempty"`
-	CreatedAt   string `json:"created_at"`
+	// SkippedPaths are the project paths the archive left out, each with
+	// why. A restore keeps them as they are.
+	SkippedPaths []agent.SkippedPath `json:"skipped_paths,omitempty"`
+	CreatedAt    string              `json:"created_at"`
 }
 
 func toBackupDTO(b db.Backup) backupDTO {
@@ -34,7 +38,8 @@ func toBackupDTO(b db.Backup) backupDTO {
 		ID: b.ID, Kind: b.Kind, Destination: b.Destination, Size: b.Size,
 		Status: b.Status, Error: b.Error.String,
 		DBDump: b.DbDump.String, DBDumpError: b.DbDumpError.String,
-		CreatedAt: b.CreatedAt,
+		SkippedPaths: backups.DecodeSkipped(b.SkippedPaths),
+		CreatedAt:    b.CreatedAt,
 	}
 }
 

@@ -510,18 +510,21 @@ type FSAgent interface {
 	EnsureProject(ctx context.Context, project string) (string, error)
 	RemoveProject(ctx context.Context, project string) error
 	// ArchiveProject writes a tar.gz of the project directory into the
-	// node's backups dir and returns its absolute path and size. Extra files
-	// are injected into the archive without modifying the live project:
-	// extraFiles maps an archive path to a file SpoolFile wrote, which the
-	// archive copies from disk so a large dump never sits in memory.
-	ArchiveProject(ctx context.Context, project string, extraFiles map[string]string) (ArchiveInfo, error)
+	// node's backups dir and returns its absolute path and size. Files the
+	// node's user cannot read, such as a database directory a container
+	// owns, are copied through Docker with their owners and modes kept, and
+	// named in ArchiveInfo.Owned; where Docker cannot do that they are left
+	// out and named in ArchiveInfo.Skipped.
+	ArchiveProject(ctx context.Context, project string, req ArchiveReq) (ArchiveInfo, error)
 	// SpoolFile copies r into a new private file in the backups dir and
 	// returns its path and size. The caller removes it with RemoveArchive.
 	SpoolFile(ctx context.Context, r io.Reader) (path string, size int64, err error)
 	// RestoreProject replaces the project directory contents with the
-	// archive's (which must have been produced by ArchiveProject). An error
-	// matching ErrRestoreLeftover means the restore is in place but the old
-	// files could not all be removed.
+	// archive's (which must have been produced by ArchiveProject). Paths
+	// the archive copied through Docker go back with their owners; paths it
+	// skipped are kept from the project as it is. An error matching
+	// ErrRestoreLeftover means the restore is in place but the old files
+	// could not all be removed.
 	RestoreProject(ctx context.Context, project, archivePath string) error
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
@@ -549,10 +552,43 @@ const BackupStagingDir = ".windlass/backup"
 // error names the hidden directory those files were moved to.
 var ErrRestoreLeftover = errors.New("restored, but the replaced files could not all be removed")
 
+// ArchiveReq is what ArchiveProject adds to and leaves out of the project
+// directory.
+type ArchiveReq struct {
+	// ExtraFiles are injected into the archive without modifying the live
+	// project: each maps an archive path to a file SpoolFile wrote, which
+	// the archive copies from disk so a large dump never sits in memory.
+	ExtraFiles map[string]string
+	// Skip maps project-relative slash paths to leave out to the reason,
+	// such as a database's files when its dump is in the archive. Copying a
+	// running database's files is not a backup of it.
+	Skip map[string]string
+}
+
 type ArchiveInfo struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
+	// Owned are the project-relative paths copied through Docker because
+	// the node's user could not read them.
+	Owned []string `json:"owned,omitempty"`
+	// Skipped are the paths left out, each with why.
+	Skipped []SkippedPath `json:"skipped,omitempty"`
 }
+
+// SkippedPath is a project path a backup left out.
+type SkippedPath struct {
+	Path string `json:"path"`
+	// Kind is SkipRequested for a path the caller asked to leave out, or
+	// SkipUnreadable for one no one could copy.
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+}
+
+// Values of SkippedPath.Kind.
+const (
+	SkipRequested  = "requested"
+	SkipUnreadable = "unreadable"
+)
 
 type FileInfo struct {
 	Name    string    `json:"name"`

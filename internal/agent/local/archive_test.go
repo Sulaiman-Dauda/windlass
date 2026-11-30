@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/windlass-dev/windlass/internal/agent"
 )
 
 // Real tar.gz round trip on the actual filesystem, pure Go, runs anywhere.
@@ -39,9 +41,9 @@ func TestArchiveRestoreRoundTrip(t *testing.T) {
 	if err != nil || n != int64(len("database dump")) {
 		t.Fatalf("SpoolFile = %d, %v", n, err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", map[string]string{
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{ExtraFiles: map[string]string{
 		".windlass/backup/db_dump.sql": spool,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("ArchiveProject: %v", err)
 	}
@@ -90,7 +92,7 @@ func TestArchiveSkipsTheDumpARestoreLeft(t *testing.T) {
 	if err := f.WriteFile(ctx, "app", ".windlass/backup/db_dump.sql", []byte("old dump"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +171,7 @@ func TestArchiveExtraMustBeASpooledFile(t *testing.T) {
 		"symlink": link,
 		"dir":     dir + "/.",
 	} {
-		if _, err := f.ArchiveProject(ctx, "app", map[string]string{"dump.sql": src}); err == nil {
+		if _, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{ExtraFiles: map[string]string{"dump.sql": src}}); err == nil {
 			t.Errorf("%s: extra %s was archived", name, src)
 		}
 	}
@@ -217,7 +219,7 @@ func TestRemoveArchiveScoped(t *testing.T) {
 	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,11 +240,11 @@ func TestArchiveNamesDoNotCollide(t *testing.T) {
 	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("services: {}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	first, err := f.ArchiveProject(ctx, "app", nil)
+	first, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := f.ArchiveProject(ctx, "app", nil)
+	second, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +276,7 @@ func TestRestoreKeepsSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +416,7 @@ func TestArchiveSkipsSockets(t *testing.T) {
 		t.Skipf("unix socket: %v", err)
 	}
 	defer ln.Close()
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatalf("backup of a project holding a socket: %v", err)
 	}
@@ -442,7 +444,7 @@ func TestRestoreRefusesUndeletableFilesBeforeChangingAnything(t *testing.T) {
 	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +557,7 @@ func TestArchiveSkipsPipes(t *testing.T) {
 	if err := unix.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatalf("backup of a project holding a pipe: %v", err)
 	}
@@ -577,7 +579,7 @@ func TestRestoreStopsOnCancel(t *testing.T) {
 	if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	info, err := f.ArchiveProject(ctx, "app", nil)
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{})
 	if err != nil {
 		t.Fatal(err)
 	}

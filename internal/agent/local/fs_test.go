@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/moby/moby/client"
 )
 
 func newFS(t *testing.T) (fsLocal, string) {
@@ -15,6 +17,13 @@ func newFS(t *testing.T) (fsLocal, string) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// Unit tests never reach Docker, even where a daemon runs, so the file
+	// helper is never usable in them. Integration tests cover it.
+	cli, err := client.New(client.WithHost("unix://" + filepath.Join(dir, "no-docker.sock")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.cli = cli
 	return fsLocal{l}, dir
 }
 

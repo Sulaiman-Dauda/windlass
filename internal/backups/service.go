@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -123,7 +124,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 		return db.Backup{}, err
 	}
 
-	path, size, dump, err := s.execute(ctx, p, destination)
+	path, size, dump, skipped, err := s.execute(ctx, p, destination)
 	status, errMsg := "done", ""
 	if err != nil {
 		status, errMsg = "failed", err.Error()
@@ -131,10 +132,11 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	}
 	dbDump := sql.NullString{String: dump.status, Valid: dump.status != ""}
 	dbDumpErr := sql.NullString{String: dump.reason, Valid: dump.reason != ""}
+	skippedJSON := encodeSkipped(skipped)
 	if ferr := s.q.FinishBackup(context.WithoutCancel(ctx), db.FinishBackupParams{
 		Status: status, Path: path, Size: size,
 		Error:  sql.NullString{String: errMsg, Valid: errMsg != ""},
-		DbDump: dbDump, DbDumpError: dbDumpErr,
+		DbDump: dbDump, DbDumpError: dbDumpErr, SkippedPaths: skippedJSON,
 		ID: rec.ID,
 	}); ferr != nil {
 		return db.Backup{}, ferr
@@ -146,6 +148,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	rec.Size = size
 	rec.DbDump = dbDump
 	rec.DbDumpError = dbDumpErr
+	rec.SkippedPaths = skippedJSON
 	if err != nil {
 		return rec, err
 	}
@@ -168,42 +171,100 @@ func (s *Service) done(project string) {
 	s.runningMu.Unlock()
 }
 
-func (s *Service) execute(ctx context.Context, p db.Project, destination string) (string, int64, dumpResult, error) {
+func (s *Service) execute(ctx context.Context, p db.Project, destination string) (string, int64, dumpResult, []agent.SkippedPath, error) {
 	// The dump is spooled to the backups dir and injected into the archive
 	// without touching the live project. The archive walk skips the
 	// project's own .windlass/backup, where a restore leaves the dump it
 	// unpacked, so the archive holds this run's dump or none.
 	dump := s.dumpDatabase(ctx, p.Name)
-	extra := map[string]string{}
+	req := agent.ArchiveReq{ExtraFiles: map[string]string{}}
 	if dump.path != "" {
-		extra[dumpArchivePath] = dump.path
+		req.ExtraFiles[dumpArchivePath] = dump.path
 		defer func() {
 			if err := s.agent.FS().RemoveArchive(context.WithoutCancel(ctx), dump.path); err != nil {
 				s.logger.Warn("remove spooled database dump", "path", dump.path, "error", err)
 			}
 		}()
+		// The dump stands for the database's own files, and a copy of a
+		// running database's files is not a backup of it.
+		req.Skip = s.databaseBinds(ctx, p.Name, dump.service)
 	}
 
-	info, err := s.agent.FS().ArchiveProject(ctx, p.Name, extra)
+	info, err := s.agent.FS().ArchiveProject(ctx, p.Name, req)
 	if err != nil {
-		return "", 0, dump, fmt.Errorf("archive: %w", err)
+		return "", 0, dump, nil, fmt.Errorf("archive: %w", err)
 	}
 
 	if destination == "s3" {
 		cfg, err := s.s3Config(ctx)
 		if err != nil {
-			return "", 0, dump, err
+			return "", 0, dump, info.Skipped, err
 		}
 		if !cfg.Configured() {
-			return "", 0, dump, errors.New("S3 is not configured: an admin sets it in Settings, Backups")
+			return "", 0, dump, info.Skipped, errors.New("S3 is not configured: an admin sets it in Settings, Backups")
 		}
 		key := p.Name + "/" + filepath.Base(info.Path)
 		if err := newS3(cfg).PutFile(ctx, key, info.Path); err != nil {
-			return "", 0, dump, err
+			return "", 0, dump, info.Skipped, err
 		}
-		return key, info.Size, dump, nil
+		return key, info.Size, dump, info.Skipped, nil
 	}
-	return info.Path, info.Size, dump, nil
+	return info.Path, info.Size, dump, info.Skipped, nil
+}
+
+// databaseBinds returns the bind mounts of the database service inside the
+// project directory, as project-relative paths with the reason to skip
+// them. A bind of the whole project directory is never skipped.
+func (s *Service) databaseBinds(ctx context.Context, project, service string) map[string]string {
+	if service == "" {
+		return nil
+	}
+	cfg, err := s.agent.Compose().Config(ctx, project)
+	if err != nil {
+		s.logger.Warn("backup could not read compose config for database mounts", "project", project, "error", err)
+		return nil
+	}
+	svc, ok := cfg.Services[service]
+	if !ok || cfg.WorkingDir == "" {
+		return nil
+	}
+	skip := map[string]string{}
+	for _, m := range svc.Mounts {
+		if m.Type != "bind" || m.Source == "" {
+			continue
+		}
+		rel, err := filepath.Rel(cfg.WorkingDir, m.Source)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		skip[filepath.ToSlash(rel)] = fmt.Sprintf("files of database service %s; the dump in this backup covers them", service)
+	}
+	return skip
+}
+
+// encodeSkipped is the skipped_paths column value: a JSON array, or empty.
+func encodeSkipped(skipped []agent.SkippedPath) string {
+	if len(skipped) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(skipped)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// DecodeSkipped reads the skipped_paths column; anything unreadable is
+// treated as nothing skipped.
+func DecodeSkipped(raw string) []agent.SkippedPath {
+	if raw == "" {
+		return nil
+	}
+	var out []agent.SkippedPath
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // Restore replaces the project directory with a backup's contents and
@@ -278,6 +339,8 @@ const (
 // not taken, and the spooled dump's path when it was.
 type dumpResult struct {
 	status, reason, path string
+	// service is the compose service the dump was taken from.
+	service string
 }
 
 // dumpDatabase takes a native dump from the project's database container,
@@ -366,7 +429,7 @@ func (s *Service) dumpDatabase(ctx context.Context, project string) dumpResult {
 		remove()
 		return failed("the dump produced no output")
 	}
-	return dumpResult{status: dumpIncluded, path: path}
+	return dumpResult{status: dumpIncluded, path: path, service: target.ComposeService}
 }
 
 // maxDumpReason caps the stored reason; the stderr tail a failed dump

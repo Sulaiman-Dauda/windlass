@@ -218,7 +218,18 @@ func (f fsLocal) RemoveProject(ctx context.Context, project string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	err = os.RemoveAll(dir)
+	if err == nil || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	// Files a container owns, such as a database directory: Docker has the
+	// rights this user lacks. A mount is left alone, since deleting through
+	// it would empty its source outside the project.
+	mounts, merr := mountsUnder(dir)
+	if merr != nil || len(mounts) > 0 {
+		return err
+	}
+	return f.removeTree(ctx, filepath.Dir(dir), dir)
 }
 
 func (f fsLocal) CopyProject(ctx context.Context, from, to string, skip []string) ([]string, error) {
