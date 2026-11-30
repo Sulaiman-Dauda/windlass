@@ -98,7 +98,9 @@ from the filesystem, and the filesystem is authoritative.
 
 Containers keep running throughout. Put the project directories back under the projects
 directory, start Windlass, and scan. On a systemd install the panel runs as `windlass`, so
-the compose file, `.env` and the Git checkout must be owned by it. Leave a container's data
+the project directory, its compose file, `.env` and the Git checkout must be owned by it.
+The panel saves a file by writing a new one beside it and renaming it into place, which
+needs the directory as well as the file. Leave a container's data
 directory, such as a Postgres one, owned by the container's user: the installer does not
 take over ownership inside the projects directory. Accounts, audit and
 deployment history come from a platform backup, not from the project directories. See
