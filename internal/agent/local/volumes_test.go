@@ -340,7 +340,7 @@ func TestExtractDivertsVolumes(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dst, ".windlass", "volumes")); !os.IsNotExist(err) {
 		t.Fatalf("volume files reached the project: %v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(dst, "compose.yaml")); err != nil || string(b) != "restored" {
+	if b, err := os.ReadFile(filepath.Join(dst, "compose.yaml")); err != nil || string(b) != "restored" { // #nosec G304 -- a test temp dir
 		t.Fatalf("compose.yaml = %q, %v", b, err)
 	}
 	_, bodies := readTar(t, spool.Bytes())
@@ -447,7 +447,7 @@ func TestVolumeScripts(t *testing.T) {
 	}
 	dir := t.TempDir()
 	run := func(script, hold string) error {
-		cmd := exec.Command("sh", "-c", strings.ReplaceAll(script, helperMount, dir), "sh", hold)
+		cmd := exec.Command("sh", "-c", strings.ReplaceAll(script, helperMount, dir), "sh", hold) // #nosec G204 -- the package's own scripts on a temp dir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Logf("%s", out)
@@ -456,14 +456,14 @@ func TestVolumeScripts(t *testing.T) {
 	}
 	files := map[string]string{"a": "1", ".hidden": "2", "..odd": "3", "sub/b": "4"}
 	for name, body := range files {
-		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chmod(dir, 0o750); err != nil {
+	if err := os.Chmod(dir, 0o750); err != nil { // #nosec G302 -- a directory; back must restore this mode
 		t.Fatal(err)
 	}
 	hold := ".windlass-replaced-t"
@@ -479,17 +479,17 @@ func TestVolumeScripts(t *testing.T) {
 		t.Fatal("a second aside passed")
 	}
 	// The restore's copy lands, then fails: back puts the old contents back.
-	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o777); err != nil {
+	if err := os.Chmod(dir, 0o777); err != nil { // #nosec G302 -- a test directory; the mode back must undo
 		t.Fatal(err)
 	}
 	if err := run(volumeBack, hold); err != nil {
 		t.Fatal(err)
 	}
 	for name, body := range files {
-		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != body {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != body { // #nosec G304 -- a test temp dir
 			t.Fatalf("%s = %q, %v", name, b, err)
 		}
 	}
@@ -504,7 +504,7 @@ func TestVolumeScripts(t *testing.T) {
 	if err := run(volumeAside, hold); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(volumeDrop, hold); err != nil {
@@ -527,14 +527,14 @@ func TestVolumeUnaside(t *testing.T) {
 	partAside := func(t *testing.T) string {
 		dir := t.TempDir()
 		for _, name := range []string{"a", "b", ".c"} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.Mkdir(filepath.Join(dir, hold), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(dir, hold), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, hold+".root"), []byte("0 0 755\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, hold+".root"), []byte("0 0 755\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(filepath.Join(dir, "a"), filepath.Join(dir, hold, "a")); err != nil {
@@ -543,7 +543,7 @@ func TestVolumeUnaside(t *testing.T) {
 		return dir
 	}
 	run := func(dir, script string) error {
-		return exec.Command("sh", "-c", strings.ReplaceAll(script, helperMount, dir), "sh", hold).Run()
+		return exec.Command("sh", "-c", strings.ReplaceAll(script, helperMount, dir), "sh", hold).Run() // #nosec G204 -- the package's own scripts on a temp dir
 	}
 	names := func(dir string) []string {
 		entries, _ := os.ReadDir(dir)
@@ -571,7 +571,7 @@ func TestVolumeUnaside(t *testing.T) {
 
 	// An aside whose hold was never made: unaside passes and keeps all.
 	dir = t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(dir, volumeUnaside); err != nil {
@@ -588,15 +588,15 @@ func TestVolumeLeftover(t *testing.T) {
 	}
 	dir := t.TempDir()
 	run := func() error {
-		return exec.Command("sh", "-c", strings.ReplaceAll(volumeLeftover, helperMount, dir)).Run()
+		return exec.Command("sh", "-c", strings.ReplaceAll(volumeLeftover, helperMount, dir)).Run() // #nosec G204 -- the package's own script on a temp dir
 	}
-	if err := os.WriteFile(filepath.Join(dir, "a"), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "a"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(); err != nil {
 		t.Fatalf("a clean volume: %v", err)
 	}
-	if err := os.Mkdir(filepath.Join(dir, volumeHoldPrefix+"abc"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, volumeHoldPrefix+"abc"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	var ee *exec.ExitError

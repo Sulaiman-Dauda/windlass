@@ -348,7 +348,7 @@ func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) err
 		return fmt.Errorf("check Docker's free space: %w", err)
 	}
 	if uint64(need) > free { // #nosec G115 -- need is a sum of non-negative sizes
-		return fmt.Errorf("stopped before changing anything: the volumes need %s and Docker's disk has %s free", humanBytes(uint64(need)), humanBytes(free)) // #nosec G115
+		return fmt.Errorf("stopped before changing anything: the volumes need %s and Docker's disk has %s free", humanBytes(uint64(need)), humanBytes(free)) // #nosec G115 -- need is a sum of non-negative sizes
 	}
 	return nil
 }

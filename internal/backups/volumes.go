@@ -191,7 +191,7 @@ func (s *Service) checkRoom(ctx context.Context, project string, req agent.Archi
 	}
 	if need > 0 && uint64(need) > free { // #nosec G115 -- need is a sum of non-negative sizes
 		return fmt.Errorf("not enough disk space: this backup needs up to %s before compression and the backups disk has %s free",
-			formatBytes(uint64(need)), formatBytes(free)) // #nosec G115
+			formatBytes(uint64(need)), formatBytes(free)) // #nosec G115 -- need is a sum of non-negative sizes
 	}
 	return nil
 }
