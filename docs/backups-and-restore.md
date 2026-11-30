@@ -103,12 +103,14 @@ tables from the database's catalog, which scans no table. Then it loads the dump
 rows in every table. Each backup row then says one of:
 
 - **Restore check passed**, with the tables and rows counted, such as `14 tables, 52,301 rows`.
-- **Restore check failed**: the dump did not load (the first `ERROR` line is shown, with
-  anything in quotes blanked to `'…'` so no row value reaches an alert, and never the rows
-  after it), the dump ends without the line its tool writes last so it was cut short, or
+- **Restore check failed**: the dump did not load (the client's `ERROR` line is shown, with
+  everything from its first quote to its last blanked to `'…'` so no row value reaches an
+  alert, and never the lines after it; when there is no `ERROR` line it says only that the
+  load failed without saying why), the dump ends without the line its tool writes last so it was cut short, or
   a table in the live database is not in the restored copy.
-- **Restore check could not run**: the server had too little free memory or disk, the spooled
-  dump could not be read, or the throwaway database did not start or answer within 5 minutes. The backup is fine; the dump is unchecked.
+- **Restore check could not run**: the server had too little free memory or disk, or Windlass
+  could not read how much it had, the check was stopped with its backup, the spooled dump
+  could not be read, or the throwaway database did not start or answer within 5 minutes. The backup is fine; the dump is unchecked.
 - **No restore check**: there was no dump to check.
 
 A failed or skipped check never fails the backup, which is kept either way. The latest check
@@ -137,8 +139,11 @@ fine for a database that has those roles.
 
 Set an interval of hourly, daily or weekly, a destination, and how many to retain.
 **Check the dump restores** runs the check above on a schedule: never (the default), once a
-week, or on every backup. Once a week checks the next backup when no check in the last 7
-days passed or failed; a check that could not run is tried again at the next backup. After
+week, or on every backup. Once a week checks the next backup that starts at least 7 days,
+less an hour, after the last backup whose check passed or failed, so a daily schedule checks
+every seventh backup even if a run starts a few minutes early. Windlass keeps that time on the
+schedule, so pruning old backups does not move it. A check that could not run is tried again at
+the next backup. After
 each scheduled run, whether its backup succeeded or failed, Windlass keeps the newest completed
 backups for that destination up to the retention count and deletes the rest. Backups taken
 with **Back up now** count towards that number and can be pruned with them. One exception:

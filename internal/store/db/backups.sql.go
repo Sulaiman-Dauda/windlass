@@ -141,7 +141,7 @@ func (q *Queries) GetBackup(ctx context.Context, arg GetBackupParams) (Backup, e
 }
 
 const getBackupSchedule = `-- name: GetBackupSchedule :one
-SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at, skip_volumes, verify FROM backup_schedules WHERE project_id = ?
+SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at, skip_volumes, verify, verify_attempted_at FROM backup_schedules WHERE project_id = ?
 `
 
 func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (BackupSchedule, error) {
@@ -157,22 +157,9 @@ func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (Backu
 		&i.LastRunAt,
 		&i.SkipVolumes,
 		&i.Verify,
+		&i.VerifyAttemptedAt,
 	)
 	return i, err
-}
-
-const lastVerifyAttempt = `-- name: LastVerifyAttempt :one
-SELECT CAST(COALESCE(MAX(finished_at), '') AS TEXT) FROM backups
-WHERE project_id = ? AND verify_status IN ('verified', 'unverified')
-`
-
-// When a project's dump was last loaded and checked, well or not. A check
-// that could not run does not count, so the next backup tries again.
-func (q *Queries) LastVerifyAttempt(ctx context.Context, projectID int64) (string, error) {
-	row := q.db.QueryRowContext(ctx, lastVerifyAttempt, projectID)
-	var column_1 string
-	err := row.Scan(&column_1)
-	return column_1, err
 }
 
 const listBackupsForPrune = `-- name: ListBackupsForPrune :many
@@ -230,23 +217,24 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 }
 
 const listDueSchedules = `-- name: ListDueSchedules :many
-SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, s.skip_volumes, s.verify, p.name AS project_name
+SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, s.skip_volumes, s.verify, s.verify_attempted_at, p.name AS project_name
 FROM backup_schedules s
 JOIN projects p ON p.id = s.project_id
 WHERE s.enabled = 1
 `
 
 type ListDueSchedulesRow struct {
-	ID             int64
-	ProjectID      int64
-	Interval       string
-	Destination    string
-	RetentionCount int64
-	Enabled        int64
-	LastRunAt      sql.NullString
-	SkipVolumes    string
-	Verify         string
-	ProjectName    string
+	ID                int64
+	ProjectID         int64
+	Interval          string
+	Destination       string
+	RetentionCount    int64
+	Enabled           int64
+	LastRunAt         sql.NullString
+	SkipVolumes       string
+	Verify            string
+	VerifyAttemptedAt string
+	ProjectName       string
 }
 
 func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, error) {
@@ -268,6 +256,7 @@ func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, 
 			&i.LastRunAt,
 			&i.SkipVolumes,
 			&i.Verify,
+			&i.VerifyAttemptedAt,
 			&i.ProjectName,
 		); err != nil {
 			return nil, err
@@ -473,6 +462,22 @@ type SetBackupScheduleSkipVolumesParams struct {
 // project can leave volumes out before it has a schedule.
 func (q *Queries) SetBackupScheduleSkipVolumes(ctx context.Context, arg SetBackupScheduleSkipVolumesParams) error {
 	_, err := q.db.ExecContext(ctx, setBackupScheduleSkipVolumes, arg.ProjectID, arg.SkipVolumes)
+	return err
+}
+
+const setVerifyAttempt = `-- name: SetVerifyAttempt :exec
+UPDATE backup_schedules SET verify_attempted_at = ? WHERE project_id = ?
+`
+
+type SetVerifyAttemptParams struct {
+	VerifyAttemptedAt string
+	ProjectID         int64
+}
+
+// Records when the backup that loaded and checked the project's dump began,
+// well or not. A project with no schedule has no row and needs none.
+func (q *Queries) SetVerifyAttempt(ctx context.Context, arg SetVerifyAttemptParams) error {
+	_, err := q.db.ExecContext(ctx, setVerifyAttempt, arg.VerifyAttemptedAt, arg.ProjectID)
 	return err
 }
 

@@ -12,7 +12,9 @@
 -- restore refuses an archive whose hash differs. Empty for older backups.
 --
 -- backup_schedules.verify is off, weekly or every: how often a project's
--- scheduled backups verify the dump.
+-- scheduled backups verify the dump. verify_attempted_at is when the
+-- backup whose dump was last loaded and checked began, kept here rather
+-- than read from backups so retention cannot delete it. Empty until then.
 --
 -- Plain ADD COLUMN, as 0012 explains. An older binary ignores them.
 
@@ -22,3 +24,4 @@ ALTER TABLE backups ADD COLUMN verify_tables INTEGER;
 ALTER TABLE backups ADD COLUMN verify_rows INTEGER;
 ALTER TABLE backups ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';
 ALTER TABLE backup_schedules ADD COLUMN verify TEXT NOT NULL DEFAULT 'off';
+ALTER TABLE backup_schedules ADD COLUMN verify_attempted_at TEXT NOT NULL DEFAULT '';

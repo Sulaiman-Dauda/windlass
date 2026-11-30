@@ -157,6 +157,14 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 	bad := func(format string, args ...any) verifyResult {
 		return verifyResult{status: verifyBad, detail: fmt.Sprintf(format, args...), ran: true}
 	}
+	// stopped is the reason when ctx ended: the check's hour ran out, or
+	// the backup was stopped.
+	stopped := func() verifyResult {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return notRun("the check took longer than %s", verifyTimeout)
+		}
+		return notRun("the check stopped before it finished")
+	}
 
 	// The live tables are read first, just after the dump, from the
 	// catalog alone: no table is scanned on the live database.
@@ -176,30 +184,36 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 	// The throwaway's data directory is an anonymous volume under Docker's
 	// root, often the live database's disk, so a load that fills it would
 	// stop the live database writing.
-	if free, err := s.agent.Docker().FreeSpace(ctx); err == nil {
-		need := verifyDiskFactor*dump.size + verifyDiskHeadroom
-		if int64(min(free, math.MaxInt64)) < need {
-			return notRun("the check needs about %s of free disk where Docker keeps its data and there is %s; free some disk",
-				mib(need), mib(int64(min(free, math.MaxInt64))))
-		}
+	// A reading that fails stops the check: it is not worth the live
+	// database's disk or memory.
+	free, err := s.agent.Docker().FreeSpace(ctx)
+	if err != nil {
+		return notRun("could not read the free disk where Docker keeps its data, so the check did not run")
+	}
+	need := verifyDiskFactor*dump.size + verifyDiskHeadroom
+	if int64(min(free, math.MaxInt64)) < need {
+		return notRun("the check needs about %s of free disk where Docker keeps its data and there is %s; free some disk",
+			mib(need), mib(int64(min(free, math.MaxInt64))))
 	}
 
 	limitMB := s.VerifyMemoryMB(ctx)
 	limit := int64(limitMB) << 20
-	if m, err := s.agent.Host().Metrics(ctx); err == nil && m.MemoryTotal > 0 {
-		var free int64
-		if m.MemoryTotal > m.MemoryUsed {
-			free = int64(min(m.MemoryTotal-m.MemoryUsed, math.MaxInt64))
-		}
-		if free < limit+verifyHeadroom {
-			return notRun("the check needs %s of free memory and the server has %s; lower the limit in Settings or free memory",
-				mib(limit+verifyHeadroom), mib(free))
-		}
+	m, err := s.agent.Host().Metrics(ctx)
+	if err != nil || m.MemoryTotal == 0 {
+		return notRun("could not read the server's free memory, so the check did not run")
+	}
+	var freeMem int64
+	if m.MemoryTotal > m.MemoryUsed {
+		freeMem = int64(min(m.MemoryTotal-m.MemoryUsed, math.MaxInt64))
+	}
+	if freeMem < limit+verifyHeadroom {
+		return notRun("the check needs %s of free memory and the server has %s; lower the limit in Settings or free memory",
+			mib(limit+verifyHeadroom), mib(freeMem))
 	}
 
 	id, err := s.agent.Docker().StartScratch(ctx, dump.container, limit)
 	if err != nil {
-		return notRun("could not start a throwaway copy of the database: %s", errorLine(err))
+		return notRun("could not start a throwaway copy of the database: %s", firstLine(err))
 	}
 	defer func() {
 		if err := s.agent.Docker().RemoveScratch(context.WithoutCancel(ctx), id); err != nil {
@@ -207,25 +221,28 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 		}
 	}()
 	if err := s.waitReady(ctx, id, ready); err != nil {
+		if ctx.Err() != nil {
+			return stopped()
+		}
 		return notRun("the throwaway copy of the database did not start: %s", err)
 	}
 
 	end, readErr, err := s.loadDump(ctx, id, load, dump.path)
 	if readErr != nil {
 		if ctx.Err() != nil {
-			return notRun("the check took longer than %s", verifyTimeout)
+			return stopped()
 		}
-		return notRun("could not read the spooled dump: %s", errorLine(readErr))
+		return notRun("could not read the spooled dump: %s", firstLine(readErr))
 	}
 	if !bytes.Contains(end, []byte(trailer)) {
 		if ctx.Err() != nil {
-			return notRun("the check took longer than %s", verifyTimeout)
+			return stopped()
 		}
 		return bad("the dump ends without the line its tool writes last, so it was cut short")
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return notRun("the check took longer than %s", verifyTimeout)
+			return stopped()
 		}
 		// A database killed for memory drops the client's connection; that
 		// says nothing about the dump.
@@ -449,33 +466,36 @@ func parseCounts(out string) map[string]int64 {
 	return counts
 }
 
-// errorLine is the line of a command's error that says what went wrong.
-// psql and mysql print an ERROR line; the lines after it can quote the
-// row that failed, so they are dropped. The ERROR line itself can quote a
-// value, as in MySQL's "Duplicate entry 'a@b.com'", so anything in quotes
-// is blanked: the reason is stored, shown and sent to alert channels.
+// errorMarks start the line a database client gives its error on:
+// Postgres's ERROR and FATAL, MySQL's ERROR 1064, and psql's own "psql:
+// error:" before it reaches a server.
+var errorMarks = []string{"ERROR", "FATAL", "error:"}
+
+// errorLine is the client's error line from err, from its mark on, with
+// anything quoted blanked. Other lines of a database's output, such as a
+// DETAIL line, can hold row values, so with no error line the reason is a
+// fixed text rather than any line of it.
 func errorLine(err error) string {
-	msg := strings.TrimSpace(err.Error())
-	first := ""
-	for line := range strings.Lines(msg) {
-		if i := strings.Index(line, "ERROR"); i >= 0 {
-			return blankQuoted(strings.TrimSpace(line[i:]))
-		}
-		// mysql warns about a password on its command line before any
-		// error, which would otherwise be the reason given.
-		if first == "" && !strings.Contains(line, "[Warning]") && !strings.Contains(line, "WARNING:") &&
-			!strings.Contains(line, "NOTICE:") && strings.TrimSpace(line) != "" {
-			first = strings.TrimSpace(line)
+	for line := range strings.Lines(strings.TrimSpace(err.Error())) {
+		for _, mark := range errorMarks {
+			if i := strings.Index(line, mark); i >= 0 {
+				return blankQuoted(strings.TrimSpace(line[i:]))
+			}
 		}
 	}
-	if first == "" {
-		return "it failed without saying why"
-	}
-	return blankQuoted(first)
+	return "it failed without saying why"
 }
 
-// blankQuoted replaces whatever is in quotes with an ellipsis, and ends
-// the line at a quote left open.
+// firstLine is the first line of an error that is not a database's own
+// output, such as a file read or a Docker call, so it holds no row values.
+func firstLine(err error) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(err.Error()), "\n")
+	return line
+}
+
+// blankQuoted replaces whatever is in quotes with an ellipsis, from the
+// first quote to the last quote of the same kind, so a value holding that
+// quote, as O'Brien does, is blanked whole. A quote left open ends the line.
 func blankQuoted(s string) string {
 	var b strings.Builder
 	for {
@@ -487,12 +507,12 @@ func blankQuoted(s string) string {
 		q := s[i]
 		b.WriteString(s[:i+1])
 		b.WriteString("…")
-		j := strings.IndexByte(s[i+1:], q)
-		if j < 0 {
+		j := strings.LastIndexByte(s, q)
+		if j == i {
 			return b.String()
 		}
 		b.WriteByte(q)
-		s = s[i+2+j:]
+		s = s[j+1:]
 	}
 }
 

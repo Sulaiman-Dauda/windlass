@@ -70,15 +70,16 @@ type Backup struct {
 }
 
 type BackupSchedule struct {
-	ID             int64
-	ProjectID      int64
-	Interval       string
-	Destination    string
-	RetentionCount int64
-	Enabled        int64
-	LastRunAt      sql.NullString
-	SkipVolumes    string
-	Verify         string
+	ID                int64
+	ProjectID         int64
+	Interval          string
+	Destination       string
+	RetentionCount    int64
+	Enabled           int64
+	LastRunAt         sql.NullString
+	SkipVolumes       string
+	Verify            string
+	VerifyAttemptedAt string
 }
 
 type Deployment struct {

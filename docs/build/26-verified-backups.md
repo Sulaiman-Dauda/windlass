@@ -14,13 +14,15 @@ refuses an archive whose hash differs.
 ## Touches
 
 - `migrations/0017_backup_verify.sql`: `backups.verify_status`, `verify_detail`,
-  `verify_tables`, `verify_rows`, `sha256`; `backup_schedules.verify`. Plain ADD COLUMN.
+  `verify_tables`, `verify_rows`, `sha256`; `backup_schedules.verify`,
+  `verify_attempted_at`. Plain ADD COLUMN.
 - `internal/agent/agent.go`, `local/scratch.go`, `local/archive.go`, `fake/fake.go`:
   `StartScratch`, `RemoveScratch`, `OpenArchive`, `ArchiveSHA256`, `ArchiveInfo.SHA256`.
   Scratch containers carry `windlass.helper=verify`; ones a crash left are removed after 6
   hours, and RemoveScratch refuses any container without the label.
 - `internal/store/queries/backups.sql`: `FinishBackup` writes the check and hash;
-  `ListLatestVerifyProblems` for Needs you; `LastVerifyAttempt` for the weekly rule.
+  `ListLatestVerifyProblems` for Needs you; `SetVerifyAttempt` writes
+  `backup_schedules.verify_attempted_at` for the weekly rule.
 - `internal/dbdetect/dbdetect.go`: `TableCommands` (catalog only), `CountCommands`,
   `DumpTrailers`.
 - `internal/backups/verify.go`, `service.go`: the check, `Run(..., verify)`, the weekly
@@ -62,3 +64,12 @@ the load (now twice the dump plus 1 GiB on Docker's disk), the Postgres table li
 dump, quoted row values in the stored ERROR line (now blanked), MySQL's password warning
 given as the reason, a Needs you row that never cleared once checks were turned off, and two
 checks at once both passing the memory check (now one at a time).
+
+A Fable 5.2 review of v0.64 found five more, fixed on this branch: a quoted value holding its
+own quote, as O'Brien does, left part of it in the reason (now blanked from the first quote to
+the last); a load with no ERROR line stored a raw output line that could hold row values (now
+a fixed text); the weekly rule measured from the last check's finish and lost its place when
+retention pruned that backup, so weekly checked every 14 days and daily every 8 (now the
+schedule keeps the checked backup's start, due 7 days less an hour later); the memory and disk
+guards let the check run when they could not read the server (now it does not run); and a
+check stopped with its backup said it took longer than an hour (now it says it was stopped).

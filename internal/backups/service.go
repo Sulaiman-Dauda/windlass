@@ -155,6 +155,14 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	ver := res.verify
 	verTables := sql.NullInt64{Int64: ver.tables, Valid: ver.status == verifyOK}
 	verRows := sql.NullInt64{Int64: ver.rows, Valid: ver.status == verifyOK}
+	// Timed from the backup's start, as the schedule is.
+	if ver.status == verifyOK || ver.status == verifyBad {
+		if err := s.q.SetVerifyAttempt(context.WithoutCancel(ctx), db.SetVerifyAttemptParams{
+			VerifyAttemptedAt: rec.CreatedAt, ProjectID: p.ID,
+		}); err != nil {
+			s.logger.Warn("record the dump check", "project", projectName, "error", err)
+		}
+	}
 	if ferr := s.q.FinishBackup(context.WithoutCancel(ctx), db.FinishBackupParams{
 		Status: status, Path: path, Size: size,
 		Error:  sql.NullString{String: errMsg, Valid: errMsg != ""},
@@ -708,7 +716,7 @@ func (s *Service) tick(ctx context.Context) {
 			continue
 		}
 		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
-		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, s.verifyDue(ctx, sched.ProjectID, sched.Verify, now))
+		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, verifyDue(sched.Verify, sched.VerifyAttemptedAt, now))
 		cancel()
 		// A failed backup is logged by Run; a held lock is not.
 		if errors.Is(err, ErrBackupInProgress) {
@@ -723,12 +731,15 @@ func (s *Service) tick(ctx context.Context) {
 }
 
 // verifyWeek is how long a weekly schedule waits after a dump was checked.
-const verifyWeek = 7 * 24 * time.Hour
+// It is an hour short of a week, so a weekly or daily schedule whose run
+// starts a little early on the clock still checks every seventh day.
+const verifyWeek = 7*24*time.Hour - time.Hour
 
-// verifyDue reports whether a scheduled backup should verify its dump: every
-// time, or weekly when no dump has been checked for a week. A check that
-// could not run does not count, so the next backup tries again.
-func (s *Service) verifyDue(ctx context.Context, projectID int64, verify string, now time.Time) bool {
+// verifyDue reports whether a scheduled run should check its dump: every
+// run, or weekly once a week has passed since the last check that ran,
+// whether it passed or not. A check that could not run does not count, so
+// the next run tries again. attempted is that check's backup's start.
+func verifyDue(verify, attempted string, now time.Time) bool {
 	switch verify {
 	case VerifyEvery:
 		return true
@@ -736,11 +747,10 @@ func (s *Service) verifyDue(ctx context.Context, projectID int64, verify string,
 	default:
 		return false
 	}
-	last, err := s.q.LastVerifyAttempt(ctx, projectID)
-	if err != nil || last == "" {
-		return err == nil
+	if attempted == "" {
+		return true
 	}
-	at, err := time.Parse(time.RFC3339, last)
+	at, err := time.Parse(time.RFC3339, attempted)
 	return err != nil || now.Sub(at) >= verifyWeek
 }
 

@@ -23,6 +23,8 @@ type verifyEnv struct {
 	readyExit    int
 	// goneAfterLoad makes the throwaway stop answering once a load ran.
 	goneAfterLoad, loaded bool
+	// onLoad runs as the load starts.
+	onLoad func()
 }
 
 func newVerifyEnv() *verifyEnv {
@@ -53,6 +55,9 @@ func (e *verifyEnv) install(ag *fake.Fake) {
 			return fake.ExecScript{Output: e.counts}, true
 		case strings.HasPrefix(id, "scratch-") && strings.Contains(line, "ON_ERROR_STOP"):
 			e.loaded = true
+			if e.onLoad != nil {
+				e.onLoad()
+			}
 			return e.load, true
 		}
 		return fake.ExecScript{}, false
@@ -82,7 +87,36 @@ func TestVerifyDump(t *testing.T) {
 				e.load = fake.ExecScript{Exit: 1, Stderr: "mysql: [Warning] Using a password on the command line interface can be insecure.\n" +
 					"ERROR 1062 (23000) at line 5: Duplicate entry 'secret@x.com' for key 'users.email'"}
 			},
-			status: verifyBad, detail: "ERROR 1062 (23000) at line 5: Duplicate entry '…' for key '…'",
+			status: verifyBad, detail: "ERROR 1062 (23000) at line 5: Duplicate entry '…'",
+		},
+		{
+			name: "a value holding its own quote is blanked whole",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 1, Stderr: "ERROR 1062 (23000) at line 5: Duplicate entry 'O'Brien-secret' for key 'users.name'"}
+			},
+			status: verifyBad, detail: "ERROR 1062 (23000) at line 5: Duplicate entry '…'",
+		},
+		{
+			name: "no error line keeps the output out",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 1, Stderr: "DETAIL:  Key (email)=(secret@x.com) already exists."}
+			},
+			status: verifyBad, detail: "it failed without saying why",
+		},
+		{
+			name:   "free disk unreadable",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Fail["docker.free"] = errors.New("no answer") },
+			status: verifyNotRun, detail: "could not read the free disk", noScratch: true,
+		},
+		{
+			name:   "free memory unreadable",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Fail["host.metrics"] = errors.New("no answer") },
+			status: verifyNotRun, detail: "could not read the server's free memory", noScratch: true,
+		},
+		{
+			name:   "free memory reads as none",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Metrics = agent.HostMetrics{} },
+			status: verifyNotRun, detail: "could not read the server's free memory", noScratch: true,
 		},
 		{
 			name: "a password warning is not the reason",
@@ -236,19 +270,66 @@ func TestVerifyDue(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	if s.verifyDue(ctx, p.ID, VerifyOff, now) || !s.verifyDue(ctx, p.ID, VerifyEvery, now) {
+	if verifyDue(VerifyOff, "", now) || !verifyDue(VerifyEvery, now.Format(time.RFC3339), now) {
 		t.Fatal("off or every gave the wrong answer")
 	}
-	if !s.verifyDue(ctx, p.ID, VerifyWeekly, now) {
+	if !verifyDue(VerifyWeekly, "", now) {
 		t.Fatal("weekly with no check yet should verify")
 	}
-	if _, err := s.Run(ctx, "shop", "scheduled", "local", true); err != nil {
+	if err := q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{ProjectID: p.ID, Interval: "daily",
+		Destination: "local", RetentionCount: 1, Enabled: 1, Verify: VerifyWeekly}); err != nil {
 		t.Fatal(err)
 	}
-	if s.verifyDue(ctx, p.ID, VerifyWeekly, now.Add(time.Hour)) {
+	rec, err := s.Run(ctx, "shop", "scheduled", "local", true)
+	if err != nil || rec.VerifyStatus != verifyOK {
+		t.Fatalf("run = %s, %v", rec.VerifyStatus, err)
+	}
+	// Retention may delete the backup that checked; the schedule keeps when.
+	if err := q.DeleteBackup(ctx, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	sched, err := q.GetBackupSchedule(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sched.VerifyAttemptedAt != rec.CreatedAt {
+		t.Fatalf("attempted at %q, want the backup's start %q", sched.VerifyAttemptedAt, rec.CreatedAt)
+	}
+	started, err := time.Parse(time.RFC3339, rec.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifyDue(VerifyWeekly, sched.VerifyAttemptedAt, started.Add(6*24*time.Hour)) {
 		t.Fatal("weekly verified again within the week")
 	}
-	if !s.verifyDue(ctx, p.ID, VerifyWeekly, now.Add(verifyWeek+time.Hour)) {
-		t.Fatal("weekly did not verify after a week")
+	// The seventh daily run, starting a minute earlier on the clock than
+	// the run that checked, checks again.
+	if !verifyDue(VerifyWeekly, sched.VerifyAttemptedAt, started.Add(7*24*time.Hour-time.Minute)) {
+		t.Fatal("weekly did not verify on the seventh day")
+	}
+	// Saving the schedule keeps the time.
+	if err := q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{ProjectID: p.ID, Interval: "daily",
+		Destination: "local", RetentionCount: 1, Enabled: 1, Verify: VerifyWeekly}); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := q.GetBackupSchedule(ctx, p.ID); again.VerifyAttemptedAt != rec.CreatedAt {
+		t.Fatalf("saving the schedule changed the check time to %q", again.VerifyAttemptedAt)
+	}
+}
+
+// A check stopped with its backup says so, rather than that it ran out of
+// its hour.
+func TestVerifyStoppedSaysSo(t *testing.T) {
+	s, ag, _ := newRunEnv(t)
+	env := newVerifyEnv()
+	env.install(ag)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// A real exec ends with its context, so the load fails as it stops.
+	env.onLoad = cancel
+	env.load = fake.ExecScript{Exit: 1, Stderr: "psql: error: connection lost"}
+	rec, _ := s.Run(ctx, "shop", "manual", "local", true)
+	if rec.VerifyStatus != verifyNotRun || rec.VerifyDetail != "the check stopped before it finished" {
+		t.Fatalf("verify = %s %q", rec.VerifyStatus, rec.VerifyDetail)
 	}
 }

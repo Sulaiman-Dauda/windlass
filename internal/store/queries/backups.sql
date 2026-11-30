@@ -88,11 +88,10 @@ JOIN backups b ON b.id = (
 WHERE b.status = 'failed' OR b.db_dump = 'failed' OR b.volumes LIKE '%"status":"failed"%'
 ORDER BY p.name;
 
--- name: LastVerifyAttempt :one
--- When a project's dump was last loaded and checked, well or not. A check
--- that could not run does not count, so the next backup tries again.
-SELECT CAST(COALESCE(MAX(finished_at), '') AS TEXT) FROM backups
-WHERE project_id = ? AND verify_status IN ('verified', 'unverified');
+-- name: SetVerifyAttempt :exec
+-- Records when the backup that loaded and checked the project's dump began,
+-- well or not. A project with no schedule has no row and needs none.
+UPDATE backup_schedules SET verify_attempted_at = ? WHERE project_id = ?;
 
 -- name: ListLatestVerifyProblems :many
 -- Projects whose latest backup that tried to verify its dump found it
