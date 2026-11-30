@@ -203,7 +203,13 @@ jobs:
           sudo systemctl is-active windlass-docker-proxy
           sudo systemctl is-active windlass
           curl -fsS http://127.0.0.1:2375/version | grep -q ApiVersion
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:2375/auth)" = 403
+          # docker login asks the daemon to check credentials with POST /auth
+          # (#182), so the proxy passes it on: the answer for a registry that
+          # is not there comes from dockerd as JSON, not the proxy's 403 page.
+          code=$(curl -sS -o /tmp/auth.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"serveraddress":"127.0.0.1:1"}' http://127.0.0.1:2375/auth)
+          test "$code" != 403
+          grep -q '"message"' /tmp/auth.json
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:2375/swarm)" = 403
           ! sudo -u windlass docker -H unix:///var/run/docker.sock info
           curl -fsS http://localhost:8080/api/v1/system/health | grep -q '"status":"ok"'
           curl -fsS http://localhost:8080/api/v1/auth/status | grep -q '"needs_setup":true'

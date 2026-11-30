@@ -39,7 +39,9 @@ there. The panel reaches Docker through
 [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) on
 `127.0.0.1:2375`, which allows the API families Compose needs (containers, images, volumes,
 networks, builds, exec, events, system and version) and refuses the rest, such as Swarm,
-services, secrets and plugins.
+services, secrets and plugins. It also allows `/auth`, which `docker login` uses to have
+Docker check registry credentials before it saves them. That call only asks a registry
+whether the username and password are good; it changes nothing on the host.
 
 That narrows what the panel can ask Docker for. It does not make Docker access safe: creating
 a container is allowed, and a privileged container with the host's filesystem mounted is root

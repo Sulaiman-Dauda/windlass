@@ -22,6 +22,7 @@ services:
       ALLOW_START: 1
       ALLOW_STOP: 1
       ALLOW_RESTARTS: 1
+      AUTH: 1
       EVENTS: 1
       EXEC: 1
       IMAGES: 1

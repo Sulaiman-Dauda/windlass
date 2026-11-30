@@ -25,6 +25,14 @@ this: it writes the copied volumes into the project as plain files under
 files included, and cannot open an encrypted backup at all. Backups taken before v0.64
 restore on v0.64 as before.
 
+Private registry credentials now work on an installed server. Before v0.64 the Docker
+socket proxy refused the check `docker login` makes, so logging in to a registry failed.
+Updating from the panel does not change the proxy. On a server installed before v0.64,
+rerun the installer with the options you installed with, such as `--no-caddy`: it restarts
+the proxy with registry login allowed, and the panel with it, while deployed apps keep
+running. On the container install, add `AUTH: 1` to the
+`docker-proxy` service's `environment` in your compose file and run `docker compose up -d`.
+
 ## v0.62
 
 Docker storage clean-up is on by default. After the first successful deployment on v0.62,
