@@ -251,7 +251,19 @@ func (l *Local) helperRun(ctx context.Context, hostDir string, args ...string) e
 
 // run starts the helper's command and waits for it to exit.
 func (h *fileHelper) run(ctx context.Context) error {
-	wait := h.cli.ContainerWait(ctx, h.id, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	// The wait ends with run, and its result is drained, so a wait that run
+	// no longer needs holds no goroutine or connection.
+	waitCtx, cancel := context.WithCancel(ctx)
+	wait := h.cli.ContainerWait(waitCtx, h.id, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	defer func() {
+		cancel()
+		go func() {
+			select {
+			case <-wait.Result:
+			case <-wait.Error:
+			}
+		}()
+	}()
 	if _, err := h.cli.ContainerStart(ctx, h.id, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("%w: start: %w", errNoHelper, err)
 	}

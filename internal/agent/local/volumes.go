@@ -390,7 +390,7 @@ func (l *Local) checkLeftover(ctx context.Context, cli *client.Client, name stri
 	err := l.volumeRun(ctx, name, "sh", "-c", volumeLeftover)
 	var code exitStatus
 	if errors.As(err, &code) && code == 4 {
-		return fmt.Errorf("volume %s holds a %s* directory left by a restore that did not finish, which may be the only copy of its data from before that restore; move or delete it, then restore again",
+		return fmt.Errorf("volume %s holds a %s* directory: its contents from before an earlier restore, which that restore did not finish or could not delete. It may be the only copy of that data; move or delete it, then restore again",
 			name, volumeHoldPrefix)
 	}
 	if err != nil {
@@ -505,6 +505,10 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 			if errors.As(err, &code) && code == 3 {
 				return nil, fmt.Errorf("move its contents aside: %s is already there", hold)
 			}
+			// The helper never started, so the script did not run.
+			if errors.Is(err, errNoHelper) {
+				return nil, fmt.Errorf("move its contents aside: %w", err)
+			}
 			// The script stops at its first failure, so some contents may
 			// be in hold already; undo moves them back.
 			p.hold = hold
@@ -525,7 +529,7 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 	pr, pw := io.Pipe()
 	var sent volumeCount
 	p.copying = true
-	go func() { pw.CloseWithError(volumeEntries(in, pw, v.Key, p.hold, &sent)) }()
+	go func() { pw.CloseWithError(volumeEntries(in, pw, v.Key, &sent)) }()
 	_, err = h.cli.CopyToContainer(ctx, h.id, client.CopyToContainerOptions{
 		DestinationPath: "/", Content: pr, CopyUIDGID: false,
 	})
@@ -536,7 +540,7 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 	// The old contents are dropped once the restore is done, so the copy is
 	// read back first: an engine can answer a copy as done without writing
 	// it, as rootless Podman does.
-	got, err := h.countVolume(ctx, p.hold)
+	got, err := h.countVolume(ctx)
 	if err != nil {
 		return p, fmt.Errorf("read it back through Docker: %w", err)
 	}
@@ -561,9 +565,16 @@ func (c *volumeCount) add(hdr *tar.Header) {
 	}
 }
 
+// inHold reports whether rel, a path inside a volume, is a restore's hold
+// directory, its record, or under one.
+func inHold(rel string) bool {
+	top, _, _ := strings.Cut(rel, "/")
+	return strings.HasPrefix(top, volumeHoldPrefix)
+}
+
 // countVolume counts what the helper's volume holds, leaving out its top
-// directory and the hold directory with its record.
-func (h *fileHelper) countVolume(ctx context.Context, hold string) (volumeCount, error) {
+// directory and any hold directory with its record.
+func (h *fileHelper) countVolume(ctx context.Context) (volumeCount, error) {
 	var c volumeCount
 	rc, err := h.copyOut(ctx, ".")
 	if err != nil {
@@ -593,7 +604,7 @@ func (h *fileHelper) countVolume(ctx context.Context, hold string) (volumeCount,
 		default:
 			return c, fmt.Errorf("unexpected entry %q", hdr.Name)
 		}
-		if hold != "" && (atOrUnder(rel, hold) || rel == hold+".root") {
+		if inHold(rel) {
 			continue
 		}
 		c.add(hdr)
@@ -604,7 +615,7 @@ func (h *fileHelper) countVolume(ctx context.Context, hold string) (volumeCount,
 // the volume helper's paths. setuid and setgid bits are dropped, as for
 // owned files. An entry at the hold directory's name is refused, since the
 // copy would land among the old contents.
-func volumeEntries(r io.Reader, w io.Writer, key, hold string, sent *volumeCount) error {
+func volumeEntries(r io.Reader, w io.Writer, key string, sent *volumeCount) error {
 	prefix := volumePrefix(key)
 	base := path.Base(helperMount)
 	rename := func(name string) (string, bool) {
@@ -630,8 +641,11 @@ func volumeEntries(r io.Reader, w io.Writer, key, hold string, sent *volumeCount
 		if !ok || hdr.PAXRecords[volumeRecord] != key {
 			continue
 		}
-		if hold != "" && (atOrUnder(name, base+"/"+hold) || name == base+"/"+hold+".root") {
-			return fmt.Errorf("archive has %s, the name the restore keeps the old contents under", hdr.Name)
+		// A backup keeps old contents a restore left in the volume, as they
+		// may be the only copy; a restore never puts them back, where they
+		// would pass for an unfinished restore, or meet its own hold.
+		if inHold(strings.TrimPrefix(name, base+"/")) {
+			continue
 		}
 		link := hdr.Linkname
 		if hdr.Typeflag == tar.TypeLink {

@@ -188,7 +188,7 @@ func TestCopyVolumeEntriesRefusesAnEntryOutsideTheMount(t *testing.T) {
 }
 
 // A volume entry comes back under the helper's mount with its owner, but
-// never setuid, and never at the name holding the volume's old contents.
+// never setuid, and an earlier restore's hold is never put back.
 func TestVolumeEntries(t *testing.T) {
 	var archived bytes.Buffer
 	tw := tar.NewWriter(&archived)
@@ -202,6 +202,17 @@ func TestVolumeEntries(t *testing.T) {
 	if _, err := tw.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
+	// Old contents an earlier restore left in the volume are not put back.
+	for _, h := range []tar.Header{
+		{Typeflag: tar.TypeDir, Name: ".windlass/volumes/uploads/.windlass-replaced-old", Mode: 0o755},
+		{Typeflag: tar.TypeDir, Name: ".windlass/volumes/uploads/.windlass-replaced-old/sub", Mode: 0o755},
+		{Typeflag: tar.TypeReg, Name: ".windlass/volumes/uploads/.windlass-replaced-old.root", Mode: 0o644},
+	} {
+		h.PAXRecords, h.Format = map[string]string{volumeRecord: "uploads"}, tar.FormatPAX
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Another volume's entry is not this one's.
 	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: ".windlass/volumes/cache", Mode: 0o755,
 		PAXRecords: map[string]string{volumeRecord: "cache"}, Format: tar.FormatPAX}); err != nil {
@@ -213,7 +224,7 @@ func TestVolumeEntries(t *testing.T) {
 
 	var out bytes.Buffer
 	var sent volumeCount
-	if err := volumeEntries(bytes.NewReader(archived.Bytes()), &out, "uploads", ".windlass-replaced-abc", &sent); err != nil {
+	if err := volumeEntries(bytes.NewReader(archived.Bytes()), &out, "uploads", &sent); err != nil {
 		t.Fatal(err)
 	}
 	hdrs, bodies := readTar(t, out.Bytes())
@@ -237,11 +248,12 @@ func TestVolumeEntries(t *testing.T) {
 		if strings.Contains(name, "cache") {
 			t.Fatalf("another volume's entry %s came through", name)
 		}
+		if strings.Contains(name, volumeHoldPrefix) {
+			t.Fatalf("an old hold's entry %s came through", name)
+		}
 	}
 
 	for _, bad := range []tar.Header{
-		{Typeflag: tar.TypeReg, Name: ".windlass/volumes/uploads/.windlass-replaced-abc/x", Mode: 0o644},
-		{Typeflag: tar.TypeReg, Name: ".windlass/volumes/uploads/.windlass-replaced-abc.root", Mode: 0o644},
 		{Typeflag: tar.TypeLink, Name: ".windlass/volumes/uploads/x", Linkname: "compose.yaml"},
 	} {
 		var b bytes.Buffer
@@ -253,7 +265,7 @@ func TestVolumeEntries(t *testing.T) {
 		if err := tw.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := volumeEntries(bytes.NewReader(b.Bytes()), io.Discard, "uploads", ".windlass-replaced-abc", &volumeCount{}); err == nil {
+		if err := volumeEntries(bytes.NewReader(b.Bytes()), io.Discard, "uploads", &volumeCount{}); err == nil {
 			t.Errorf("%s: no error", bad.Name)
 		}
 	}
