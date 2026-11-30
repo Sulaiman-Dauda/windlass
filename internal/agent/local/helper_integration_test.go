@@ -47,6 +47,11 @@ func helperFS(t *testing.T) (fsLocal, context.Context) {
 // Postgres container leaves its data directory.
 func ownAs(t *testing.T, f fsLocal, ctx context.Context, project, rel string) {
 	t.Helper()
+	// The parent is this user's, as when Windlass wrote it; one Docker made
+	// as root would itself go through the helper.
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(f.l.cfg.ProjectsDir, project, rel)), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	p := helperMount + "/" + project + "/" + rel
 	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
 		"mkdir -p "+p+"/base && echo 17 > "+p+"/PG_VERSION && echo rows > "+p+"/base/1 && "+
