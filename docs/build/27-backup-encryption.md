@@ -21,8 +21,8 @@ as `backup_key_changed`.
 - `internal/agent/agent.go`, `local/archive.go`, `local/encrypt.go`, `fake/fake.go`:
   `ArchiveReq.Recipients`, `DecryptArchive`, `ErrWrongKey`, `ErrNotAKey`. The archive is
   tar, gzip, then age, named `.tar.gz.age`; the SHA-256 is of the ciphertext. Decrypted
-  copies are `.windlass-decrypt-` files in the backups dir, removed after 6 hours if a crash
-  leaves one.
+  copies are `.windlass-decrypt-` files in the backups dir; one a crash leaves is removed at
+  the next start.
 - `internal/backups/encrypt.go`, `service.go`: the `backups_encryption_recipients`
   setting, the key check (`StartKeyCheck`, `FinishKeyCheck`, `DisableEncryption`), keys
   read at each backup, `Restore(..., identity)`.

@@ -78,6 +78,7 @@ func TestKeyCheck(t *testing.T) {
 		"not a key":   {"age1nope"},
 		"a secret":    {a.String()},
 		"an ssh line": {"ssh-ed25519 AAAA"},
+		"a comment":   {"# laptop\n" + a.Recipient().String()},
 	}
 	for name, keys := range refused {
 		_, err := s.StartKeyCheck(ctx, keys)

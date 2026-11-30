@@ -14,7 +14,7 @@ import (
 )
 
 // decryptPrefix starts the name of a decrypted archive, so a file a crash
-// left is plainly ours and removeLeftovers deletes it.
+// left is plainly ours and removeLeftovers deletes it at the next start.
 const decryptPrefix = ".windlass-decrypt-"
 
 // parseRecipients parses age public keys, one per entry.

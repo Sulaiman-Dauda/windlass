@@ -214,8 +214,8 @@ into the restore dialog. Windlass checks it is one of the backup's keys before i
 downloads or opens anything, then decrypts the whole archive into a temporary file in the
 backups folder and checks age's authentication of every byte before the project is
 touched; a changed archive is refused. The temporary file is deleted when the restore
-ends, however it ends, and one a crash leaves is deleted after 6 hours. The key is used
-for that restore only: it is not stored, logged or written to the audit log.
+ends, however it ends, and one a crash leaves is deleted when Windlass next starts. The
+key is used for that restore only: it is not stored, logged or written to the audit log.
 
 Each backup from v0.64 records the SHA-256 of its archive as written. A restore checks it
 before anything in the project changes, after any download from S3, and refuses an archive

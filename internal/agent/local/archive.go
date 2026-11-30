@@ -94,8 +94,10 @@ const leftoverAge = 6 * time.Hour
 // removeLeftovers deletes spool and archive temp files a crash left in the
 // backups dir; a spooled dump can run to gigabytes. It runs at startup and
 // before each spool, and spares recent files in case another process is
-// mid-backup on the same data dir.
-func (l *Local) removeLeftovers() {
+// mid-backup on the same data dir. At startup a decrypted archive goes
+// whatever its age: it is a plain copy of an encrypted backup, and a restore
+// does not outlive the process that ran it.
+func (l *Local) removeLeftovers(startup bool) {
 	dir := l.backupsDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -103,6 +105,10 @@ func (l *Local) removeLeftovers() {
 	}
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), ".windlass-") {
+			continue
+		}
+		if startup && strings.HasPrefix(e.Name(), decryptPrefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
 			continue
 		}
 		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > leftoverAge {
@@ -118,7 +124,7 @@ func (f fsLocal) SpoolFile(ctx context.Context, r io.Reader) (string, int64, err
 	if err := os.MkdirAll(backups, 0o700); err != nil {
 		return "", 0, err
 	}
-	f.l.removeLeftovers()
+	f.l.removeLeftovers(false)
 	out, err := os.CreateTemp(backups, spoolPrefix+"*")
 	if err != nil {
 		return "", 0, err

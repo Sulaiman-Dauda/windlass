@@ -102,8 +102,10 @@ func normaliseKeys(keys []string) ([]string, []age.Recipient, error) {
 		if strings.HasPrefix(k, "AGE-SECRET-KEY-") {
 			return nil, nil, keyCheckErr("that is a secret key; paste the public key (age1...) that age-keygen prints with it, and keep the secret key off the server")
 		}
+		// One key per entry: ParseRecipients skips # lines, so a comment
+		// would be stored with the key and break every backup after.
 		parsed, err := age.ParseRecipients(strings.NewReader(k))
-		if err != nil || len(parsed) != 1 {
+		if err != nil || len(parsed) != 1 || strings.ContainsAny(k, " \t\r\n#") {
 			return nil, nil, keyCheckErr("key %d is not an age public key (age1...)", i+1)
 		}
 		rs = append(rs, parsed[0])

@@ -134,14 +134,26 @@ func TestRemoveLeftoversSparesRecentFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.l.removeLeftovers()
-	var left []string
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		left = append(left, e.Name())
+	// A decrypted archive is plain text of an encrypted backup: before a
+	// spool it is spared like any recent file, at startup it always goes.
+	if err := os.WriteFile(filepath.Join(dir, decryptPrefix+"new"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Join(left, ",") != ".windlass-spool-new,app-20260101.tar.gz" {
-		t.Fatalf("left = %v", left)
+	left := func() string {
+		var names []string
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return strings.Join(names, ",")
+	}
+	f.l.removeLeftovers(false)
+	if got := left(); got != ".windlass-decrypt-new,.windlass-spool-new,app-20260101.tar.gz" {
+		t.Fatalf("left = %v", got)
+	}
+	f.l.removeLeftovers(true)
+	if got := left(); got != ".windlass-spool-new,app-20260101.tar.gz" {
+		t.Fatalf("left at startup = %v", got)
 	}
 }
 
