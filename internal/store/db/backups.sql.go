@@ -404,3 +404,37 @@ func (q *Queries) UpsertBackupSchedule(ctx context.Context, arg UpsertBackupSche
 	)
 	return err
 }
+
+const upsertBackupScheduleWithSkipVolumes = `-- name: UpsertBackupScheduleWithSkipVolumes :exec
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(project_id) DO UPDATE SET
+    interval = excluded.interval,
+    destination = excluded.destination,
+    retention_count = excluded.retention_count,
+    enabled = excluded.enabled,
+    skip_volumes = excluded.skip_volumes
+`
+
+type UpsertBackupScheduleWithSkipVolumesParams struct {
+	ProjectID      int64
+	Interval       string
+	Destination    string
+	RetentionCount int64
+	Enabled        int64
+	SkipVolumes    string
+}
+
+// One write, so a schedule and its volume opt-outs change together or not
+// at all.
+func (q *Queries) UpsertBackupScheduleWithSkipVolumes(ctx context.Context, arg UpsertBackupScheduleWithSkipVolumesParams) error {
+	_, err := q.db.ExecContext(ctx, upsertBackupScheduleWithSkipVolumes,
+		arg.ProjectID,
+		arg.Interval,
+		arg.Destination,
+		arg.RetentionCount,
+		arg.Enabled,
+		arg.SkipVolumes,
+	)
+	return err
+}

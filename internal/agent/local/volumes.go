@@ -336,23 +336,11 @@ func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) err
 	var need int64
 	for _, v := range vols {
 		need += v.Size
-		list, err := cli.ContainerList(ctx, client.ContainerListOptions{
-			All: true, Filters: make(client.Filters).Add("volume", v.Name),
-		})
-		if err != nil {
-			return fmt.Errorf("list the containers using volume %s: %w", v.Name, err)
+		if err := volumeUsers(ctx, cli, v.Name); err != nil {
+			return fmt.Errorf("stopped before changing anything: %w", err)
 		}
-		for _, c := range list.Items {
-			switch c.State {
-			case "exited", "created", "dead":
-				continue
-			}
-			name := c.ID
-			if len(c.Names) > 0 {
-				name = strings.TrimPrefix(c.Names[0], "/")
-			}
-			return fmt.Errorf("stopped before changing anything: container %s (%s) uses volume %s; stop the services that use it, then restore again",
-				name, c.State, v.Name)
+		if err := l.checkLeftover(ctx, cli, v.Name); err != nil {
+			return fmt.Errorf("stopped before changing anything: %w", err)
 		}
 	}
 	free, err := dockerLocal{l}.FreeSpace(ctx)
@@ -361,6 +349,52 @@ func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) err
 	}
 	if uint64(need) > free { // #nosec G115 -- need is a sum of non-negative sizes
 		return fmt.Errorf("stopped before changing anything: the volumes need %s and Docker's disk has %s free", humanBytes(uint64(need)), humanBytes(free)) // #nosec G115
+	}
+	return nil
+}
+
+// volumeUsers refuses a volume that a container which is not stopped
+// mounts, in any project.
+func volumeUsers(ctx context.Context, cli *client.Client, name string) error {
+	list, err := cli.ContainerList(ctx, client.ContainerListOptions{
+		All: true, Filters: make(client.Filters).Add("volume", name),
+	})
+	if err != nil {
+		return fmt.Errorf("list the containers using volume %s: %w", name, err)
+	}
+	for _, c := range list.Items {
+		switch c.State {
+		case "exited", "created", "dead":
+			continue
+		}
+		id := c.ID
+		if len(c.Names) > 0 {
+			id = strings.TrimPrefix(c.Names[0], "/")
+		}
+		return fmt.Errorf("container %s (%s) uses volume %s; stop the services that use it, then restore again",
+			id, c.State, name)
+	}
+	return nil
+}
+
+// checkLeftover refuses a volume that still holds the old contents of a
+// restore that did not finish: they may be the only copy of that data, and
+// a new restore would delete them. A volume Docker does not have passes,
+// and is not created by the check.
+func (l *Local) checkLeftover(ctx context.Context, cli *client.Client, name string) error {
+	if _, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); cerrdefs.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	err := l.volumeRun(ctx, name, "sh", "-c", volumeLeftover)
+	var code exitStatus
+	if errors.As(err, &code) && code == 4 {
+		return fmt.Errorf("volume %s holds a %s* directory left by a restore that did not finish, which may be the only copy of its data from before that restore; move or delete it, then restore again",
+			name, volumeHoldPrefix)
+	}
+	if err != nil {
+		return fmt.Errorf("look for a leftover restore in volume %s: %w", name, err)
 	}
 	return nil
 }
@@ -387,21 +421,36 @@ type putVolume struct {
 	// hold names the directory inside the volume that keeps its old
 	// contents until the restore is in place.
 	hold string
+	// copying is set once the copy in begins, so undo may delete what is
+	// outside hold.
+	copying bool
 }
 
 // The scripts below run in a helper over the volume, with the hold name as
 // $1. aside moves the volume's contents into $1 and records its top
-// directory's owner and mode in $1.root; back undoes that; drop deletes them.
+// directory's owner and mode in $1.root. back undoes a restore whose copy
+// had begun: it deletes what the copy wrote and moves the old contents
+// back. unaside undoes an aside that stopped part way, before any copy, so
+// it deletes nothing: what was not moved is still the old contents. drop
+// deletes the old contents once the restore is in place.
 const (
 	volumeEach = `for f in * .[!.]* ..?*; do { [ -e "$f" ] || [ -L "$f" ]; } || continue; ` +
 		`case "$f" in "$1"|"$1.root") continue;; esac; `
-	volumeAside = `set -e; cd ` + helperMount + `; if [ -e "$1" ] || [ -e "$1.root" ]; then exit 3; fi; ` +
-		`stat -c '%u %g %a' . > "$1.root"; mkdir "$1"; ` + volumeEach + `mv -- "$f" "$1/"; done`
+	volumeReturn = `for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do { [ -e "$f" ] || [ -L "$f" ]; } || continue; mv -- "$f" .; done; rmdir "$1"; `
+	volumeAside  = `set -e; cd ` + helperMount + `; if [ -e "$1" ] || [ -e "$1.root" ]; then exit 3; fi; ` +
+		`mkdir "$1"; stat -c '%u %g %a' . > "$1.root"; ` + volumeEach + `mv -- "$f" "$1/"; done`
 	volumeBack = `set -e; cd ` + helperMount + `; [ -d "$1" ] || exit 3; ` + volumeEach + `rm -rf -- "$f"; done; ` +
-		`for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do { [ -e "$f" ] || [ -L "$f" ]; } || continue; mv -- "$f" .; done; ` +
-		`rmdir "$1"; read u g m < "$1.root"; chown "$u:$g" .; chmod "$m" .; rm -f "$1.root"`
-	volumeDrop = `cd ` + helperMount + ` && rm -rf -- "$1" "$1.root"`
+		volumeReturn + `read u g m < "$1.root"; chown "$u:$g" .; chmod "$m" .; rm -f "$1.root"`
+	volumeUnaside = `set -e; cd ` + helperMount + `; if [ -d "$1" ]; then ` + volumeReturn + `fi; rm -f "$1.root"`
+	volumeDrop    = `cd ` + helperMount + ` && rm -rf -- "$1" "$1.root"`
+	// volumeLeftover exits 4 when the volume holds the old contents of a
+	// restore that did not finish.
+	volumeLeftover = `cd ` + helperMount + ` || exit 1; for f in .windlass-replaced-*; do [ -e "$f" ] && exit 4; done; exit 0`
 )
+
+// volumeHoldPrefix starts the name of the directory a restore keeps a
+// volume's old contents in.
+const volumeHoldPrefix = ".windlass-replaced-"
 
 // putVolumes puts each volume of vols back from the volume tar at src. On a
 // failure every volume it changed is undone, and the error says if one could
@@ -442,12 +491,20 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 	case err != nil:
 		return nil, err
 	default:
+		// A deploy may have started a service since the restore checked.
+		if err := volumeUsers(ctx, cli, v.Name); err != nil {
+			return nil, err
+		}
 		token := make([]byte, 6)
 		if _, err := rand.Read(token); err != nil {
 			return nil, err
 		}
-		hold := ".windlass-replaced-" + hex.EncodeToString(token)
+		hold := volumeHoldPrefix + hex.EncodeToString(token)
 		if err := l.volumeRun(ctx, v.Name, "sh", "-c", volumeAside, "sh", hold); err != nil {
+			var code exitStatus
+			if errors.As(err, &code) && code == 3 {
+				return nil, fmt.Errorf("move its contents aside: %s is already there", hold)
+			}
 			// The script stops at its first failure, so some contents may
 			// be in hold already; undo moves them back.
 			p.hold = hold
@@ -467,6 +524,7 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 	defer in.Close()
 	pr, pw := io.Pipe()
 	var sent volumeCount
+	p.copying = true
 	go func() { pw.CloseWithError(volumeEntries(in, pw, v.Key, p.hold, &sent)) }()
 	_, err = h.cli.CopyToContainer(ctx, h.id, client.CopyToContainerOptions{
 		DestinationPath: "/", Content: pr, CopyUIDGID: false,
@@ -614,8 +672,10 @@ func (l *Local) undoVolumes(ctx context.Context, done []putVolume, cause error) 
 			if cli, err = l.docker(); err == nil {
 				_, err = cli.VolumeRemove(ctx, p.v.Name, client.VolumeRemoveOptions{})
 			}
-		case p.hold != "":
+		case p.hold != "" && p.copying:
 			err = l.volumeRun(ctx, p.v.Name, "sh", "-c", volumeBack, "sh", p.hold)
+		case p.hold != "":
+			err = l.volumeRun(ctx, p.v.Name, "sh", "-c", volumeUnaside, "sh", p.hold)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("volume %s may be part restored; its old contents are in %s inside it: %w",

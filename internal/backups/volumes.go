@@ -282,17 +282,26 @@ func (s *Service) SetSkipVolumes(ctx context.Context, projectName string, keys [
 	if err != nil {
 		return err
 	}
-	if err := CheckSkipVolumes(keys); err != nil {
+	raw, err := encodeSkipVolumes(keys)
+	if err != nil {
 		return err
 	}
-	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
-	raw := ""
-	if len(keys) > 0 {
-		data, err := json.Marshal(keys)
-		if err != nil {
-			return err
-		}
-		raw = string(data)
-	}
 	return s.q.SetBackupScheduleSkipVolumes(ctx, db.SetBackupScheduleSkipVolumesParams{ProjectID: p.ID, SkipVolumes: raw})
+}
+
+// encodeSkipVolumes checks volume keys and gives the skip_volumes column
+// value: a sorted JSON array without repeats, or empty.
+func encodeSkipVolumes(keys []string) (string, error) {
+	if err := CheckSkipVolumes(keys); err != nil {
+		return "", err
+	}
+	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
+	if len(keys) == 0 {
+		return "", nil
+	}
+	data, err := json.Marshal(keys)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }

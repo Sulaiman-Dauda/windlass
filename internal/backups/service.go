@@ -556,7 +556,9 @@ var intervalDurations = map[string]time.Duration{
 	"weekly": 7 * 24 * time.Hour,
 }
 
-func (s *Service) SetSchedule(ctx context.Context, projectName, interval, destination string, retention int64, enabled bool) error {
+// SetSchedule sets the project's schedule and, when skip is not nil, the
+// volume keys its backups leave out, in one write.
+func (s *Service) SetSchedule(ctx context.Context, projectName, interval, destination string, retention int64, enabled bool, skip *[]string) error {
 	p, err := s.projects.Get(ctx, projectName)
 	if err != nil {
 		return err
@@ -574,9 +576,19 @@ func (s *Service) SetSchedule(ctx context.Context, projectName, interval, destin
 	if enabled {
 		en = 1
 	}
-	return s.q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{
+	if skip == nil {
+		return s.q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{
+			ProjectID: p.ID, Interval: interval, Destination: destination,
+			RetentionCount: retention, Enabled: en,
+		})
+	}
+	raw, err := encodeSkipVolumes(*skip)
+	if err != nil {
+		return err
+	}
+	return s.q.UpsertBackupScheduleWithSkipVolumes(ctx, db.UpsertBackupScheduleWithSkipVolumesParams{
 		ProjectID: p.ID, Interval: interval, Destination: destination,
-		RetentionCount: retention, Enabled: en,
+		RetentionCount: retention, Enabled: en, SkipVolumes: raw,
 	})
 }
 
@@ -639,14 +651,49 @@ func (s *Service) tick(ctx context.Context) {
 			s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
 			continue
 		}
-		// Prune counts only finished backups, so a failed run deletes
-		// nothing good; it still runs, as a full disk is a common cause.
+		// Prune counts only finished backups, and keeps the last whole copy
+		// of a volume that keeps failing, so a failed run deletes nothing
+		// good; it still runs, as a full disk is a common cause.
 		s.prune(ctx, sched.ProjectID, sched.Destination, sched.RetentionCount)
 	}
 }
 
 // prune keeps the newest N completed backups for one destination. Data is
 // deleted before its record so a transient storage failure remains retryable.
+// pruneable is the rows, newest first, that retention deletes: all but the
+// newest keep, except that a volume every kept backup failed to copy keeps
+// its newest whole copy. A volume that fails on every run would otherwise
+// leave no copy once its last good backup aged out.
+func pruneable(rows []db.Backup, keep int64) []db.Backup {
+	if int64(len(rows)) <= keep {
+		return nil
+	}
+	failed, whole := map[string]bool{}, map[string]bool{}
+	for _, r := range rows[:keep] {
+		for _, v := range DecodeVolumes(r.Volumes) {
+			switch v.Status {
+			case agent.VolumeFailed:
+				failed[v.Key] = true
+			case agent.VolumeIncluded:
+				whole[v.Key] = true
+			}
+		}
+	}
+	var out []db.Backup
+	for _, r := range rows[keep:] {
+		held := false
+		for _, v := range DecodeVolumes(r.Volumes) {
+			if v.Status == agent.VolumeIncluded && failed[v.Key] && !whole[v.Key] {
+				whole[v.Key], held = true, true
+			}
+		}
+		if !held {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (s *Service) prune(ctx context.Context, projectID int64, destination string, keep int64) {
 	rows, err := s.q.ListBackupsForPrune(ctx, db.ListBackupsForPruneParams{
 		ProjectID: projectID, Destination: destination,
@@ -663,7 +710,7 @@ func (s *Service) prune(ctx context.Context, projectID int64, destination string
 		}
 		remote = newS3(cfg)
 	}
-	for _, old := range rows[keep:] {
+	for _, old := range pruneable(rows, keep) {
 		if remote != nil {
 			if err := remote.DeleteObject(ctx, old.Path); err != nil {
 				s.logger.Warn("prune S3 object", "path", old.Path, "error", err)

@@ -37,6 +37,18 @@ ON CONFLICT(project_id) DO UPDATE SET
     retention_count = excluded.retention_count,
     enabled = excluded.enabled;
 
+-- name: UpsertBackupScheduleWithSkipVolumes :exec
+-- One write, so a schedule and its volume opt-outs change together or not
+-- at all.
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(project_id) DO UPDATE SET
+    interval = excluded.interval,
+    destination = excluded.destination,
+    retention_count = excluded.retention_count,
+    enabled = excluded.enabled,
+    skip_volumes = excluded.skip_volumes;
+
 -- name: SetBackupScheduleSkipVolumes :exec
 -- The schedule row is made with the defaults when there is none, so a
 -- project can leave volumes out before it has a schedule.

@@ -91,9 +91,11 @@ until you give it one. Staging projects and anonymous volumes are left out.
 ## Scheduling
 
 Set an interval of hourly, daily or weekly, a destination, and how many to retain. After
-each scheduled backup succeeds, Windlass keeps the newest completed backups for that
-destination up to the retention count and deletes the rest. Backups taken with **Back up
-now** count towards that number and can be pruned with them.
+each scheduled backup, whether it succeeded or not, Windlass keeps the newest completed
+backups for that destination up to the retention count and deletes the rest. Backups taken
+with **Back up now** count towards that number and can be pruned with them. One exception:
+when every backup kept failed to copy a volume whole, the newest older backup that has it
+whole is kept as well, so a volume that fails on every run still has one copy.
 
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
 they are secrets at rest wherever they land.
@@ -160,7 +162,10 @@ anything while any container mounts it and is not stopped, in this project or an
 names the container. It also refuses when Docker's disk has no room for the volume's copy,
 since the old contents stay inside the volume, in a `.windlass-replaced-` directory, until
 the restore is done. If any step fails, each volume gets its old contents back, and a volume
-the restore created is removed. As with project files, setuid and setgid bits are dropped.
+the restore created is removed. A `.windlass-replaced-` directory still in a volume means a
+restore stopped before it finished (the server went down, say), and it may be the only copy
+of the data from before that restore. The restore refuses such a volume until you move the
+directory out or delete it. As with project files, setuid and setgid bits are dropped.
 Deploy afterwards to start the services again.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,

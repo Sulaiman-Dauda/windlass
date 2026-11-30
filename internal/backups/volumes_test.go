@@ -3,11 +3,13 @@ package backups
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/agent/fake"
+	"github.com/windlass-dev/windlass/internal/store/db"
 )
 
 // volumeProject gives shop a web service with an uploads volume, a cache
@@ -246,5 +248,42 @@ func TestMergeVolumes(t *testing.T) {
 	}
 	if encodeVolumes([]agent.VolumeResult{{Key: "x"}}) != "" {
 		t.Fatal("an unsettled volume was stored")
+	}
+}
+
+// Retention keeps the newest whole copy of a volume every kept backup
+// failed to copy, and deletes the rest as before.
+func TestPruneableKeepsLastWholeVolume(t *testing.T) {
+	row := func(id int64, vols ...agent.VolumeResult) db.Backup {
+		return db.Backup{ID: id, Volumes: encodeVolumes(vols)}
+	}
+	ok := agent.VolumeResult{Key: "uploads", Status: agent.VolumeIncluded}
+	bad := agent.VolumeResult{Key: "uploads", Status: agent.VolumeFailed, Reason: "changed"}
+	ids := func(rows []db.Backup) []int64 {
+		var out []int64
+		for _, r := range rows {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		rows []db.Backup
+		keep int64
+		want []int64
+	}{
+		{"all whole", []db.Backup{row(5, ok), row(4, ok), row(3, ok)}, 1, []int64{4, 3}},
+		{"kept ones failed", []db.Backup{row(5, bad), row(4, bad), row(3, ok), row(2, ok)}, 2, []int64{2}},
+		{"one kept whole", []db.Backup{row(5, bad), row(4, ok), row(3, ok)}, 2, []int64{3}},
+		{"no whole copy left", []db.Backup{row(5, bad), row(4, bad), row(3, bad)}, 1, []int64{4, 3}},
+		{"no volumes", []db.Backup{row(5), row(4), row(3)}, 1, []int64{4, 3}},
+		{"under the count", []db.Backup{row(5, bad)}, 2, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ids(pruneable(c.rows, c.keep)); !slices.Equal(got, c.want) {
+				t.Fatalf("pruned %v, want %v", got, c.want)
+			}
+		})
 	}
 }

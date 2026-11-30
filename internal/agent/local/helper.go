@@ -255,15 +255,33 @@ func (h *fileHelper) run(ctx context.Context) error {
 	if _, err := h.cli.ContainerStart(ctx, h.id, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("%w: start: %w", errNoHelper, err)
 	}
-	select {
-	case res := <-wait.Result:
-		if res.StatusCode != 0 {
-			return fmt.Errorf("%s through Docker: %w", h.cmd[0], exitStatus(res.StatusCode))
+	// Podman's wait can miss an exit that comes before it is listening, so
+	// the container's state is read too.
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case res := <-wait.Result:
+			return h.exited(res.StatusCode)
+		case err := <-wait.Error:
+			return fmt.Errorf("%s through Docker: %w", h.cmd[0], err)
+		case <-tick.C:
+			res, err := h.cli.ContainerInspect(ctx, h.id, client.ContainerInspectOptions{})
+			if err != nil {
+				continue
+			}
+			if st := res.Container.State; st != nil && (st.Status == container.StateExited || st.Status == container.StateDead) {
+				return h.exited(int64(st.ExitCode))
+			}
 		}
-		return nil
-	case err := <-wait.Error:
-		return fmt.Errorf("%s through Docker: %w", h.cmd[0], err)
 	}
+}
+
+func (h *fileHelper) exited(code int64) error {
+	if code != 0 {
+		return fmt.Errorf("%s through Docker: %w", h.cmd[0], exitStatus(code))
+	}
+	return nil
 }
 
 // exitStatus is a helper command's non-zero exit status.

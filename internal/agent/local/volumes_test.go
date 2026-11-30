@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -500,5 +501,94 @@ func TestVolumeScripts(t *testing.T) {
 	entries, _ = os.ReadDir(dir)
 	if len(entries) != 1 || entries[0].Name() != "new" {
 		t.Fatalf("after drop the volume holds %v", entries)
+	}
+}
+
+// An aside that stopped part way leaves some old contents in the hold and
+// the rest in place. unaside must put them together and delete nothing;
+// back, which assumes a copy began, would delete what was never moved.
+func TestVolumeUnaside(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	hold := ".windlass-replaced-t"
+	partAside := func(t *testing.T) string {
+		dir := t.TempDir()
+		for _, name := range []string{"a", "b", ".c"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Mkdir(filepath.Join(dir, hold), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, hold+".root"), []byte("0 0 755\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, "a"), filepath.Join(dir, hold, "a")); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	run := func(dir, script string) error {
+		return exec.Command("sh", "-c", strings.ReplaceAll(script, helperMount, dir), "sh", hold).Run()
+	}
+	names := func(dir string) []string {
+		entries, _ := os.ReadDir(dir)
+		var out []string
+		for _, e := range entries {
+			out = append(out, e.Name())
+		}
+		return out
+	}
+
+	dir := partAside(t)
+	if err := run(dir, volumeUnaside); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(dir); !slices.Equal(got, []string{".c", "a", "b"}) {
+		t.Fatalf("after unaside the volume holds %v", got)
+	}
+
+	// The harness sees the defect: back on the same state loses b and .c.
+	dir = partAside(t)
+	_ = run(dir, volumeBack)
+	if got := names(dir); slices.Contains(got, "b") {
+		t.Fatalf("back kept b (%v); this test no longer shows why unaside exists", got)
+	}
+
+	// An aside whose hold was never made: unaside passes and keeps all.
+	dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(dir, volumeUnaside); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(dir); !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("unaside without a hold left %v", got)
+	}
+}
+
+func TestVolumeLeftover(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	run := func() error {
+		return exec.Command("sh", "-c", strings.ReplaceAll(volumeLeftover, helperMount, dir)).Run()
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatalf("a clean volume: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, volumeHoldPrefix+"abc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var ee *exec.ExitError
+	if err := run(); !errors.As(err, &ee) || ee.ExitCode() != 4 {
+		t.Fatalf("a volume with a leftover hold: %v, want exit 4", err)
 	}
 }

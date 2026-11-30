@@ -191,10 +191,7 @@ func (a *API) handleSetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := chi.URLParam(r, "name")
-	err := a.Backups.SetSchedule(r.Context(), name, req.Interval, req.Destination, req.RetentionCount, req.Enabled)
-	if err == nil && req.SkipVolumes != nil {
-		err = a.Backups.SetSkipVolumes(r.Context(), name, *req.SkipVolumes)
-	}
+	err := a.Backups.SetSchedule(r.Context(), name, req.Interval, req.Destination, req.RetentionCount, req.Enabled, req.SkipVolumes)
 	if errors.Is(err, projects.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "project not found")
 		return
