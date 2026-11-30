@@ -126,6 +126,13 @@ type ComposeAgent interface {
 	// label, so a container whose label differs runs a configuration the
 	// files no longer describe.
 	ConfigHashes(ctx context.Context, project string, extraFiles []string) (map[string]string, error)
+	// UnmatchedHashes lists the services whose ConfigHashes value cannot
+	// match their container's label on the installed Compose. From v2.22.0
+	// until v5.5.0, `config --hash` leaves env_file out while `up` hashes the
+	// service with it merged (docker/compose#14001), so every service with an
+	// env_file reads as changed. On other versions, or a Compose too old to
+	// list env files (before v2.35.0), it returns none.
+	UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error)
 	// Create runs `compose create`, which makes the project's network,
 	// volumes and containers without starting anything. A staging seed uses
 	// it so the volumes exist, labelled as Compose's own, before data is
@@ -275,6 +282,16 @@ type DockerAgent interface {
 	// ownership and modes, in a short-lived helper container with no
 	// network that mounts from read-only. Both volumes must exist.
 	CopyVolume(ctx context.Context, from, to string, out LogSink) error
+	// StartScratch starts a throwaway copy of the container from: the same
+	// image, environment, entrypoint, command and user, with no network, no
+	// mounts but the image's own anonymous volumes, and memoryBytes of
+	// memory. It never changes from. The caller removes the copy with
+	// RemoveScratch; copies a crash left behind for over six hours are
+	// removed by the next StartScratch.
+	StartScratch(ctx context.Context, from string, memoryBytes int64) (string, error)
+	// RemoveScratch force-removes a container StartScratch made, with its
+	// anonymous volumes. It refuses any other container.
+	RemoveScratch(ctx context.Context, id string) error
 	// VolumeSizes reports the size in bytes of each volume Docker knows,
 	// keyed by volume name. A size Docker cannot tell is left out.
 	VolumeSizes(ctx context.Context) (map[string]int64, error)
@@ -503,17 +520,45 @@ type FSAgent interface {
 	EnsureProject(ctx context.Context, project string) (string, error)
 	RemoveProject(ctx context.Context, project string) error
 	// ArchiveProject writes a tar.gz of the project directory into the
-	// node's backups dir and returns its absolute path and size. Extra files
-	// are injected into the archive without modifying the live project:
-	// extraFiles maps an archive path to a file SpoolFile wrote, which the
-	// archive copies from disk so a large dump never sits in memory.
-	ArchiveProject(ctx context.Context, project string, extraFiles map[string]string) (ArchiveInfo, error)
+	// node's backups dir and returns its absolute path and size. Files the
+	// node's user cannot read, such as a database directory a container
+	// owns, are copied through Docker with their owners and modes kept, and
+	// named in ArchiveInfo.Owned; where Docker cannot do that they are left
+	// out and named in ArchiveInfo.Skipped. The named volumes in
+	// req.Volumes are copied through Docker into the archive under
+	// VolumesArchiveDir, one directory per volume key. With req.Recipients
+	// the tar.gz is encrypted with age as it is written, so no plaintext
+	// archive reaches the disk, and the name ends .tar.gz.age.
+	ArchiveProject(ctx context.Context, project string, req ArchiveReq) (ArchiveInfo, error)
+	// DecryptArchive decrypts an age archive in the backups dir with
+	// identity, an age secret key, into a new private file there and
+	// returns its path; the caller removes it with RemoveArchive. The whole
+	// file is decrypted, so every chunk's authentication is checked, before
+	// it returns, and on any error nothing is left behind. ErrWrongKey and
+	// ErrNotAKey say the identity was the problem. The identity is never
+	// stored or put in an error.
+	DecryptArchive(ctx context.Context, archivePath, identity string) (string, error)
 	// SpoolFile copies r into a new private file in the backups dir and
 	// returns its path and size. The caller removes it with RemoveArchive.
 	SpoolFile(ctx context.Context, r io.Reader) (path string, size int64, err error)
 	// RestoreProject replaces the project directory contents with the
-	// archive's (which must have been produced by ArchiveProject).
-	RestoreProject(ctx context.Context, project, archivePath string) error
+	// archive's (which must have been produced by ArchiveProject). Paths
+	// the archive copied through Docker go back with their owners; paths it
+	// skipped are kept from the project as it is. An error matching
+	// ErrRestoreLeftover means the restore is in place but the old files
+	// could not all be removed.
+	//
+	// volumes are the keys of the archived volumes to put back as well;
+	// none are touched unless named. Each must have been copied whole, and
+	// no running container may mount it. A volume's old contents are kept
+	// until the project directory is in place, so a failure leaves both as
+	// they were.
+	RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error
+	// OpenArchive opens a file inside the backups dir, an archive or a
+	// spool, for reading.
+	OpenArchive(ctx context.Context, archivePath string) (io.ReadCloser, error)
+	// ArchiveSHA256 returns the hex SHA-256 of a file inside the backups dir.
+	ArchiveSHA256(ctx context.Context, archivePath string) (string, error)
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
 	BackupsDir(ctx context.Context) (string, error)
@@ -535,10 +580,100 @@ type FSAgent interface {
 // backup's database dump into. ArchiveProject never archives it.
 const BackupStagingDir = ".windlass/backup"
 
+// VolumesArchiveDir is the archive directory that holds a backup's named
+// volumes, one directory per compose volume key. The project walk never
+// archives a project directory of that name, and a restore never writes it
+// into the project.
+const VolumesArchiveDir = ".windlass/volumes"
+
+// ErrRestoreLeftover is a restore that put the archive in place but could
+// not remove every file it replaced, such as one a container owns. The
+// error names the hidden directory those files were moved to.
+var ErrRestoreLeftover = errors.New("restored, but the replaced files could not all be removed")
+
+// ErrWrongKey is an age secret key that does not open the archive.
+var ErrWrongKey = errors.New("this key does not open the backup")
+
+// ErrNotAKey is text that is not an age secret key.
+var ErrNotAKey = errors.New("that is not an age secret key (AGE-SECRET-KEY-1...)")
+
+// ArchiveReq is what ArchiveProject adds to and leaves out of the project
+// directory.
+type ArchiveReq struct {
+	// ExtraFiles are injected into the archive without modifying the live
+	// project: each maps an archive path to a file SpoolFile wrote, which
+	// the archive copies from disk so a large dump never sits in memory.
+	ExtraFiles map[string]string
+	// Skip maps project-relative slash paths to leave out to the reason,
+	// such as a database's files when its dump is in the archive. Copying a
+	// running database's files is not a backup of it.
+	Skip map[string]string
+	// Volumes are the named volumes to copy into the archive.
+	Volumes []ArchiveVolume
+	// Recipients are the age public keys to encrypt the archive to; any
+	// one of their secret keys opens it. None leaves the archive plain.
+	Recipients []string
+}
+
+// ArchiveVolume is a named volume to back up: its compose key, which names
+// its directory in the archive, and its Docker name.
+type ArchiveVolume struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+// VolumeResult is what a backup did with one of the project's named volumes.
+type VolumeResult struct {
+	Key  string `json:"key"`
+	Name string `json:"name,omitempty"`
+	// Status is VolumeIncluded, VolumeSkipped or VolumeFailed.
+	Status string `json:"status"`
+	// Reason says why a volume was skipped or failed.
+	Reason string `json:"reason,omitempty"`
+	// Note qualifies an included volume, such as one a container wrote to
+	// while it was copied.
+	Note string `json:"note,omitempty"`
+	// Size is the bytes of file data copied.
+	Size int64 `json:"size,omitempty"`
+}
+
+// Values of VolumeResult.Status.
+const (
+	VolumeIncluded = "included"
+	VolumeSkipped  = "skipped"
+	VolumeFailed   = "failed"
+)
+
 type ArchiveInfo struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
+	// SHA256 is the hex SHA-256 of the archive file as written.
+	SHA256 string `json:"sha256"`
+	// Owned are the project-relative paths copied through Docker because
+	// the node's user could not read them.
+	Owned []string `json:"owned,omitempty"`
+	// Skipped are the paths left out, each with why.
+	Skipped []SkippedPath `json:"skipped,omitempty"`
+	// Volumes says what happened to each volume ArchiveReq named: included,
+	// skipped when Docker has no such volume, or failed part way, in which
+	// case the archive's copy of it is never restored.
+	Volumes []VolumeResult `json:"volumes,omitempty"`
 }
+
+// SkippedPath is a project path a backup left out.
+type SkippedPath struct {
+	Path string `json:"path"`
+	// Kind is SkipRequested for a path the caller asked to leave out, or
+	// SkipUnreadable for one no one could copy.
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+}
+
+// Values of SkippedPath.Kind.
+const (
+	SkipRequested  = "requested"
+	SkipUnreadable = "unreadable"
+)
 
 type FileInfo struct {
 	Name    string    `json:"name"`

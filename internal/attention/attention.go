@@ -13,8 +13,10 @@ package attention
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
 )
@@ -31,10 +34,17 @@ const (
 	KindDeployFailed = "deploy_failed"
 	KindDisk         = "disk"
 	KindNoBackup     = "no_backup"
-	KindProxy        = "proxy"
-	KindUpdate       = "update"
-	KindCaddyResume  = "caddy_resume"
-	KindBinaryOwner  = "binary_owner"
+	KindBackupFailed = "backup_failed"
+	// KindBackupUnverified: the latest check of a project's database dump
+	// failed, or could not run.
+	KindBackupUnverified = "backup_unverified"
+	// KindBackupKeyChanged: a finished backup was encrypted to other keys
+	// than the one before it, so whoever changed them is seen.
+	KindBackupKeyChanged = "backup_key_changed"
+	KindProxy            = "proxy"
+	KindUpdate           = "update"
+	KindCaddyResume      = "caddy_resume"
+	KindBinaryOwner      = "binary_owner"
 )
 
 // Tones, most urgent first. The list is sorted by them.
@@ -65,6 +75,9 @@ type Item struct {
 	Action  string `json:"action,omitempty"`
 	// Command is a shell command that fixes the item, run on the server.
 	Command string `json:"command,omitempty"`
+	// Group holds the per-project rows a grouped item stands for, each with
+	// its own project, detail and link. Only Group sets it.
+	Group []Item `json:"group,omitempty"`
 }
 
 // List is the result of one check.
@@ -168,6 +181,27 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	for _, f := range failed {
 		list.Items = append(list.Items, deployItem(f))
 	}
+	backupProblems, err := s.q.ListLatestBackupProblems(ctx)
+	if err != nil {
+		return List{}, fmt.Errorf("list failed backups: %w", err)
+	}
+	for _, b := range backupProblems {
+		list.Items = append(list.Items, backupFailedItem(b))
+	}
+	verifyProblems, err := s.q.ListLatestVerifyProblems(ctx)
+	if err != nil {
+		return List{}, fmt.Errorf("list unverified backups: %w", err)
+	}
+	for _, b := range verifyProblems {
+		list.Items = append(list.Items, backupUnverifiedItem(b))
+	}
+	// One unreadable record must not take the whole list, and every alert
+	// with it.
+	if it, ok, err := BackupKeyChanged(ctx, s.q, list.CheckedAt); err != nil {
+		s.logger.Warn("attention: read the backup keys used", "error", err)
+	} else if ok {
+		list.Items = append(list.Items, it)
+	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
 		return List{}, fmt.Errorf("list projects: %w", err)
@@ -217,6 +251,51 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	return list, nil
 }
 
+// groupedKinds are the per-project info rows Group folds together, with
+// the title for n of them.
+var groupedKinds = map[string]func(n int) string{
+	KindNoBackup: func(n int) string { return fmt.Sprintf("%d projects have volumes and no backup schedule", n) },
+	KindDrift:    func(n int) string { return fmt.Sprintf("%d projects differ from their files", n) },
+}
+
+// groupedDetail is the detail of a grouped row, the part of each member's
+// detail that is the same for every project.
+var groupedDetail = map[string]string{
+	KindNoBackup: "A scheduled backup keeps the project files and a dump of each database it finds.",
+	KindDrift:    "A deploy brings each project's containers in line with its files.",
+}
+
+// Group folds two or more no backup rows into one, and the same for drift,
+// in the place of the first, so a server with many projects gets a short
+// list. The rows it replaces are kept in the new row's Group. It does not
+// change the list it is given. Alerts read the list before grouping, since
+// they track each project on its own.
+func Group(items []Item) []Item {
+	count := map[string]int{}
+	for _, it := range items {
+		if groupedKinds[it.Kind] != nil {
+			count[it.Kind]++
+		}
+	}
+	out := make([]Item, 0, len(items))
+	at := map[string]int{}
+	for _, it := range items {
+		if count[it.Kind] < 2 {
+			out = append(out, it)
+			continue
+		}
+		i, ok := at[it.Kind]
+		if !ok {
+			at[it.Kind] = len(out)
+			out = append(out, Item{Kind: it.Kind, Tone: it.Tone, Title: groupedKinds[it.Kind](count[it.Kind]),
+				Detail: groupedDetail[it.Kind]})
+			i = len(out) - 1
+		}
+		out[i].Group = append(out[i].Group, it)
+	}
+	return out
+}
+
 // stepWords turns a deploy step into the words after "failed".
 var stepWords = map[string]string{
 	"preparing": "while preparing",
@@ -225,6 +304,120 @@ var stepWords = map[string]string{
 	"building":  "while building",
 	"applying":  "while starting services",
 	"verifying": "health checks",
+}
+
+// failedVolumes returns the volumes a backup's volumes column records as
+// failed.
+func failedVolumes(raw string) []agent.VolumeResult {
+	var vols []agent.VolumeResult
+	if raw == "" || json.Unmarshal([]byte(raw), &vols) != nil {
+		return nil
+	}
+	return slices.DeleteFunc(vols, func(v agent.VolumeResult) bool { return v.Status != agent.VolumeFailed })
+}
+
+// backupFailedItem says a project's latest backup failed, or finished
+// without the database dump or a volume it should hold. The others matter
+// as much: the row says "done" while the data somebody would restore is
+// missing.
+func backupFailedItem(b db.ListLatestBackupProblemsRow) Item {
+	what := "manual"
+	if b.Kind == "scheduled" {
+		what = "scheduled"
+	}
+	title := fmt.Sprintf("%s: the latest %s backup failed", b.ProjectName, what)
+	reason := firstLine(b.Error.String)
+	switch failed := failedVolumes(b.Volumes); {
+	case b.Status != "done":
+	case b.DbDump.String == "failed":
+		title = fmt.Sprintf("%s: the latest %s backup has no database dump", b.ProjectName, what)
+		reason = firstLine(b.DbDumpError.String)
+	case len(failed) == 1 && failed[0].Key != "":
+		title = fmt.Sprintf("%s: the latest %s backup could not copy volume %s", b.ProjectName, what, failed[0].Key)
+		reason = firstLine(failed[0].Reason)
+	case len(failed) > 0:
+		title = fmt.Sprintf("%s: the latest %s backup could not copy every volume", b.ProjectName, what)
+		reason = firstLine(failed[0].Reason)
+	}
+	detail := "The backups tab has the details."
+	if reason != "" {
+		detail = strings.TrimRight(reason, ".") + "."
+	}
+	return Item{Kind: KindBackupFailed, Tone: ToneError, Project: b.ProjectName, Title: title,
+		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// backupUnverifiedItem says the latest check of a project's database dump
+// found it would not restore, or could not run. The backup itself is kept.
+func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
+	title := fmt.Sprintf("%s: the latest database dump did not pass its restore check", b.ProjectName)
+	tone := ToneError
+	if b.VerifyStatus == "not_run" {
+		title = fmt.Sprintf("%s: the database dump's restore check could not run", b.ProjectName)
+		tone = ToneWarn
+	}
+	detail := "The backups tab has the details."
+	if reason := firstLine(b.VerifyDetail); reason != "" {
+		detail = strings.TrimRight(reason, ".") + "."
+	}
+	return Item{Kind: KindBackupUnverified, Tone: tone, Project: b.ProjectName, Title: title,
+		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// BackupKeyChanged is the backup key change row, when there is one. Alerts
+// reads it alone when the change happens, rather than the whole list.
+func BackupKeyChanged(ctx context.Context, q *db.Queries, now time.Time) (Item, bool, error) {
+	used, _, err := backups.LoadKeysUsed(ctx, q)
+	if err != nil {
+		return Item{}, false, err
+	}
+	it, ok := backupKeyChangedItem(used, now)
+	return it, ok, nil
+}
+
+// keyChangeShown is how long a key change stays in Needs you.
+const keyChangeShown = 7 * 24 * time.Hour
+
+// backupKeyChangedItem says backups are encrypted to other keys than
+// before, for keyChangeShown after the first backup that used them.
+// Encryption is one setting for every project, so the row is not one
+// project's.
+func backupKeyChangedItem(u backups.KeysUsed, now time.Time) (Item, bool) {
+	at, err := time.Parse(time.RFC3339, u.Changed)
+	if err != nil || now.Sub(at) >= keyChangeShown {
+		return Item{}, false
+	}
+	first := fmt.Sprintf("First seen on %s's backup of %s UTC", u.Project, at.UTC().Format("02/01/2006 at 15:04"))
+	var title, detail string
+	switch {
+	case u.Previous == "":
+		title = "Backups are now encrypted"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ". " + first + ". Check these are your keys."
+	case u.Keys == "":
+		title = "Backups are no longer encrypted"
+		detail = "Backups are plain. Before, they were encrypted to " + keyList(u.Previous) + ". " + first + "."
+	default:
+		title = "Backups are encrypted to a new key"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ", before to " + keyList(u.Previous) + ". " +
+			first + ". Check these are your keys."
+	}
+	return Item{Kind: KindBackupKeyChanged, Tone: ToneWarn, Title: title, Detail: detail,
+		Link: "/settings/backups", Action: "View encryption"}, true
+}
+
+// keyList names stored age keys by their start and end.
+func keyList(raw string) string {
+	var short []string
+	for line := range strings.Lines(raw) {
+		k := strings.TrimSpace(line)
+		if len(k) > 20 {
+			k = k[:10] + "…" + k[len(k)-6:]
+		}
+		if k != "" {
+			short = append(short, k)
+		}
+	}
+	return strings.Join(short, " and ")
 }
 
 func deployItem(f db.ListLatestFailedDeploymentsRow) Item {

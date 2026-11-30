@@ -656,16 +656,8 @@ func (d dockerLocal) CopyVolume(ctx context.Context, from, to string, out agent.
 			return fmt.Errorf("volume %s: %w", name, err)
 		}
 	}
-	if _, err := cli.ImageInspect(ctx, copyHelperImage); err != nil {
-		pull, err := cli.ImagePull(ctx, copyHelperImage, client.ImagePullOptions{})
-		if err != nil {
-			return fmt.Errorf("pull %s: %w", copyHelperImage, err)
-		}
-		err = pull.Wait(ctx)
-		_ = pull.Close()
-		if err != nil {
-			return fmt.Errorf("pull %s: %w", copyHelperImage, err)
-		}
+	if err := ensureHelperImage(ctx, cli); err != nil {
+		return err
 	}
 	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{

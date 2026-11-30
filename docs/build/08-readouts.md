@@ -54,6 +54,9 @@ and every service's logs in one stream. Everything here only reads.
 - The Caddy row only when a project or the panel has a domain.
 - Drift under a live rollback hashes with `compose.rollback.yaml` and skips the image check,
   since the images are pinned by digest.
+- Drift on Compose v2.35.0 up to v5.5.0 skips the config check for services with `env_file`,
+  whose hash never matches there (#164). Before v2.35.0 there is no `--no-env-resolution` to
+  find them, so the false drift stays.
 - Merged logs: at most 5000 lines of history, then each container followed from its last
   line sent, dropping anything not newer. Podman repeats the boundary line otherwise.
 - No prune here: that is PR 5 (#122).

@@ -249,9 +249,15 @@ else
 fi
 
 # --- User, directories, service ----------------------------------------------
+# Older installs may have a windlass user but no matching group. Create the
+# group independently so rerunning the installer repairs that state too.
+if ! getent group windlass >/dev/null 2>&1; then
+  groupadd --system windlass 2>/dev/null || addgroup -S windlass
+fi
+
 if ! id windlass >/dev/null 2>&1; then
-  useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin windlass 2>/dev/null \
-    || adduser -S -h "$DATA_DIR" -s /sbin/nologin windlass
+  useradd --system --gid windlass --home-dir "$DATA_DIR" --shell /usr/sbin/nologin windlass 2>/dev/null \
+    || adduser -S -G windlass -h "$DATA_DIR" -s /sbin/nologin windlass
 fi
 # Direct Docker socket access is root-equivalent. Windlass uses the restricted
 # loopback proxy installed below instead of membership in the docker group.

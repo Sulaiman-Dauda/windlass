@@ -56,7 +56,7 @@ func New(cfg Config) (*Local, error) {
 		return nil, fmt.Errorf("create projects dir: %w", err)
 	}
 	l := &Local{cfg: cfg}
-	l.removeLeftovers()
+	l.removeLeftovers(true)
 	return l, nil
 }
 

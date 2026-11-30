@@ -144,6 +144,8 @@ func (a *API) Routes(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireRole("admin"))
 			r.Get("/system/backups/s3", a.handleGetS3Config)
+			r.Get("/system/backups/settings", a.handleGetBackupSettings)
+			r.Get("/system/backups/encryption", a.handleGetBackupEncryption)
 			r.Get("/system/update", a.handleCheckUpdate)
 			r.Get("/system/docker/images", a.handleImageDiskUsage)
 			r.Post("/system/docker/images/prune", a.handlePruneImages)
@@ -169,6 +171,10 @@ func (a *API) Routes(r chi.Router) {
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RejectToken)
 				r.Put("/system/backups/s3", a.handleSetS3Config)
+				r.Put("/system/backups/settings", a.handleSetBackupSettings)
+				r.Post("/system/backups/encryption/check", a.handleStartKeyCheck)
+				r.Put("/system/backups/encryption", a.handleFinishKeyCheck)
+				r.Delete("/system/backups/encryption", a.handleDisableBackupEncryption)
 				r.Post("/system/update", a.handleApplyUpdate)
 				r.Put("/system/panel-domain", a.handleSetPanelDomain)
 				r.Put("/system/oauth/{provider}", a.handleSetOAuthConfig)

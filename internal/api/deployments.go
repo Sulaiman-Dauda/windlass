@@ -229,6 +229,17 @@ func (a *API) projectAction(w http.ResponseWriter, r *http.Request, action strin
 		return
 	}
 
+	// A start or restart must not bring up a container on a volume a
+	// restore is changing; a stop is always allowed.
+	if action == "start" || action == "restart" {
+		done, err := a.Deploy.BeginStart(name)
+		if err != nil {
+			writeError(w, http.StatusConflict, "conflict", err.Error())
+			return
+		}
+		defer done()
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
 

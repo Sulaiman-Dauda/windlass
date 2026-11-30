@@ -130,9 +130,17 @@ It is not sandboxed. Install only plugins you trust as much as Windlass itself. 
 ## Backups
 
 A project backup is a compressed archive of the project directory, `.env` included, plus a
-database dump where there is one. Windlass does not encrypt it. Anyone who can read the
-backups directory or the S3 bucket can read every secret in those projects, so restrict the
-bucket to the one key Windlass uses. See [Backups and restore](./backups-and-restore.md).
+database dump where there is one. By default Windlass does not encrypt it, and anyone who
+can read the backups directory or the S3 bucket can read every secret in those projects.
+Restrict the bucket to the one key Windlass uses either way.
+
+An admin can turn on encryption with [age](https://age-encryption.org) under **Settings,
+Backups**. Windlass then holds only your public key, so neither the bucket nor the server
+itself can read new backups; restoring one needs your secret key, which you paste in for
+that restore and Windlass does not keep. Backups made before it was turned on stay plain.
+While a backup runs, its database dump sits plain in a temporary file on the server, and
+while an encrypted backup is restored its decrypted copy does too; both are deleted when
+the job ends. See [Encrypting backups](./backups-and-restore.md#encrypting-backups).
 
 ## What the installer fetches
 
@@ -174,10 +182,38 @@ place of `amd64` on ARM servers.
 
 ### Updates from the panel
 
-**Software updates** under **Settings, System** downloads the new binary and checks it
-against the release's `checksums.txt`, and refuses a release that has none. It does not check the attestation, so
-it is protected against a corrupted download, not a rewritten release. Where that matters,
-verify the new version by hand first, as above.
+**Software updates** under **Settings, System** downloads the new binary and makes two checks
+before anything is swapped in. From v0.64 a binary that fails either is deleted and the running
+version stays.
+
+1. The SHA-256 matches the release's `checksums.txt`. This catches a broken download.
+2. GitHub holds build provenance for those exact bytes, and it verifies: signed through
+   Sigstore, recorded in its public transparency log, and issued to
+   `.github/workflows/release.yaml` in the update repository, running on a GitHub-hosted
+   runner at the tag being installed, as the binary for this server's architecture. This
+   catches a rewritten release, and an older genuine binary put up under a newer version.
+
+A release older than the running version is never offered, so marking an old release as the
+latest does not roll a server back.
+
+It is the check `gh attestation verify` makes, built into the panel. What it needs and where
+it stops:
+
+- The server must reach `api.github.com` and `tuf-repo-cdn.sigstore.dev`, where Sigstore
+  publishes its current signing keys. If either is unreachable the update is refused, not
+  waved through.
+- A private update repository (`WINDLASS_UPDATE_TOKEN`) is refused. GitHub signs private
+  repositories with its own Sigstore instance, which the panel does not trust yet.
+- It trusts the repository `WINDLASS_UPDATE_REPO` names, `Sulaiman-Dauda/windlass` by
+  default. Pointing it at a fork trusts that fork's `release.yaml`. A fork that releases from
+  another workflow file is refused: the workflow path is fixed.
+- It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
+  push a tag and have the real workflow build it gets a valid attestation.
+- The check runs in the version you are updating from. Versions before v0.64 check the
+  checksum only, so verify by hand, as above, when updating from one.
+
+When the panel refuses, it says why. Set `WINDLASS_NO_SELF_UPDATE=1` to take updates out of
+the panel, and install with `install.sh --binary` after verifying by hand.
 
 ## Reporting a vulnerability
 

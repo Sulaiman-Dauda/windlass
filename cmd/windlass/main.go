@@ -139,6 +139,7 @@ func run() error {
 	go proxySvc.Run(ctx)
 
 	backupSvc := backups.New(queries, ag, projectSvc, box, bus, logger)
+	backupSvc.SetDeployHold(deploySvc)
 	go backupSvc.RunScheduler(ctx)
 
 	update.Repo = cfg.UpdateRepo

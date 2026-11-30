@@ -63,7 +63,7 @@ func cleanProject(o object) object {
 
 // errorFields are the free-text fields of a deployment or backup, which are
 // Compose or dump-tool output and can quote a value.
-var errorFields = []string{"error", "error_line", "db_dump_error"}
+var errorFields = []string{"error", "error_line", "db_dump_error", "verify_detail"}
 
 // scrubError scrubs the error text of a deployment or backup.
 func scrubError(o object, sc *scrubber) object {

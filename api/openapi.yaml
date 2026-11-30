@@ -198,6 +198,63 @@ components:
           type: string
           example: database container shop-db-1 is not running
           description: Why the dump was not taken, when db_dump is failed.
+        skipped_paths:
+          type: array
+          description: |
+            Project paths the archive left out, which a restore keeps as they
+            are. requested is a database's bind-mounted files when its dump is
+            in the archive; unreadable is files Windlass could not read and
+            Docker could not copy. Absent when nothing was left out.
+          items:
+            type: object
+            required: [path, kind, reason]
+            properties:
+              path: { type: string, example: data/postgres }
+              kind: { type: string, enum: [requested, unreadable] }
+              reason: { type: string }
+        volumes:
+          type: array
+          description: |
+            The project's named volumes and what the backup did with each.
+            included means the archive holds it whole; skipped means it was
+            left out on purpose (external, opted out, or a database the dump
+            covers); failed means the copy broke, and that volume cannot be
+            restored from this backup. note warns of a copy that may not be
+            consistent, such as one taken while a service ran. Absent for
+            backups taken before v0.64, which held no volumes.
+          items:
+            type: object
+            required: [key, status]
+            properties:
+              key: { type: string, example: uploads, description: "The compose file's volume key; empty when the compose file could not be read" }
+              name: { type: string, example: shop_uploads, description: Docker volume name }
+              status: { type: string, enum: [included, skipped, failed] }
+              reason: { type: string }
+              note: { type: string, example: "copied while app ran, so files being written may not match" }
+              size: { type: integer, description: Bytes of file data copied }
+        verify:
+          type: string
+          enum: [verified, unverified, not_run, nothing]
+          description: |
+            What loading the database dump into a throwaway copy of the
+            database found. verified: it loaded and every live table is in it;
+            unverified: it did not load, was cut short, or lacks a live table;
+            not_run: too little free memory, or the throwaway did not start;
+            nothing: there was no dump to check. Absent when no check was asked
+            for. A check never fails the backup.
+        verify_detail:
+          type: string
+          example: "14 tables, 52,301 rows"
+          description: The counts, or why the check failed or did not run. Holds the first ERROR line of a failed load, never the rows after it.
+        verify_tables: { type: integer, description: Tables counted, when verified }
+        verify_rows: { type: integer, description: Rows counted across them, when verified }
+        sha256:
+          type: string
+          description: SHA-256 of the archive as written. A restore refuses an archive whose hash differs. Absent for backups taken before v0.64.
+        encrypted_to:
+          type: array
+          items: { type: string }
+          description: The age public keys the archive was encrypted to. Absent when it is plain.
         created_at: { type: string }
 
 paths:
@@ -673,7 +730,7 @@ paths:
       responses:
         "201": { description: Deployment triggered }
         "200": { description: Ignored (branch mismatch or auto-deploy off) }
-        "202": { description: "{result: waiting, position}: a deployment is already running, so this one waits and starts when it finishes" }
+        "202": { description: "{result: waiting, position}: a deployment or a restore is already running, so this one waits and starts when it finishes" }
         "403": { description: Signature verification failed }
 
   /events:
@@ -729,11 +786,13 @@ paths:
         threshold (setting attention_disk_percent, default 85), projects with
         volumes and no enabled backup schedule, Caddy not answering while a
         domain needs it, and (admins only) a panel update. Cached for 30
-        seconds. Items are sorted error, warn, info.
+        seconds. Items are sorted error, warn, info. Two or more no_backup
+        rows come as one row with no project, and the same for drift; its
+        group holds the per-project rows it stands for.
       operationId: systemAttention
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{checked_at, items: [{kind, tone, project, title, detail, link, action}]}" }
+        "200": { description: "{checked_at, items: [{kind, tone, project, title, detail, link, action, command, group}]}" }
 
   /system/disk:
     get:
@@ -951,6 +1010,93 @@ paths:
         "204": { description: Saved (credentials stored encrypted) }
         "400": { description: "bad_request: endpoint, bucket, access_key and secret_key are required" }
 
+  /system/backups/settings:
+    get:
+      summary: Panel-wide backup settings (admin)
+      operationId: getBackupSettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200":
+          description: "{settings, defaults, min, max}, each {verify_memory_mb}"
+    put:
+      summary: Set the memory, in MiB, the throwaway database of a restore check may use (admin)
+      operationId: setBackupSettings
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verify_memory_mb]
+              properties:
+                verify_memory_mb: { type: integer, minimum: 128, maximum: 65536, description: "Default 1024. The check is skipped when the server has less free memory than this plus 256 MiB" }
+      responses:
+        "204": { description: Saved }
+        "400": { description: "bad_request: outside 128 to 65536" }
+
+  /system/backups/encryption:
+    get:
+      summary: The age public keys new backups are encrypted to (admin)
+      operationId: getBackupEncryption
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{recipients}: empty when backups are plain" }
+    put:
+      summary: Finish a key check and encrypt new backups to its keys (admin, browser only)
+      operationId: finishBackupKeyCheck
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [codes]
+              properties:
+                codes:
+                  type: array
+                  items: { type: string }
+                  description: The code from each challenge, opened with age -d, in the order the check returned them
+      responses:
+        "200": { description: "{recipients}: the keys now in use" }
+        "400": { description: "bad_request: no check is waiting, it ran out after 30 minutes, or a code does not match" }
+        "403": { description: An API token, or not an admin }
+    delete:
+      summary: Store new backups plain again (admin, browser only). Backups already made stay encrypted.
+      operationId: disableBackupEncryption
+      security: [{ session: [] }]
+      responses:
+        "204": { description: Turned off }
+        "403": { description: An API token, or not an admin }
+
+  /system/backups/encryption/check:
+    post:
+      summary: Start a key check (admin, browser only)
+      description: |
+        Encrypts a random code to each key on its own and returns them armored.
+        Nothing changes until PUT /system/backups/encryption sends every code
+        back, which shows the keys' owner holds each secret key.
+      operationId: startBackupKeyCheck
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipients]
+              properties:
+                recipients:
+                  type: array
+                  items: { type: string }
+                  maxItems: 2
+                  description: One or two age public keys (age1...), such as yours and a recovery key
+      responses:
+        "200": { description: "{challenges: [{recipient, challenge}]}" }
+        "400": { description: "bad_request: not an age public key, a secret key, more than two keys, or keys age will not mix" }
+        "403": { description: An API token, or not an admin }
+
   /projects:
     get:
       summary: List projects
@@ -1137,6 +1283,7 @@ paths:
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
         "204": { description: Done }
+        "409": { description: "conflict: start or restart while a restore changes the project" }
         "502": { description: Compose command failed }
 
   /projects/{name}/actions/restart:
@@ -1150,6 +1297,7 @@ paths:
       responses:
         "204": { description: Done }
         "404": { description: "not_found: no such project" }
+        "409": { description: "conflict: a restore is changing the project" }
         "502": { description: Compose command failed }
 
   /projects/{name}/deployments:
@@ -1171,7 +1319,7 @@ paths:
         "201": { description: Deployment queued }
         "202":
           description: |
-            A deployment is already running, so this deploy waits and starts when it
+            A deployment or a restore is already running, so this deploy waits and starts when it
             finishes. It is held in memory: a restart drops it and logs that. A project
             holds one waiting deploy; asking again while one waits adds to its requests.
           content:
@@ -1260,7 +1408,7 @@ paths:
         "201": { description: Rollback deployment queued }
         "400": { description: "bad_request: the deployment did not succeed, or has no image digests or Git commit" }
         "404": { description: "not_found: no such deployment" }
-        "409": { description: "conflict: a deployment is already running" }
+        "409": { description: "conflict: a deployment or a restore is already running" }
 
   /projects/{name}/deployments/{number}/promote:
     post:
@@ -1275,7 +1423,7 @@ paths:
       responses:
         "201": { description: "Live deployment queued, with promoted_from_number" }
         "404": { description: "not_found: no such deployment" }
-        "409": { description: "conflict: live is deploying; not_promotable: the reason, such as a commit not on live's branch" }
+        "409": { description: "conflict: live is deploying or being restored; not_promotable: the reason, such as a commit not on live's branch" }
 
   /projects/{name}/staging/preflight:
     post:
@@ -1341,7 +1489,7 @@ paths:
         "201": { description: "{project, result: {deployment, rewritten, skipped, webhook_secret?, webhook_registered, password?, password_user?}}; password is returned only here, Windlass keeps only its bcrypt hash" }
         "400": { description: "acknowledgement_required, or bad_request" }
         "404": { description: Not found }
-        "409": { description: "staging_blocked: the preflight found a blocker; conflict: the staging already exists" }
+        "409": { description: "staging_blocked: the preflight found a blocker; conflict: the staging already exists, or live is being restored" }
     put:
       summary: Change a staging's settings (member)
       description: Called on the staging project.
@@ -1414,7 +1562,7 @@ paths:
         "400": { description: "acknowledgement_required, or invalid JSON" }
         "403": { description: "forbidden, session_required, password_required, or invalid_password" }
         "404": { description: Project not found }
-        "409": { description: "not_recreatable, shared_volume, or staging_blocked" }
+        "409": { description: "not_recreatable, shared_volume, staging_blocked, or conflict: live is being restored" }
         "429": { description: Credential attempt rate limit exceeded }
         "503": { description: Password check capacity exhausted }
 
@@ -1507,6 +1655,7 @@ paths:
               type: object
               properties:
                 destination: { type: string, enum: [local, s3], description: "Defaults to local" }
+                verify: { type: boolean, description: "Load the database dump into a throwaway database and count it before the archive is written. Defaults to false" }
       responses:
         "201":
           description: Backup record
@@ -1514,16 +1663,41 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Backup" }
         "400": { description: The body is not valid JSON }
-        "409": { description: "conflict: a backup of this project is already running" }
+        "409": { description: "conflict: a backup or restore of this project is already running" }
         "502": { description: "The backup failed; the body is the failed backup record with its error" }
 
   /projects/{name}/backups/{id}/restore:
     post:
-      summary: Restore a backup's files over the project directory (member)
+      summary: Restore a backup's files over the project directory, and any volumes named (member)
       operationId: restoreBackup
       security: [{ session: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                volumes:
+                  type: array
+                  items: { type: string }
+                  description: |
+                    Keys of the backup's included volumes to put back as well.
+                    None by default. Every container that mounts one must be
+                    stopped; each volume's old contents are kept until the
+                    restore is in place.
+                identity:
+                  type: string
+                  description: |
+                    The age secret key (AGE-SECRET-KEY-1...) for an encrypted
+                    backup. Used for this restore only; never stored, logged
+                    or audited. Ignored for a plain backup.
       responses:
         "204": { description: Restored; deploy to apply }
+        "400": { description: "The body is not valid JSON, names a volume the backup does not hold whole, or the backup is encrypted and the identity is missing, not an age secret key, or not one of its keys" }
+        "404": { description: No such backup for this project }
+        "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting, restarting or being copied to a new staging" }
+        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, its SHA-256 differs from the one recorded or it fails age's authentication check, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:
     get:
@@ -1531,13 +1705,33 @@ paths:
       operationId: getBackupSchedule
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{interval, destination, retention_count, enabled}" }
+        "200": { description: "{interval, destination, retention_count, enabled, verify, skip_volumes}" }
     put:
       summary: Set the backup schedule (member; hourly|daily|weekly)
       operationId: setBackupSchedule
       security: [{ session: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                interval: { type: string, enum: [hourly, daily, weekly] }
+                destination: { type: string, enum: [local, s3] }
+                retention_count: { type: integer }
+                enabled: { type: boolean }
+                verify:
+                  type: string
+                  enum: [off, weekly, every]
+                  description: How often a scheduled backup checks its dump restores. weekly checks when no check in the last 7 days passed or failed. Absent leaves it as it is.
+                skip_volumes:
+                  type: array
+                  items: { type: string }
+                  description: Volume keys every backup leaves out, manual ones included. Absent leaves the list as it is.
       responses:
         "204": { description: Saved }
+        "400": { description: "bad_request: an interval, destination or verify value it does not take" }
 
   /registries:
     get:

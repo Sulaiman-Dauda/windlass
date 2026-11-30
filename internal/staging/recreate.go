@@ -69,6 +69,11 @@ func (s *Service) Recreate(ctx context.Context, name string, acknowledged bool, 
 	if err := validateCreate(pf, req); err != nil {
 		return Result{}, err
 	}
+	// The new copy's DeployFirst refuses while live is restored, and by
+	// then the old staging and its settings are gone; refuse before that.
+	if s.deploy.Restoring(live.Name) {
+		return Result{}, deploy.ErrRestoreInProgress
+	}
 	if err := s.projects.Delete(ctx, name); err != nil {
 		return Result{}, err
 	}

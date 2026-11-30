@@ -15,9 +15,9 @@ import (
 	"github.com/windlass-dev/windlass/internal/projects"
 )
 
-// handleAttention serves the Needs you list. Any signed-in user reads it;
-// the update and binary owner rows are for admins, the only role that can
-// act on them.
+// handleAttention serves the Needs you list, with the per-project backup
+// and drift rows grouped. Any signed-in user reads it; the update and
+// binary owner rows are for admins, the only role that can act on them.
 func (a *API) handleAttention(w http.ResponseWriter, r *http.Request) {
 	list, err := a.Attention.List(r.Context())
 	if err != nil {
@@ -33,6 +33,7 @@ func (a *API) handleAttention(w http.ResponseWriter, r *http.Request) {
 		}
 		list.Items = items
 	}
+	list.Items = attention.Group(list.Items)
 	writeJSON(w, http.StatusOK, list)
 }
 

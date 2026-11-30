@@ -2,6 +2,29 @@
 
 What to check when you move to a new version. A version not listed here needs nothing.
 
+## v0.64
+
+The panel now installs an update only when GitHub holds build provenance for the exact
+binary and it verifies. [Security](./security.md) has what is checked. The check runs in the
+version you are updating from, so it first applies to the update after v0.64. From then on
+**Update now** is refused, and the running version stays, for:
+
+- a private update repository (`WINDLASS_UPDATE_TOKEN`)
+- a fork that releases from a workflow file other than `.github/workflows/release.yaml`
+- a server that cannot reach `api.github.com` or `tuf-repo-cdn.sigstore.dev`
+
+Update those by hand with `install.sh --binary` after verifying the release, and set
+`WINDLASS_NO_SELF_UPDATE=1` to take the button out of the panel. Building from source needs
+Go 1.27.
+
+Restore a backup taken on v0.64 only with v0.64 or later. Backups now copy the project's
+named volumes, can be encrypted, and leave a database's own files out when there is a dump.
+A Windlass older than v0.64, such as `windlass.previous` after a rollback, does not know
+this: it writes the copied volumes into the project as plain files under
+`.windlass/volumes`, drops symbolic links, replaces the whole project directory, database
+files included, and cannot open an encrypted backup at all. Backups taken before v0.64
+restore on v0.64 as before.
+
 ## v0.62
 
 Docker storage clean-up is on by default. After the first successful deployment on v0.62,

@@ -14,7 +14,24 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent/local"
+	"github.com/windlass-dev/windlass/internal/store"
+	"github.com/windlass-dev/windlass/internal/store/db"
+	"github.com/windlass-dev/windlass/migrations"
 )
+
+// testQueries is an empty panel database, for the settings a check reads.
+func testQueries(t *testing.T) *db.Queries {
+	t.Helper()
+	sqlDB, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := store.Migrate(sqlDB, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+	return db.New(sqlDB)
+}
 
 // Each database writes its credentials in compose.yaml with no .env at all,
 // the shape that used to produce backups without a dump (#42), and seeds a
@@ -129,17 +146,27 @@ func TestDumpDatabaseGivesUpWithoutCredentials(t *testing.T) {
 	}
 }
 
+// Each dump is also loaded into a throwaway copy of its database: the copy
+// must count the seeded table and row, and a dump cut short must fail.
 func TestDumpDatabaseRealContainers(t *testing.T) {
 	ag, err := local.New(local.Config{ProjectsDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Service{agent: ag, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	s := &Service{agent: ag, q: testQueries(t), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
+	// Runs once every parallel subtest has finished.
+	t.Cleanup(func() {
+		list, err := exec.Command("docker", "ps", "-aq", "--filter", "label=windlass.helper=verify").Output()
+		if err != nil || strings.TrimSpace(string(list)) != "" {
+			t.Errorf("throwaway databases left behind: %q, %v", list, err)
+		}
+	})
 	for name, compose := range dumpStacks {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			// Checks take turns, so the last waits for the others.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
 
 			dir := t.TempDir()
@@ -175,6 +202,17 @@ func TestDumpDatabaseRealContainers(t *testing.T) {
 			dump, err := os.ReadFile(res.path)
 			if err != nil {
 				t.Fatal(err)
+			}
+			v := s.verifyDump(ctx, project, res)
+			if v.status != verifyOK || v.tables < 1 || v.rows < 1 {
+				t.Fatalf("check of a good dump = %+v", v)
+			}
+			// Cut short: the end, with the line the tool writes last, is gone.
+			if err := os.WriteFile(res.path, dump[:len(dump)*2/3], 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if v := s.verifyDump(ctx, project, res); v.status != verifyBad {
+				t.Fatalf("check of a dump cut short = %+v", v)
 			}
 			if err := ag.FS().RemoveArchive(ctx, res.path); err != nil {
 				t.Fatal(err)
