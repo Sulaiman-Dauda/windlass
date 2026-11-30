@@ -227,8 +227,10 @@ func catalogue() []toolDef {
 				Name:  "list_backups",
 				Title: "List backups",
 				Description: "List a project's backups, newest first (kind, destination, size in bytes, status, " +
-					"error, time, database dump, paths and named volumes left out or not copied whole) and its " +
-					"backup schedule (interval, destination, how many are kept, enabled, volumes left out).",
+					"error, time, database dump, paths and named volumes left out or not copied whole, and whether " +
+					"the dump was loaded into a throwaway database and counted: verified, unverified, not_run or " +
+					"nothing) and its backup schedule (interval, destination, how many are kept, enabled, how often " +
+					"the dump is verified, volumes left out).",
 				Annotations: readOnly,
 			},
 			params: []param{projectParam, {

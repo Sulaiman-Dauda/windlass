@@ -459,3 +459,55 @@ func TestTamperedCookieRejected(t *testing.T) {
 		t.Fatalf("tampered cookie accepted: %d", rec.Code)
 	}
 }
+
+func TestBackupVerifySettings(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	if rec := e.do(t, http.MethodPost, "/api/v1/projects", map[string]string{"name": "shop"}, cookie); rec.Code >= 300 {
+		t.Fatalf("create project = %d: %s", rec.Code, rec.Body.String())
+	}
+	put := func(body map[string]any) *httptest.ResponseRecorder {
+		return e.do(t, http.MethodPut, "/api/v1/projects/shop/backups/schedule", body, cookie)
+	}
+	base := map[string]any{"interval": "daily", "destination": "local", "retention_count": 7, "enabled": true}
+	get := func() string {
+		rec := e.do(t, http.MethodGet, "/api/v1/projects/shop/backups/schedule", nil, cookie)
+		var s struct{ Verify string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+			t.Fatalf("schedule = %d: %s", rec.Code, rec.Body.String())
+		}
+		return s.Verify
+	}
+	if v := get(); v != "off" {
+		t.Fatalf("default verify = %q", v)
+	}
+	withVerify := map[string]any{"verify": "weekly"}
+	for k, v := range base {
+		withVerify[k] = v
+	}
+	if rec := put(withVerify); rec.Code != http.StatusNoContent && rec.Code != http.StatusOK {
+		t.Fatalf("put = %d: %s", rec.Code, rec.Body.String())
+	}
+	// A client that does not know about verify leaves it as it was.
+	if rec := put(base); rec.Code >= 300 {
+		t.Fatalf("put without verify = %d: %s", rec.Code, rec.Body.String())
+	}
+	if v := get(); v != "weekly" {
+		t.Fatalf("verify after a put without it = %q, want weekly", v)
+	}
+	withVerify["verify"] = "daily"
+	if rec := put(withVerify); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad verify = %d", rec.Code)
+	}
+
+	if rec := e.do(t, http.MethodPut, "/api/v1/system/backups/settings", map[string]int{"verify_memory_mb": 64}, cookie); rec.Code != http.StatusBadRequest {
+		t.Fatalf("memory below the minimum = %d", rec.Code)
+	}
+	if rec := e.do(t, http.MethodPut, "/api/v1/system/backups/settings", map[string]int{"verify_memory_mb": 1024}, cookie); rec.Code != http.StatusNoContent {
+		t.Fatalf("set memory = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec := e.do(t, http.MethodGet, "/api/v1/system/backups/settings", nil, cookie)
+	if !strings.Contains(rec.Body.String(), `"settings":{"verify_memory_mb":1024}`) {
+		t.Fatalf("settings = %s", rec.Body.String())
+	}
+}

@@ -13,6 +13,7 @@ const kindIcon: Record<string, IconName> = {
   disk: "disk",
   no_backup: "database",
   backup_failed: "database",
+  backup_unverified: "database",
   proxy: "warning",
   update: "download",
   caddy_resume: "server",

@@ -62,17 +62,24 @@ type Backup struct {
 	DbDumpError  sql.NullString
 	SkippedPaths string
 	Volumes      string
+	VerifyStatus string
+	VerifyDetail string
+	VerifyTables sql.NullInt64
+	VerifyRows   sql.NullInt64
+	Sha256       string
 }
 
 type BackupSchedule struct {
-	ID             int64
-	ProjectID      int64
-	Interval       string
-	Destination    string
-	RetentionCount int64
-	Enabled        int64
-	LastRunAt      sql.NullString
-	SkipVolumes    string
+	ID                int64
+	ProjectID         int64
+	Interval          string
+	Destination       string
+	RetentionCount    int64
+	Enabled           int64
+	LastRunAt         sql.NullString
+	SkipVolumes       string
+	Verify            string
+	VerifyAttemptedAt string
 }
 
 type Deployment struct {

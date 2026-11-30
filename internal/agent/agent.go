@@ -282,6 +282,16 @@ type DockerAgent interface {
 	// ownership and modes, in a short-lived helper container with no
 	// network that mounts from read-only. Both volumes must exist.
 	CopyVolume(ctx context.Context, from, to string, out LogSink) error
+	// StartScratch starts a throwaway copy of the container from: the same
+	// image, environment, entrypoint, command and user, with no network, no
+	// mounts but the image's own anonymous volumes, and memoryBytes of
+	// memory. It never changes from. The caller removes the copy with
+	// RemoveScratch; copies a crash left behind for over six hours are
+	// removed by the next StartScratch.
+	StartScratch(ctx context.Context, from string, memoryBytes int64) (string, error)
+	// RemoveScratch force-removes a container StartScratch made, with its
+	// anonymous volumes. It refuses any other container.
+	RemoveScratch(ctx context.Context, id string) error
 	// VolumeSizes reports the size in bytes of each volume Docker knows,
 	// keyed by volume name. A size Docker cannot tell is left out.
 	VolumeSizes(ctx context.Context) (map[string]int64, error)
@@ -534,6 +544,11 @@ type FSAgent interface {
 	// until the project directory is in place, so a failure leaves both as
 	// they were.
 	RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error
+	// OpenArchive opens a file inside the backups dir, an archive or a
+	// spool, for reading.
+	OpenArchive(ctx context.Context, archivePath string) (io.ReadCloser, error)
+	// ArchiveSHA256 returns the hex SHA-256 of a file inside the backups dir.
+	ArchiveSHA256(ctx context.Context, archivePath string) (string, error)
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
 	BackupsDir(ctx context.Context) (string, error)
@@ -613,6 +628,8 @@ const (
 type ArchiveInfo struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
+	// SHA256 is the hex SHA-256 of the archive file as written.
+	SHA256 string `json:"sha256"`
 	// Owned are the project-relative paths copied through Docker because
 	// the node's user could not read them.
 	Owned []string `json:"owned,omitempty"`

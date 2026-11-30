@@ -109,7 +109,12 @@ export default function Settings() {
           {tab === "tokens" && <APITokensSection />}
           {tab === "git" && <GitConnections />}
           {tab === "registries" && <RegistryCredentials />}
-          {tab === "backups" && <S3DestinationSection />}
+          {tab === "backups" && (
+            <>
+              <S3DestinationSection />
+              <VerifyMemorySection />
+            </>
+          )}
           {tab === "alerts" && <AlertChannels />}
           {tab === "audit" && <AuditLogSection />}
           {tab === "system" && (
@@ -1567,6 +1572,31 @@ interface AttentionSettings {
   max: number;
 }
 
+// WholeNumberField is a required whole number within min and max.
+function WholeNumberField(props: {
+  label: string;
+  hint: string;
+  className: string;
+  min: number;
+  max: number;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <Field label={props.label} hint={props.hint} className={props.className}>
+      <Input
+        type="number"
+        min={props.min}
+        max={props.max}
+        step={1}
+        required
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    </Field>
+  );
+}
+
 function DiskWarningSection() {
   const qc = useQueryClient();
   const toast = useToast();
@@ -1602,23 +1632,88 @@ function DiskWarningSection() {
           save.mutate(Number(value));
         }}
       >
-        <Field label="Warn when the disk is" hint={`% full, from ${min} to ${max}`} className="w-48">
-          <Input
-            type="number"
-            min={min}
-            max={max}
-            step={1}
-            required
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-          />
-        </Field>
+        <WholeNumberField
+          label="Warn when the disk is"
+          hint={`% full, from ${min} to ${max}`}
+          className="w-48"
+          min={min}
+          max={max}
+          value={value}
+          onChange={setValue}
+        />
         <div className="empty:hidden">
           <FormError error={save.error} fallback="Could not save the disk warning" />
         </div>
       </form>
       <CardFooter note={`The default is ${defaults.disk_percent}%.`}>
         <Button type="submit" form="disk-warning" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
+          Save
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
+interface BackupSettings {
+  verify_memory_mb: number;
+}
+
+interface BackupSettingsState {
+  settings: BackupSettings;
+  defaults: BackupSettings;
+  min: BackupSettings;
+  max: BackupSettings;
+}
+
+function VerifyMemorySection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const key = ["system", "backups", "settings"];
+  const state = useQuery<BackupSettingsState>({ queryKey: key, queryFn: () => api("/system/backups/settings") });
+  const [value, setValue] = useState(state.data ? String(state.data.settings.verify_memory_mb) : "");
+  useEffect(() => {
+    if (state.data) setValue(String(state.data.settings.verify_memory_mb));
+  }, [state.data]);
+  const save = useMutation<void, Error, number>({
+    mutationFn: (verify_memory_mb) =>
+      api("/system/backups/settings", { method: "PUT", body: JSON.stringify({ verify_memory_mb }) }),
+    onSuccess: () => toast.ok("Restore check memory saved"),
+    onSettled: () => qc.invalidateQueries({ queryKey: key }),
+  });
+
+  if (!state.data) return null;
+  const { min, max, defaults, settings } = state.data;
+  const dirty = value === "" || Number(value) !== settings.verify_memory_mb;
+
+  return (
+    <Card>
+      <CardHeader
+        title="Restore check"
+        description="A backup that checks its database dump loads it into a throwaway copy of the database, with no network, and counts the tables and rows. This is the most memory that copy may use. The check is skipped when the server has less than this plus 256 MiB free."
+      />
+      <form
+        id="verify-memory"
+        className="space-y-4 px-5 py-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate(Number(value));
+        }}
+      >
+        <WholeNumberField
+          label="Memory for the throwaway database"
+          hint={`MiB, from ${min.verify_memory_mb} to ${max.verify_memory_mb}`}
+          className="w-72"
+          min={min.verify_memory_mb}
+          max={max.verify_memory_mb}
+          value={value}
+          onChange={setValue}
+        />
+        <div className="empty:hidden">
+          <FormError error={save.error} fallback="Could not save the memory limit" />
+        </div>
+      </form>
+      <CardFooter note={`The default is ${defaults.verify_memory_mb} MiB.`}>
+        <Button type="submit" form="verify-memory" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>
           Save
         </Button>
       </CardFooter>

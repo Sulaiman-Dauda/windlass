@@ -4,7 +4,10 @@
 package fake
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -108,6 +111,17 @@ type Fake struct {
 	ExecScripts map[string]ExecScript
 	ExecInput   map[string][]byte
 	ExecCmds    map[string][]string
+	// ExecFunc, when set, answers an exec before ExecScripts: ok false
+	// falls through. It lets one container answer each command its own way.
+	ExecFunc func(containerID string, cmd []string) (ExecScript, bool)
+
+	// Scratch holds the containers StartScratch made and RemoveScratch has
+	// not removed, mapped to the container each copies; ScratchMemory is the
+	// memory each was given.
+	Scratch       map[string]string
+	ScratchMemory map[string]int64
+	// CorruptArchives makes ArchiveSHA256 report a different hash.
+	CorruptArchives map[string]bool
 
 	// Archives maps archive paths to project-file snapshots.
 	Archives map[string]map[string][]byte
@@ -156,33 +170,36 @@ func New() *Fake {
 			Hostname: "fake-node", OS: "linux", Arch: "amd64",
 			DockerVersion: "27.0.0", ComposeVersion: "2.30.0", CaddyVersion: "2.8.0",
 		},
-		Fail:           map[string]error{},
-		Files:          map[string]map[string][]byte{},
-		Statuses:       map[string][]agent.ServiceStatus{},
-		Resolved:       map[string]agent.ResolvedConfig{},
-		ProxyAvailable: true,
-		GitCommit:      "0000000000000000000000000000000000000000",
-		Archives:       map[string]map[string][]byte{},
-		Spools:         map[string][]byte{},
-		HTTPResponses:  map[string]agent.HTTPCheckResult{},
-		OffBranch:      map[string]bool{},
-		History:        map[string][]agent.GitCommit{},
-		RemoteHeads:    map[string]string{},
-		Volumes:        map[string]int64{},
-		VolumeFiles:    map[string]map[string][]byte{},
-		VolumeBroken:   map[string]string{},
-		VolumeUsers:    map[string]string{},
-		ExecScripts:    map[string]ExecScript{},
-		ExecInput:      map[string][]byte{},
-		ExecCmds:       map[string][]string{},
-		Hashes:         map[string]map[string]string{},
-		HashFiles:      map[string][]string{},
-		Unmatched:      map[string]map[string]bool{},
-		ImageIDs:       map[string]string{},
-		LogLines:       map[string][]agent.LogLine{},
-		LogOpts:        map[string][]agent.LogOpts{},
-		DockerFree:     100 << 30,
-		ProjectsFree:   100 << 30,
+		Fail:            map[string]error{},
+		Files:           map[string]map[string][]byte{},
+		Statuses:        map[string][]agent.ServiceStatus{},
+		Resolved:        map[string]agent.ResolvedConfig{},
+		ProxyAvailable:  true,
+		GitCommit:       "0000000000000000000000000000000000000000",
+		Archives:        map[string]map[string][]byte{},
+		Spools:          map[string][]byte{},
+		HTTPResponses:   map[string]agent.HTTPCheckResult{},
+		OffBranch:       map[string]bool{},
+		History:         map[string][]agent.GitCommit{},
+		RemoteHeads:     map[string]string{},
+		Volumes:         map[string]int64{},
+		VolumeFiles:     map[string]map[string][]byte{},
+		VolumeBroken:    map[string]string{},
+		VolumeUsers:     map[string]string{},
+		ExecScripts:     map[string]ExecScript{},
+		ExecInput:       map[string][]byte{},
+		ExecCmds:        map[string][]string{},
+		Scratch:         map[string]string{},
+		ScratchMemory:   map[string]int64{},
+		CorruptArchives: map[string]bool{},
+		Hashes:          map[string]map[string]string{},
+		HashFiles:       map[string][]string{},
+		Unmatched:       map[string]map[string]bool{},
+		ImageIDs:        map[string]string{},
+		LogLines:        map[string][]agent.LogLine{},
+		LogOpts:         map[string][]agent.LogOpts{},
+		DockerFree:      100 << 30,
+		ProjectsFree:    100 << 30,
 	}
 }
 
@@ -774,7 +791,38 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 		}
 		snapshot[ManifestPath] = manifest
 	}
-	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped, Volumes: results}, nil
+	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped, Volumes: results, SHA256: fakeSHA(path)}, nil
+}
+
+// fakeSHA is a fake archive's hash: the SHA-256 of its path.
+func fakeSHA(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s fsFake) OpenArchive(ctx context.Context, archivePath string) (io.ReadCloser, error) {
+	if err := s.f.record("fs.openarchive("+archivePath+")", nil); err != nil {
+		return nil, err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	data, ok := s.f.Spools[archivePath]
+	if !ok {
+		return nil, fmt.Errorf("open %s: %w", archivePath, fs.ErrNotExist)
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (s fsFake) ArchiveSHA256(ctx context.Context, archivePath string) (string, error) {
+	if err := s.f.record("fs.archivesha256("+archivePath+")", nil); err != nil {
+		return "", err
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	if s.f.CorruptArchives[archivePath] {
+		return fakeSHA(archivePath + " corrupted"), nil
+	}
+	return fakeSHA(archivePath), nil
 }
 
 // ManifestPath is where a fake archive snapshot keeps the paths it left
@@ -960,6 +1008,11 @@ func (e execFake) Start(ctx context.Context, req agent.ExecReq) (agent.ExecSessi
 	}
 	e.f.mu.Lock()
 	script, ok := e.f.ExecScripts[req.ContainerID]
+	if e.f.ExecFunc != nil {
+		if fs, fok := e.f.ExecFunc(req.ContainerID, req.Cmd); fok {
+			script, ok = fs, true
+		}
+	}
 	if ok {
 		e.f.ExecCmds[req.ContainerID] = append(e.f.ExecCmds[req.ContainerID], strings.Join(req.Cmd, " "))
 	}
@@ -970,10 +1023,13 @@ func (e execFake) Start(ctx context.Context, req agent.ExecReq) (agent.ExecSessi
 	return newEchoSession(), nil
 }
 
-// ExecScript is a scripted exec session's output and exit code.
+// ExecScript is a scripted exec session's output and exit code. Stderr, with
+// a non-zero Exit, is the message Wait's error carries, as the local agent's
+// does.
 type ExecScript struct {
 	Output string
 	Exit   int
+	Stderr string
 }
 
 // scriptedSession prints its script and exits. With Stdin it first reads
@@ -1041,6 +1097,9 @@ func (s *scriptedSession) Output() <-chan []byte          { return s.out }
 func (s *scriptedSession) Wait() (int, error) {
 	<-s.finished
 	if s.script.Exit != 0 {
+		if s.script.Stderr != "" {
+			return s.script.Exit, fmt.Errorf("exit status %d: %s", s.script.Exit, s.script.Stderr)
+		}
 		return s.script.Exit, fmt.Errorf("exit %d", s.script.Exit)
 	}
 	return 0, nil
@@ -1198,6 +1257,31 @@ func (d dockerFake) CopyVolume(ctx context.Context, from, to string, out agent.L
 	d.f.mu.Lock()
 	defer d.f.mu.Unlock()
 	d.f.CopiedVolumes = append(d.f.CopiedVolumes, from+">"+to)
+	return nil
+}
+
+func (d dockerFake) StartScratch(ctx context.Context, from string, memoryBytes int64) (string, error) {
+	if err := d.f.record("docker.startscratch("+from+")", nil); err != nil {
+		return "", err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	id := fmt.Sprintf("scratch-%d", len(d.f.Calls))
+	d.f.Scratch[id] = from
+	d.f.ScratchMemory[id] = memoryBytes
+	return id, nil
+}
+
+func (d dockerFake) RemoveScratch(ctx context.Context, id string) error {
+	if err := d.f.record("docker.removescratch("+id+")", nil); err != nil {
+		return err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	if _, ok := d.f.Scratch[id]; !ok {
+		return fmt.Errorf("%s is not a verify container", id)
+	}
+	delete(d.f.Scratch, id)
 	return nil
 }
 

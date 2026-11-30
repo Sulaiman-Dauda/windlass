@@ -62,7 +62,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		if err := s.SetSkipVolumes(ctx, "shop", []string{"cache"}); err != nil {
 			t.Fatal(err)
 		}
-		rec, err := s.Run(ctx, "shop", "manual", "local")
+		rec, err := s.Run(ctx, "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +106,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		ag.Volumes["shop_pgwal"] = 3
 		ag.Containers = []agent.Container{web, pg}
 		ag.ExecScripts["pg"] = fake.ExecScript{Output: "CREATE TABLE marker;"}
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +125,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		stopped := pg
 		stopped.State = "exited"
 		ag.Containers = []agent.Container{stopped}
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +146,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		s, ag, _ := newRunEnv(t)
 		volumeProject(ag)
 		ag.VolumeBroken["shop_uploads"] = "a.jpg changed while it was copied"
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,7 +162,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		s, ag, _ := newRunEnv(t)
 		volumeProject(ag)
 		ag.Volumes["shop_uploads"] = 200 << 30
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err == nil || !strings.Contains(err.Error(), "not enough disk space") {
 			t.Fatalf("run = %+v, %v; want a refusal for space", rec, err)
 		}
@@ -174,7 +174,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 	t.Run("no volumes", func(t *testing.T) {
 		s, ag, _ := newRunEnv(t)
 		ag.ProjectsFree = 0 // a backup without volumes is not checked for room, as before
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil || rec.Volumes != "" {
 			t.Fatalf("run = %q, %v", rec.Volumes, err)
 		}
@@ -183,7 +183,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 	t.Run("compose unreadable", func(t *testing.T) {
 		s, ag, _ := newRunEnv(t)
 		ag.Fail["compose.config"] = errors.New("yaml: line 3")
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +201,7 @@ func TestRestoreVolumes(t *testing.T) {
 	s, ag, _ := newRunEnv(t)
 	volumeProject(ag)
 	ag.VolumeBroken["shop_cache"] = "c changed"
-	rec, err := s.Run(ctx, "shop", "manual", "local")
+	rec, err := s.Run(ctx, "shop", "manual", "local", false)
 	if err != nil {
 		t.Fatal(err)
 	}
