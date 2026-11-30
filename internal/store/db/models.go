@@ -48,18 +48,19 @@ type AuditLog struct {
 }
 
 type Backup struct {
-	ID          int64
-	ProjectID   int64
-	Kind        string
-	Destination string
-	Path        string
-	Size        int64
-	Status      string
-	Error       sql.NullString
-	CreatedAt   string
-	FinishedAt  sql.NullString
-	DbDump      sql.NullString
-	DbDumpError sql.NullString
+	ID           int64
+	ProjectID    int64
+	Kind         string
+	Destination  string
+	Path         string
+	Size         int64
+	Status       string
+	Error        sql.NullString
+	CreatedAt    string
+	FinishedAt   sql.NullString
+	DbDump       sql.NullString
+	DbDumpError  sql.NullString
+	SkippedPaths string
 }
 
 type BackupSchedule struct {

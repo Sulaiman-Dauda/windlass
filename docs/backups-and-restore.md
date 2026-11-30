@@ -10,6 +10,20 @@ Only Postgres, MySQL and MariaDB get a dump. Data outside the project directory,
 Docker volumes included, is not in the archive, so a MongoDB or Redis that keeps its data
 in a volume needs a backup of its own.
 
+From v0.64, files in the project that Windlass cannot read, such as a database directory a
+container owns (uid 999, mode 0700), are copied through Docker with their owners and modes.
+Docker runs a short-lived `busybox` container with no network for this, pinned by digest,
+and pulls the image the first time it is needed. Before v0.64 such a file failed the whole
+backup.
+
+When the database's dump is in the archive, the database service's bind mounts inside the
+project that hold its data, such as `./data/postgres` mounted at `/var/lib/postgresql/data`,
+are left out: the dump covers them, and a copy of a running database's files is not a backup of
+it. Config and init files bound into the database stay in the archive. Each row lists what it
+left out, and a restore keeps those paths as they are. If Docker cannot copy an unreadable
+file, because it is not running or runs rootless or with user namespaces, which change file
+owners, the file is left out and the row shows **Some files left out** with the reason.
+
 ## Taking one
 
 **Back up now** in the project's Backups tab stores the archive on this server, in the
@@ -80,14 +94,26 @@ Symbolic links come back with their targets; a backup taken before v0.64 recorde
 its links are not restored. A restore is refused while a backup of the project is running;
 try again when it finishes.
 
-A project holding files Windlass cannot delete, such as a database directory a container
-owns, is not restored: the restore stops before changing anything and names up to three of
-them. Moving them aside would start that database on an empty directory at the next deploy.
-A mount inside the project stops it the same way, since deleting through a mount would
-empty its source; so does a project directory that is itself a mount. Mounts made inside a
-container are not seen and need no check. An immutable file (`chattr +i`) is not caught:
-the restore completes, and what could not be deleted stays in a `.windlass-replaced-`
-directory beside the project, which the panel log names.
+Files the backup copied through Docker go back through Docker with their owners and modes,
+without setuid or setgid bits. A backup without a database dump holds a copy of any database
+directory in the project, taken while the database ran; a restore replaces the running
+database's files with it. Stop the database before restoring such a backup, and prefer one
+with a dump. If a restore stops part way and cannot put a kept path back, its error names the
+holding directory the path is in, and later restores of that project refuse until the files
+are moved back and the `.windlass-carry-*` directory is deleted. Paths the backup left out, such as the database's files, are
+kept from the project as it is now rather than deleted. Files Windlass cannot delete itself,
+such as a database directory a container owns, are deleted through Docker. Where Docker
+cannot do that, the restore stops before changing anything and names up to three of them:
+moving them aside would start that database on an empty directory at the next deploy.
+
+A mount inside the project stops a restore, since deleting through a mount would empty its
+source; so does a project directory that is itself a mount. Mounts made inside a container
+are not seen and need no check. An immutable file (`chattr +i`) is not caught: the restore
+completes, and what could not be deleted stays in a `.windlass-replaced-` directory beside
+the project, which the panel log names.
+
+Deleting a project removes container-owned files through Docker the same way. A mount
+inside the project stops the delete before anything is removed.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
 which is when the restored compose file and `.env` take effect. A Git project fetches its
