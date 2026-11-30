@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/windlass-dev/windlass/internal/agent"
@@ -371,5 +372,74 @@ func TestRestoreTakesTheProjectLock(t *testing.T) {
 	}
 	if !svc.start("shop") {
 		t.Fatal("restore did not release the lock")
+	}
+}
+
+type fakeHold struct {
+	err      error
+	held     bool
+	released func()
+}
+
+func (h *fakeHold) HoldForRestore(context.Context, string) (func(), error) {
+	if h.err != nil {
+		return nil, h.err
+	}
+	h.held = true
+	return h.released, nil
+}
+
+// A restore changes nothing while the project is deploying, and holds
+// deploys back until the project is restored.
+func TestRestoreHoldsDeploys(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := store.Migrate(sqlDB, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+	q := db.New(sqlDB)
+	project, err := q.CreateProject(ctx, db.CreateProjectParams{Name: "shop", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: project.ID, Kind: "manual", Destination: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.FinishBackup(ctx, db.FinishBackupParams{ID: rec.ID, Status: "done", Path: "/backups/shop.tar.gz"}); err != nil {
+		t.Fatal(err)
+	}
+	ag := fake.New()
+	ag.Archives["/backups/shop.tar.gz"] = map[string][]byte{"compose.yaml": []byte("services: {}\n")}
+	svc := &Service{q: q, agent: ag, bus: events.NewBus(), running: map[string]bool{},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	restored := func() bool { return slices.Contains(ag.Calls, "fs.restore(shop)") }
+
+	busy := errors.New("a deployment is already running for this project")
+	svc.SetDeployHold(&fakeHold{err: busy})
+	if err := svc.Restore(ctx, "shop", rec.ID, nil); !errors.Is(err, busy) {
+		t.Fatalf("restore during a deploy = %v, want the hold's reason", err)
+	}
+	if restored() {
+		t.Fatal("restore touched the project while it was deploying")
+	}
+	if !svc.start("shop") {
+		t.Fatal("a refused restore kept the backup lock")
+	}
+	svc.done("shop")
+
+	releasedAfterRestore := false
+	h := &fakeHold{}
+	h.released = func() { releasedAfterRestore = restored() }
+	svc.SetDeployHold(h)
+	if err := svc.Restore(ctx, "shop", rec.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !h.held || !releasedAfterRestore {
+		t.Fatalf("held = %v, released after the restore = %v", h.held, releasedAfterRestore)
 	}
 }

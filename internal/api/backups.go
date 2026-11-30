@@ -12,6 +12,7 @@ import (
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/backups"
+	"github.com/windlass-dev/windlass/internal/deploy"
 	"github.com/windlass-dev/windlass/internal/projects"
 	"github.com/windlass-dev/windlass/internal/store/db"
 )
@@ -137,7 +138,9 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if errors.Is(err, backups.ErrBackupInProgress) {
+	if errors.Is(err, backups.ErrBackupInProgress) || errors.Is(err, deploy.ErrDeployInProgress) ||
+		errors.Is(err, deploy.ErrRestoreInProgress) || errors.Is(err, deploy.ErrServicesStarting) ||
+		errors.Is(err, deploy.ErrStagingCopying) {
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 		return
 	}

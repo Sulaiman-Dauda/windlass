@@ -32,3 +32,11 @@ WHERE status = 'running';
 
 -- name: GetJob :one
 SELECT * FROM jobs WHERE id = ?;
+
+-- name: CountActiveSeeds :one
+-- Jobs of type job_type, queued or running, whose payload copies data from
+-- the project named seed.
+SELECT COUNT(*) FROM jobs
+WHERE type = sqlc.arg(job_type)
+  AND status IN ('queued', 'running')
+  AND json_extract(payload, '$.seed') = sqlc.arg(seed);

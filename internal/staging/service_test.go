@@ -253,6 +253,11 @@ func TestRecreateChecksBeforeDelete(t *testing.T) {
 			cfg.Volumes = map[string]agent.ResolvedVolume{"data": {Name: "app_data"}}
 			e.agent.Resolved[e.old.Name] = cfg
 		}, projects.ErrSharedVolume},
+		{"live restoring", func(e recreateFixture) {
+			if _, err := e.svc.deploy.HoldForRestore(context.Background(), "app"); err != nil {
+				panic(err)
+			}
+		}, deploy.ErrRestoreInProgress},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRecreateFixture(t)
