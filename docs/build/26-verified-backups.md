@@ -73,3 +73,11 @@ retention pruned that backup, so weekly checked every 14 days and daily every 8 
 schedule keeps the checked backup's start, due 7 days less an hour later); the memory and disk
 guards let the check run when they could not read the server (now it does not run); and a
 check stopped with its backup said it took longer than an hour (now it says it was stopped).
+
+A fresh-context review of those fixes found four more, fixed with tests. The word ERROR inside
+a row value counted as the error line, and the last 4 KiB of output can begin partway through
+a row, so the mark must now start the line. A check stopped while it counted or read the
+server got that step's error, not "stopped". A tick read the clock once, so a schedule behind
+a long backup in the same tick compared a time hours old with the check's real start and could
+slip a day. A memory reading with none used or none free, as a broken /proc/meminfo gives, let
+the check run or blamed the server; both now count as a reading that failed.

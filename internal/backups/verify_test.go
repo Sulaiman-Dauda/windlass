@@ -161,6 +161,25 @@ func TestVerifyDump(t *testing.T) {
 			status: verifyBad, detail: "tables the dump does not: public.orders",
 		},
 		{
+			// The tail of stderr can start inside a DETAIL line's row, which
+			// may hold the word ERROR; only a line the mark starts counts.
+			name: "a row holding ERROR is not the error line",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 3, Stderr: "ob ERROR: secret-value, 12)\nCONTEXT:  COPY jobs, line 5"}
+			},
+			status: verifyBad, detail: "the dump did not load into a fresh database: it failed without saying why",
+		},
+		{
+			name:   "no memory used is a bad reading",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Metrics.MemoryUsed = 0 },
+			status: verifyNotRun, detail: "could not read the server's free memory", noScratch: true,
+		},
+		{
+			name:   "no memory free is a bad reading",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Metrics.MemoryUsed = ag.Metrics.MemoryTotal },
+			status: verifyNotRun, detail: "could not read the server's free memory", noScratch: true,
+		},
+		{
 			name:   "too little memory",
 			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Metrics.MemoryUsed = 8<<30 - 600<<20 },
 			status: verifyNotRun, detail: "needs 1280 MiB of free memory and the server has 600 MiB", noScratch: true,
@@ -331,5 +350,57 @@ func TestVerifyStoppedSaysSo(t *testing.T) {
 	rec, _ := s.Run(ctx, "shop", "manual", "local", true)
 	if rec.VerifyStatus != verifyNotRun || rec.VerifyDetail != "the check stopped before it finished" {
 		t.Fatalf("verify = %s %q", rec.VerifyStatus, rec.VerifyDetail)
+	}
+
+	// Stopped while counting, the step after the load.
+	env = newVerifyEnv()
+	env.install(ag)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	exec := ag.ExecFunc
+	ag.ExecFunc = func(id string, cmd []string) (fake.ExecScript, bool) {
+		if line := strings.Join(cmd, " "); strings.HasPrefix(id, "scratch-") && strings.Contains(line, "count") {
+			cancel()
+			return fake.ExecScript{Exit: 1, Stderr: "psql: error: connection lost"}, true
+		}
+		return exec(id, cmd)
+	}
+	rec, _ = s.Run(ctx, "shop", "manual", "local", true)
+	if rec.VerifyStatus != verifyNotRun || rec.VerifyDetail != "the check stopped before it finished" {
+		t.Fatalf("stopped while counting: verify = %s %q", rec.VerifyStatus, rec.VerifyDetail)
+	}
+}
+
+// A tick reads the clock again for each schedule, since an earlier
+// project's backup can take hours and the check is due from the real start.
+func TestTickVerifiesByTheTimeTheBackupStarts(t *testing.T) {
+	s, ag, q := newRunEnv(t)
+	newVerifyEnv().install(ag)
+	ctx := context.Background()
+	p, err := q.GetProjectByName(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{ProjectID: p.ID, Interval: "daily",
+		Destination: "local", RetentionCount: 5, Enabled: 1, Verify: VerifyWeekly}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC()
+	// Not due at the tick's start, due two hours on.
+	at := t0.Add(-verifyWeek + 30*time.Minute).Format(time.RFC3339)
+	if err := q.SetVerifyAttempt(ctx, db.SetVerifyAttemptParams{VerifyAttemptedAt: at, ProjectID: p.ID}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	old := tickNow
+	tickNow = func() time.Time { calls++; return t0.Add(time.Duration(calls-1) * 2 * time.Hour) }
+	t.Cleanup(func() { tickNow = old })
+	s.tick(ctx)
+	list, err := q.ListProjectBackups(ctx, "shop")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("backups = %d, %v", len(list), err)
+	}
+	if list[0].VerifyStatus != verifyOK {
+		t.Fatalf("verify = %s %q, want it checked", list[0].VerifyStatus, list[0].VerifyDetail)
 	}
 }

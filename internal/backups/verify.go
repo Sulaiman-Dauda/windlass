@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -143,11 +144,25 @@ func (s *Service) verifyDump(ctx context.Context, project string, dump dumpResul
 	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 	res := s.verify(ctx, project, dump, load, counts, tables, ready, trailer)
+	// Whatever step was running when ctx ended failed for that reason, so
+	// the reason is that it stopped, not the step's error.
+	if res.status == verifyNotRun && ctx.Err() != nil {
+		res = stoppedResult(ctx)
+	}
 	res.detail = clip(res.detail, maxVerifyDetail)
 	if res.status != verifyOK {
 		s.logger.Warn("backup dump not verified", "project", project, "status", res.status, "reason", res.detail)
 	}
 	return res
+}
+
+// stoppedResult is the reason when ctx ended: the check's hour ran out, or
+// the backup was stopped.
+func stoppedResult(ctx context.Context) verifyResult {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return verifyResult{status: verifyNotRun, detail: fmt.Sprintf("the check took longer than %s", verifyTimeout)}
+	}
+	return verifyResult{status: verifyNotRun, detail: "the check stopped before it finished"}
 }
 
 func (s *Service) verify(ctx context.Context, project string, dump dumpResult, load, counts, tables, ready, trailer string) verifyResult {
@@ -157,14 +172,7 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 	bad := func(format string, args ...any) verifyResult {
 		return verifyResult{status: verifyBad, detail: fmt.Sprintf(format, args...), ran: true}
 	}
-	// stopped is the reason when ctx ended: the check's hour ran out, or
-	// the backup was stopped.
-	stopped := func() verifyResult {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return notRun("the check took longer than %s", verifyTimeout)
-		}
-		return notRun("the check stopped before it finished")
-	}
+	stopped := func() verifyResult { return stoppedResult(ctx) }
 
 	// The live tables are read first, just after the dump, from the
 	// catalog alone: no table is scanned on the live database.
@@ -199,7 +207,10 @@ func (s *Service) verify(ctx context.Context, project string, dump dumpResult, l
 	limitMB := s.VerifyMemoryMB(ctx)
 	limit := int64(limitMB) << 20
 	m, err := s.agent.Host().Metrics(ctx)
-	if err != nil || m.MemoryTotal == 0 {
+	// No used memory, or none free, is a reading that went wrong (a
+	// /proc/meminfo with no MemAvailable, or one above MemTotal), not a
+	// running server.
+	if err != nil || m.MemoryTotal == 0 || m.MemoryUsed == 0 || m.MemoryUsed >= m.MemoryTotal {
 		return notRun("could not read the server's free memory, so the check did not run")
 	}
 	var freeMem int64
@@ -466,10 +477,12 @@ func parseCounts(out string) map[string]int64 {
 	return counts
 }
 
-// errorMarks start the line a database client gives its error on:
-// Postgres's ERROR and FATAL, MySQL's ERROR 1064, and psql's own "psql:
-// error:" before it reaches a server.
-var errorMarks = []string{"ERROR", "FATAL", "error:"}
+// errorStart matches the start of the line a database client gives its
+// error on: Postgres's ERROR and FATAL, MySQL's ERROR 1064, and psql's own
+// "psql: error:" before it reaches a server. Ahead of the mark there may be
+// the exec's "exit status N: " and psql's "psql:<stdin>:12: ". The mark must
+// start the line: a DETAIL line's row can hold the word ERROR too.
+var errorStart = regexp.MustCompile(`^(?:exit status \d+: )?(?:psql:(?:[^:\s]*:\d+:)? )?(ERROR|FATAL|error:)`)
 
 // errorLine is the client's error line from err, from its mark on, with
 // anything quoted blanked. Other lines of a database's output, such as a
@@ -477,10 +490,8 @@ var errorMarks = []string{"ERROR", "FATAL", "error:"}
 // fixed text rather than any line of it.
 func errorLine(err error) string {
 	for line := range strings.Lines(strings.TrimSpace(err.Error())) {
-		for _, mark := range errorMarks {
-			if i := strings.Index(line, mark); i >= 0 {
-				return blankQuoted(strings.TrimSpace(line[i:]))
-			}
+		if m := errorStart.FindStringSubmatchIndex(line); m != nil {
+			return blankQuoted(strings.TrimSpace(line[m[2]:]))
 		}
 	}
 	return "it failed without saying why"

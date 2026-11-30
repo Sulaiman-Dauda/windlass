@@ -695,13 +695,16 @@ func (s *Service) RunScheduler(ctx context.Context) {
 	}
 }
 
+// tickNow is the scheduler's clock; tests move it.
+var tickNow = time.Now
+
 func (s *Service) tick(ctx context.Context) {
 	due, err := s.q.ListDueSchedules(ctx)
 	if err != nil {
 		s.logger.Error("list schedules", "error", err)
 		return
 	}
-	now := time.Now().UTC()
+	now := tickNow().UTC()
 	for _, sched := range due {
 		every := intervalDurations[sched.Interval]
 		if sched.LastRunAt.Valid {
@@ -715,8 +718,11 @@ func (s *Service) tick(ctx context.Context) {
 			s.logger.Error("record schedule run", "project", sched.ProjectName, "error", err)
 			continue
 		}
+		// The clock is read again: an earlier project's backup in this tick
+		// can take hours, and the attempt it is compared with is the real
+		// start.
 		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
-		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, verifyDue(sched.Verify, sched.VerifyAttemptedAt, now))
+		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, verifyDue(sched.Verify, sched.VerifyAttemptedAt, tickNow().UTC()))
 		cancel()
 		// A failed backup is logged by Run; a held lock is not.
 		if errors.Is(err, ErrBackupInProgress) {
