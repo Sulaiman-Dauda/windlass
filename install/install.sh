@@ -270,7 +270,11 @@ chmod 700 "$DATA_DIR/data"
 chmod 750 "$DATA_DIR/projects" "$DATA_DIR/backups"
 
 if [ -d /etc/systemd/system ]; then
-  cat > /etc/systemd/system/windlass-docker-proxy.service <<'PROXYUNIT'
+  # A running proxy keeps its settings through enable --now, so a rerun that
+  # changes the unit restarts it below. Kept to compare after writing.
+  PROXY_UNIT=/etc/systemd/system/windlass-docker-proxy.service
+  PROXY_BEFORE=$(cat "$PROXY_UNIT" 2>/dev/null || true)
+  cat > "$PROXY_UNIT" <<'PROXYUNIT'
 [Unit]
 Description=Restricted Docker API proxy for Windlass
 After=docker.service
@@ -280,7 +284,7 @@ Requires=docker.service
 Type=simple
 ExecStartPre=-/usr/bin/docker rm -f windlass-docker-proxy
 ExecStartPre=-/usr/bin/docker pull ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
-ExecStart=/usr/bin/docker run --rm --name windlass-docker-proxy --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:2375:2375 -v /var/run/docker.sock:/var/run/docker.sock:ro -e POST=1 -e BUILD=1 -e CONTAINERS=1 -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e EVENTS=1 -e EXEC=1 -e IMAGES=1 -e INFO=1 -e NETWORKS=1 -e SYSTEM=1 -e VERSION=1 -e VOLUMES=1 ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
+ExecStart=/usr/bin/docker run --rm --name windlass-docker-proxy --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:2375:2375 -v /var/run/docker.sock:/var/run/docker.sock:ro -e POST=1 -e BUILD=1 -e CONTAINERS=1 -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e AUTH=1 -e EVENTS=1 -e EXEC=1 -e IMAGES=1 -e INFO=1 -e NETWORKS=1 -e SYSTEM=1 -e VERSION=1 -e VOLUMES=1 ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
 ExecStartPost=/bin/sh -c 'timeout 90 sh -c "until /usr/bin/docker -H tcp://127.0.0.1:2375 version >/dev/null 2>&1; do sleep 1; done"'
 ExecStop=-/usr/bin/docker stop -t 10 windlass-docker-proxy
 Restart=always
@@ -355,6 +359,11 @@ UNIT
   if [ -f "$BIN.previous" ]; then chown root:root "$BIN.previous" && chmod 0755 "$BIN.previous"; fi
   systemctl daemon-reload
   systemctl enable --now windlass-docker-proxy
+  if [ -n "$PROXY_BEFORE" ] && [ "$PROXY_BEFORE" != "$(cat "$PROXY_UNIT")" ]; then
+    # windlass.service requires the proxy, so a running panel restarts with it.
+    systemctl restart windlass-docker-proxy
+    ok "Docker proxy restarted with its new settings"
+  fi
   systemctl enable --now windlass
   if [ "$UPGRADE" = "1" ]; then
     systemctl restart windlass

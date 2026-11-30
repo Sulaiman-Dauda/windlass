@@ -14,7 +14,7 @@ curl -fsS http://127.0.0.1:8080/api/v1/system/health
 
 - [ ] All four services are active.
 - [ ] The health response contains `"status":"ok"`.
-- [ ] `curl http://127.0.0.1:2375/auth` returns 403.
+- [ ] `curl http://127.0.0.1:2375/swarm` returns 403.
 - [ ] `sudo -u windlass docker -H unix:///var/run/docker.sock info` is denied.
 - [ ] Claim the instance at the temporary port-8080 URL or through an SSH tunnel.
 
