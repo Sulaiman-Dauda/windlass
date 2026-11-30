@@ -19,6 +19,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
@@ -200,4 +201,88 @@ func TestMissingVolumeIsSkippedRealDocker(t *testing.T) {
 	if _, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); !cerrdefs.IsNotFound(err) {
 		t.Fatalf("inspect = %v; the backup created the volume", err)
 	}
+}
+
+// A restore refuses a volume another project claims: by its compose label,
+// or by a stopped container from outside the project that mounts it.
+// Nothing changes either way.
+func TestRestoreRefusesAnotherProjectsVolumeRealDocker(t *testing.T) {
+	f, ctx, name := volumeFS(t)
+	cli, err := f.l.docker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.l.volumeRun(ctx, name, "sh", "-c", "echo mine > "+helperMount+"/a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.EnsureProject(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "shop", "compose.yaml", []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "shop", agent.ArchiveReq{Volumes: []agent.ArchiveVolume{{Key: "uploads", Name: name}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile(ctx, "shop", "compose.yaml", []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := volumeState(t, f, ctx, name)
+	refused := func(what, msg string) {
+		t.Helper()
+		err := f.RestoreProject(ctx, "shop", info.Path, []string{"uploads"})
+		if err == nil || !strings.Contains(err.Error(), msg) {
+			t.Fatalf("%s: restore = %v, want %q", what, err, msg)
+		}
+		if got, _ := f.ReadFile(ctx, "shop", "compose.yaml"); string(got) != "changed\n" {
+			t.Fatalf("%s: compose.yaml = %q; the refused restore changed the project", what, got)
+		}
+		if got := volumeState(t, f, ctx, name); !slices.Equal(got, want) {
+			t.Fatalf("%s: the volume changed", what)
+		}
+	}
+
+	// A stopped container from another project mounts it.
+	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{Image: copyHelperImage, Cmd: []string{"true"},
+			Labels: map[string]string{labelComposeProject: "blog"}},
+		HostConfig: &container.HostConfig{NetworkMode: "none",
+			Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/data"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused("stopped container", "not in project shop")
+	removeHelper(ctx, cli, created.ID)
+
+	// The same container in this project does not stop it.
+	created, err = cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{Image: copyHelperImage, Cmd: []string{"true"},
+			Labels: map[string]string{labelComposeProject: "shop"}},
+		HostConfig: &container.HostConfig{NetworkMode: "none",
+			Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/data"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.l.checkVolumesFree(ctx, "shop", []archivedVolume{{Key: "uploads", Name: name}}); err != nil {
+		t.Fatalf("a stopped container in this project: %v", err)
+	}
+	removeHelper(ctx, cli, created.ID)
+
+	// The volume Docker has is labelled for another project.
+	if _, err := cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: map[string]string{labelComposeProject: "blog"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.l.volumeRun(ctx, name, "sh", "-c", "echo mine > "+helperMount+"/a"); err != nil {
+		t.Fatal(err)
+	}
+	refused("labelled volume", "belongs to project blog")
 }

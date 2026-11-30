@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -203,6 +204,34 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 
 	var info agent.ArchiveInfo
 	var unreadable []string
+	// One Docker file helper serves the whole backup, started the first
+	// time a path needs it.
+	var helper *fileHelper
+	var helperErr error
+	getHelper := func() (*fileHelper, error) {
+		if helper == nil && helperErr == nil {
+			helper, helperErr = f.l.newFileHelper(ctx, dir, true, nil)
+		}
+		return helper, helperErr
+	}
+	defer func() {
+		if helper != nil {
+			helper.close()
+		}
+	}()
+	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid fits in 32 bits
+	// foreign reports a directory or file another user owns, such as one a
+	// container wrote. It is copied through Docker, which keeps its owner;
+	// archived here it would come back owned by this user. When the helper
+	// cannot run it is archived here as before.
+	foreign := func(fi os.FileInfo) bool {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid == euid || (!fi.IsDir() && !fi.Mode().IsRegular()) {
+			return false
+		}
+		_, err := getHelper()
+		return err == nil
+	}
 	walkErr := filepath.Walk(dir, func(p string, fi os.FileInfo, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -262,6 +291,10 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 			unreadable = append(unreadable, slash)
 			return filepath.SkipDir
 		}
+		if foreign(fi) {
+			unreadable = append(unreadable, slash)
+			return skipEntry(fi)
+		}
 		// A socket, pipe or device holds no data a restore could give back,
 		// and FileInfoHeader refuses a socket outright, failing the backup.
 		var link string
@@ -298,7 +331,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	})
 	if walkErr == nil && len(unreadable) > 0 {
 		var owned []agent.SkippedPath
-		info.Owned, owned, walkErr = f.archiveOwned(ctx, tw, dir, unreadable, skip)
+		info.Owned, owned, walkErr = archiveOwned(ctx, tw, getHelper, unreadable, skip)
 		info.Skipped = append(info.Skipped, owned...)
 	}
 	if walkErr == nil {
@@ -350,16 +383,16 @@ func skipEntry(fi os.FileInfo) error {
 	return nil
 }
 
-// archiveOwned copies the paths this user cannot read into tw through the
-// Docker file helper, keeping their owners and modes. When the helper cannot
+// archiveOwned copies the paths this user cannot read, or does not own, into
+// tw through the Docker file helper, keeping their owners and modes. When the helper cannot
 // run, each path is returned as skipped, with why, rather than failing the
 // whole backup.
 //
 // A path to skip inside one of them, such as a database's data under a
 // directory its container owns, is left out of the copy and returned as
 // skipped.
-func (f fsLocal) archiveOwned(ctx context.Context, tw *tar.Writer, dir string, rels []string, skip map[string]string) ([]string, []agent.SkippedPath, error) {
-	h, err := f.l.newFileHelper(ctx, dir, true, nil)
+func archiveOwned(ctx context.Context, tw *tar.Writer, getHelper func() (*fileHelper, error), rels []string, skip map[string]string) ([]string, []agent.SkippedPath, error) {
+	h, err := getHelper()
 	if err != nil {
 		if !errors.Is(err, errNoHelper) {
 			return nil, nil, err
@@ -371,7 +404,6 @@ func (f fsLocal) archiveOwned(ctx context.Context, tw *tar.Writer, dir string, r
 		}
 		return nil, skipped, nil
 	}
-	defer h.close()
 	var skipped []agent.SkippedPath
 	leaveOut := func(name string) bool {
 		for p, reason := range skip {
@@ -566,7 +598,7 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	for _, key := range volumes {
 		want[key] = true
 	}
-	hasOwned, err := extractArchive(ctx, clean, staging, owned, volumeSpool{vols, want})
+	ex, err := extractArchive(ctx, clean, staging, owned, volumeSpool{vols, want})
 	for _, c := range []*os.File{owned, vols} {
 		if cerr := c.Close(); err == nil {
 			err = cerr
@@ -583,26 +615,41 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	if err != nil {
 		return err
 	}
-	if err := f.l.checkVolumesFree(ctx, putBack); err != nil {
+	if err := f.l.checkVolumesFree(ctx, project, putBack); err != nil {
 		return err
 	}
 	var ownedKinds map[string]byte
-	if hasOwned {
+	if ex.hasOwned {
 		if ownedKinds, err = tarKinds(owned.Name()); err != nil {
 			return err
 		}
 	}
+	// A path a container owns that the archive does not hold is kept, as a
+	// path the backup left out is: deleting it would pull files from under
+	// a running container, such as a database added since the backup.
+	lacking, err := ownedNotInArchive(dir, staging, m.Skipped, ownedKinds)
+	if err != nil {
+		return err
+	}
 	// Every check runs before the first move, so a refusal changes nothing.
-	keep, err := planCarry(dir, staging, m.Skipped, ownedKinds)
+	keep, err := planCarry(dir, staging, append(slices.Clone(m.Skipped), lacking...), ownedKinds)
 	if err != nil {
 		return err
 	}
 
 	// From here a failure puts back what was carried out of the project.
 	var carried []string
+	modesSet := false
 	fail := func(err error) error {
 		if errors.Is(err, errStranded) {
 			keepStaging = true
+		}
+		// A folder archived without write access would stop a carried path
+		// moving back out.
+		if modesSet {
+			if werr := f.stagingWritable(staging, ex.dirs); werr != nil {
+				err = fmt.Errorf("%w; make the restore's folders writable again: %w", err, werr)
+			}
 		}
 		if uerr := f.uncarry(ctx, dir, staging, carried); uerr != nil {
 			keepStaging = true
@@ -619,16 +666,23 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		}
 		carried = append(carried, rel)
 	}
-	if hasOwned {
+	if ex.hasOwned {
 		if err := f.restoreOwned(ctx, staging, owned.Name()); err != nil {
 			return fail(err)
 		}
 	}
 	// Volumes go last before the swap: undoing them is a move inside each
 	// volume, and the swap is one rename.
-	put, err := f.l.putVolumes(ctx, vols.Name(), putBack)
+	put, err := f.l.putVolumes(ctx, project, vols.Name(), putBack)
 	if err != nil {
 		return fail(err)
+	}
+	// Modes just before the swap, once nothing more is written into
+	// staging. The project directory itself is not in the archive, so
+	// staging takes its mode.
+	modesSet = true
+	if err := f.stagingModes(dir, staging, ex.dirs); err != nil {
+		return fail(f.l.undoVolumes(ctx, put, err))
 	}
 	if err := f.swapDir(ctx, staging, dir); err != nil {
 		if !errors.Is(err, agent.ErrRestoreLeftover) {
@@ -643,6 +697,152 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	}
 	if err := f.l.dropVolumeHolds(ctx, put); err != nil {
 		return fmt.Errorf("%w: volumes: %w", agent.ErrRestoreLeftover, err)
+	}
+	return nil
+}
+
+// ownedNotInArchive lists the outermost directories of the live project at
+// dir that another user owns, or this user cannot read, and that the archive
+// extracted to staging does not hold: not as a file there, not as an owned
+// entry at or under it, and not inside a path the archive left out. A held
+// directory is looked inside, so a database added within one since the
+// backup is found. Only directories are kept: that is what a database
+// writes to, and a file a container wrote since the backup, such as one
+// planted in uploads, goes with the restore as any other file does.
+func ownedNotInArchive(dir, staging string, skipped []agent.SkippedPath, owned map[string]byte) ([]agent.SkippedPath, error) {
+	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid fits in 32 bits
+	var out []agent.SkippedPath
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == "." {
+			return err
+		}
+		slash := filepath.ToSlash(rel)
+		if slices.ContainsFunc(skipped, func(s agent.SkippedPath) bool { return atOrUnder(slash, path.Clean(s.Path)) }) {
+			return skipDirEntry(d)
+		}
+		// A file a running app deleted mid-walk is no obstacle.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		mine := err == nil
+		if err != nil && (d == nil || !d.IsDir() || !errors.Is(err, fs.ErrPermission)) {
+			return err
+		}
+		if mine {
+			if !d.IsDir() && !d.Type().IsRegular() {
+				return nil
+			}
+			fi, err := d.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			mine = !ok || st.Uid == euid
+		}
+		if mine {
+			return nil
+		}
+		// A path the archive left out lies inside: it is kept on its own,
+		// and two kept paths may not nest.
+		if slices.ContainsFunc(skipped, func(s agent.SkippedPath) bool { return atOrUnder(path.Clean(s.Path), slash) }) {
+			return nil
+		}
+		held := inStaging(staging, rel)
+		for name := range owned {
+			if atOrUnder(name, slash) {
+				held = true
+				break
+			}
+		}
+		if held {
+			// Looked inside when it can be read; one this user cannot list
+			// comes back with err set, and stops there.
+			if err == nil && d.IsDir() {
+				return nil
+			}
+			return skipDirEntry(d)
+		}
+		if d.IsDir() {
+			out = append(out, agent.SkippedPath{Path: slash, Kind: agent.SkipRequested,
+				Reason: "a container owns it and the backup does not hold it"})
+		}
+		return skipDirEntry(d)
+	})
+	return out, err
+}
+
+// inStaging reports whether staging holds rel, with every folder on the way
+// a real folder: a link on the way would be followed, perhaps out of
+// staging, and say a path is held that is not.
+func inStaging(staging, rel string) bool {
+	p := staging
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return false
+		}
+		if i < len(parts)-1 && !fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func skipDirEntry(d fs.DirEntry) error {
+	if d != nil && d.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
+// stagingModes gives staging's directories their archived modes and
+// staging itself the mode of the project directory it replaces.
+func (f fsLocal) stagingModes(dir, staging string, dirs []dirMode) error {
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := setDirModes(root, dirs); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(dir); err == nil {
+		return os.Chmod(staging, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// stagingWritable gives staging's archived folders owner access again, as
+// they were made during the restore, so a failed one can move carried
+// paths back. Shallowest first, so each folder can be reached.
+func (f fsLocal) stagingWritable(staging string, dirs []dirMode) error {
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if fi, err := os.Stat(staging); err == nil {
+		if err := os.Chmod(staging, fi.Mode().Perm()|0o700); err != nil {
+			return err
+		}
+	}
+	sorted := slices.Clone(dirs)
+	slices.SortFunc(sorted, func(a, b dirMode) int {
+		return strings.Count(a.rel, string(filepath.Separator)) - strings.Count(b.rel, string(filepath.Separator))
+	})
+	for _, d := range sorted {
+		if err := root.Chmod(d.rel, d.mode|0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -846,6 +1046,9 @@ func (f fsLocal) uncarry(ctx context.Context, dir, staging string, carried []str
 	return errors.Join(errs...)
 }
 
+// swapFault, set only by tests, fails the swap before it moves anything.
+var swapFault func() error
+
 // shiftFault, set only by tests, fails a shift of the rel it names.
 var shiftFault func(rel string) error
 
@@ -951,6 +1154,34 @@ func (f fsLocal) removeTree(ctx context.Context, parent, p string) error {
 	return nil
 }
 
+// extracted is what extractArchive reports: whether the archive held owned
+// entries, and the directories it made with their archived modes.
+type extracted struct {
+	hasOwned bool
+	dirs     []dirMode
+}
+
+type dirMode struct {
+	rel  string
+	mode fs.FileMode
+}
+
+// setDirModes gives each directory its archived mode, deepest first, so a
+// directory that loses its write bit has nothing left to take in. Setuid,
+// setgid and sticky bits are not given back, as for files.
+func setDirModes(root *os.Root, dirs []dirMode) error {
+	sorted := slices.Clone(dirs)
+	slices.SortFunc(sorted, func(a, b dirMode) int {
+		return strings.Count(b.rel, string(filepath.Separator)) - strings.Count(a.rel, string(filepath.Separator))
+	})
+	for _, d := range sorted {
+		if err := root.Chmod(d.rel, d.mode); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("restore the mode of %s: %w", filepath.ToSlash(d.rel), err)
+		}
+	}
+	return nil
+}
+
 // extractArchive unpacks the archive at src into the empty dir dst. Every
 // write goes through a root on dst and symlinks are made last, so no entry
 // can be written through a link, wherever it points. Entries the archive
@@ -958,26 +1189,31 @@ func (f fsLocal) removeTree(ctx context.Context, parent, p string) error {
 // caller to put back with their owners; it reports whether there were any.
 // Entries of the volumes vols wants are written as a tar to vols.w, and
 // those of other volumes are read past; none lands in dst.
-func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols volumeSpool) (bool, error) {
+//
+// Directories are made writable for the restore; their archived modes are
+// returned for setDirModes once nothing more is written into dst. The gzip
+// stream is read to its end, so its checksum is checked: tar stops at its
+// end blocks, and damaged bytes that still inflate would pass unseen.
+func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols volumeSpool) (extracted, error) {
 	in, err := os.Open(src) // #nosec G304 -- the caller checks src is in the backups dir
 	if err != nil {
-		return false, err
+		return extracted{}, err
 	}
 	defer in.Close()
 	gz, err := gzip.NewReader(in)
 	if err != nil {
-		return false, err
+		return extracted{}, err
 	}
 	defer gz.Close()
 	root, err := os.OpenRoot(dst)
 	if err != nil {
-		return false, err
+		return extracted{}, err
 	}
 	defer root.Close()
 
 	ow := tar.NewWriter(owned)
 	vw := tar.NewWriter(vols.w)
-	hasOwned := false
+	var out extracted
 	tr := tar.NewReader(ctxReader{ctx, gz})
 	var links []*tar.Header
 	// Docker writes owned entries as root and follows links on the way, so
@@ -985,27 +1221,30 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 	var ownedNames, ownedLinks []string
 	for {
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return extracted{}, ctx.Err()
 		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			if _, err := io.Copy(io.Discard, ctxReader{ctx, gz}); err != nil {
+				return extracted{}, fmt.Errorf("the archive is damaged: %w", err)
+			}
 			break
 		}
 		if err != nil {
-			return false, err
+			return extracted{}, err
 		}
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false, fmt.Errorf("archive contains invalid path %q", hdr.Name)
+			return extracted{}, fmt.Errorf("archive contains invalid path %q", hdr.Name)
 		}
 		slash := filepath.ToSlash(rel)
 		if key, ok := hdr.PAXRecords[volumeRecord]; ok {
 			if !volumeKeyPattern.MatchString(key) || !atOrUnder(slash, volumePrefix(key)) {
-				return false, fmt.Errorf("archive has volume entry %q outside volume %q", hdr.Name, key)
+				return extracted{}, fmt.Errorf("archive has volume entry %q outside volume %q", hdr.Name, key)
 			}
 			if vols.want[key] {
 				if err := copyVolumeEntry(vw, hdr, tr); err != nil {
-					return false, err
+					return extracted{}, err
 				}
 			}
 			continue
@@ -1018,9 +1257,9 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 		}
 		if hdr.PAXRecords[ownedRecord] != "" {
 			if err := copyOwnedEntry(ow, hdr, tr); err != nil {
-				return false, err
+				return extracted{}, err
 			}
-			hasOwned = true
+			out.hasOwned = true
 			ownedNames = append(ownedNames, rel)
 			switch hdr.Typeflag {
 			case tar.TypeSymlink:
@@ -1034,11 +1273,12 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := root.MkdirAll(rel, 0o750); err != nil {
-				return false, err
+				return extracted{}, err
 			}
+			out.dirs = append(out.dirs, dirMode{rel, fs.FileMode(hdr.Mode & 0o777)})
 		case tar.TypeReg:
 			if err := extractFile(root, rel, hdr, tr); err != nil {
-				return false, err
+				return extracted{}, err
 			}
 		case tar.TypeSymlink:
 			// Archives made before v0.64 wrote every link with an empty
@@ -1052,10 +1292,10 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 		}
 	}
 	if err := ow.Close(); err != nil {
-		return false, err
+		return extracted{}, err
 	}
 	if err := vw.Close(); err != nil {
-		return false, err
+		return extracted{}, err
 	}
 	// A link under another link of the archive would be made through it,
 	// and two links of one name would leave the last; neither comes from
@@ -1064,13 +1304,13 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 	for _, hdr := range links {
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if names[rel] {
-			return false, fmt.Errorf("archive has two links at %q", hdr.Name)
+			return extracted{}, fmt.Errorf("archive has two links at %q", hdr.Name)
 		}
 		names[rel] = true
 	}
 	for _, rel := range ownedLinks {
 		if names[rel] {
-			return false, fmt.Errorf("archive has two links at %q", filepath.ToSlash(rel))
+			return extracted{}, fmt.Errorf("archive has two links at %q", filepath.ToSlash(rel))
 		}
 		names[rel] = true
 	}
@@ -1084,24 +1324,24 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols 
 	}
 	for _, hdr := range links {
 		if up := under(filepath.Clean(filepath.FromSlash(hdr.Name))); up != "" {
-			return false, fmt.Errorf("archive has link %q inside link %q", hdr.Name, filepath.ToSlash(up))
+			return extracted{}, fmt.Errorf("archive has link %q inside link %q", hdr.Name, filepath.ToSlash(up))
 		}
 	}
 	for _, rel := range ownedNames {
 		if up := under(rel); up != "" {
-			return false, fmt.Errorf("archive has %q inside link %q", filepath.ToSlash(rel), filepath.ToSlash(up))
+			return extracted{}, fmt.Errorf("archive has %q inside link %q", filepath.ToSlash(rel), filepath.ToSlash(up))
 		}
 	}
 	for _, hdr := range links {
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
-			return false, err
+			return extracted{}, err
 		}
 		if err := root.Symlink(hdr.Linkname, rel); err != nil {
-			return false, err
+			return extracted{}, err
 		}
 	}
-	return hasOwned, nil
+	return out, nil
 }
 
 // copyVolumeEntry writes one volume entry to vw as it was archived. Only
@@ -1177,6 +1417,12 @@ func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error 
 		_ = w.Close()
 		return fmt.Errorf("restore %s: %w", hdr.Name, err)
 	}
+	// OpenFile's mode passes through the umask, which under the service's
+	// 0077 would make a 0644 file 0600.
+	if err := w.Chmod(fs.FileMode(hdr.Mode & 0o777)); err != nil {
+		_ = w.Close()
+		return err
+	}
 	return w.Close()
 }
 
@@ -1184,6 +1430,11 @@ func extractFile(root *os.Root, rel string, hdr *tar.Header, r io.Reader) error 
 // only deleted once staging is in place, so a failure part way leaves the
 // project as it was rather than half deleted.
 func (f fsLocal) swapDir(ctx context.Context, staging, dir string) error {
+	if swapFault != nil {
+		if err := swapFault(); err != nil {
+			return err
+		}
+	}
 	if err := f.checkRemovable(ctx, dir); err != nil {
 		return err
 	}

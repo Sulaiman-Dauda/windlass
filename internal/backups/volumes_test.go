@@ -94,6 +94,31 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		}
 	})
 
+	t.Run("dump taken keeps the database's other volumes", func(t *testing.T) {
+		s, ag, _ := newRunEnv(t)
+		volumeProject(ag)
+		cfg := ag.Resolved["shop"]
+		db := cfg.Services["db"]
+		db.Mounts = append(slices.Clone(db.Mounts), agent.Mount{Type: "volume", Source: "pgwal", Target: "/wal-archive"})
+		cfg.Services["db"] = db
+		cfg.Volumes["pgwal"] = agent.ResolvedVolume{Name: "shop_pgwal"}
+		ag.VolumeFiles["shop_pgwal"] = map[string][]byte{"000001": []byte("wal")}
+		ag.Volumes["shop_pgwal"] = 3
+		ag.Containers = []agent.Container{web, pg}
+		ag.ExecScripts["pg"] = fake.ExecScript{Output: "CREATE TABLE marker;"}
+		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		vols := DecodeVolumes(rec.Volumes)
+		if v := volumeByKey(t, vols, "pgdata"); v.Status != agent.VolumeSkipped {
+			t.Errorf("pgdata = %+v, want skipped", v)
+		}
+		if v := volumeByKey(t, vols, "pgwal"); v.Status != agent.VolumeIncluded {
+			t.Errorf("pgwal = %+v, want included: the dump does not cover it", v)
+		}
+	})
+
 	t.Run("no dump", func(t *testing.T) {
 		s, ag, _ := newRunEnv(t)
 		volumeProject(ag)
@@ -277,6 +302,7 @@ func TestPruneableKeepsLastWholeVolume(t *testing.T) {
 		{"one kept whole", []db.Backup{row(5, bad), row(4, ok), row(3, ok)}, 2, []int64{3}},
 		{"no whole copy left", []db.Backup{row(5, bad), row(4, bad), row(3, bad)}, 1, []int64{4, 3}},
 		{"no volumes", []db.Backup{row(5), row(4), row(3)}, 1, []int64{4, 3}},
+		{"config unreadable", []db.Backup{row(5, agent.VolumeResult{Status: agent.VolumeFailed, Reason: "no compose"}), row(4, ok), row(3, ok)}, 1, []int64{3}},
 		{"under the count", []db.Backup{row(5, bad)}, 2, nil},
 	}
 	for _, c := range cases {

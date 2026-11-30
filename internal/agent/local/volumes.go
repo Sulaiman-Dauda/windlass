@@ -321,11 +321,12 @@ func planVolumes(m archiveManifest, keys []string) ([]archivedVolume, error) {
 	return out, nil
 }
 
-// checkVolumesFree refuses volumes a container that is not stopped mounts,
-// in any project, and a Docker disk without room for them. A volume's old
+// checkVolumesFree refuses volumes that another project's containers or
+// labels claim, or that a running container mounts, and a Docker disk
+// without room for them. A volume's old
 // contents stay in it until the restore is in place, so the room needed is
 // the restored size on top of what is there.
-func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) error {
+func (l *Local) checkVolumesFree(ctx context.Context, project string, vols []archivedVolume) error {
 	if len(vols) == 0 {
 		return nil
 	}
@@ -336,7 +337,10 @@ func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) err
 	var need int64
 	for _, v := range vols {
 		need += v.Size
-		if err := volumeUsers(ctx, cli, v.Name); err != nil {
+		if err := volumeClaimed(ctx, cli, v, project); err != nil {
+			return fmt.Errorf("stopped before changing anything: %w", err)
+		}
+		if err := volumeUsers(ctx, cli, v.Name, project); err != nil {
 			return fmt.Errorf("stopped before changing anything: %w", err)
 		}
 		if err := l.checkLeftover(ctx, cli, v.Name); err != nil {
@@ -353,9 +357,31 @@ func (l *Local) checkVolumesFree(ctx context.Context, vols []archivedVolume) err
 	return nil
 }
 
-// volumeUsers refuses a volume that a container which is not stopped
-// mounts, in any project.
-func volumeUsers(ctx context.Context, cli *client.Client, name string) error {
+// volumeClaimed refuses a volume whose compose label, in the archive or on
+// the volume Docker has, names a project other than project: the restore
+// would replace another project's data.
+func volumeClaimed(ctx context.Context, cli *client.Client, v archivedVolume, project string) error {
+	if p := v.Labels[labelComposeProject]; p != "" && p != project {
+		return fmt.Errorf("the backup's volume %s belongs to project %s, not %s", v.Name, p, project)
+	}
+	insp, err := cli.VolumeInspect(ctx, v.Name, client.VolumeInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect volume %s: %w", v.Name, err)
+	}
+	if p := insp.Volume.Labels[labelComposeProject]; p != "" && p != project {
+		return fmt.Errorf("volume %s belongs to project %s, not %s", v.Name, p, project)
+	}
+	return nil
+}
+
+// volumeUsers refuses a volume that a running container mounts, in any
+// project, or that a stopped container outside project mounts: that
+// container would start again on data that is not its own. Windlass's own
+// helpers are left to their cleanup.
+func volumeUsers(ctx context.Context, cli *client.Client, name, project string) error {
 	list, err := cli.ContainerList(ctx, client.ContainerListOptions{
 		All: true, Filters: make(client.Filters).Add("volume", name),
 	})
@@ -363,13 +389,17 @@ func volumeUsers(ctx context.Context, cli *client.Client, name string) error {
 		return fmt.Errorf("list the containers using volume %s: %w", name, err)
 	}
 	for _, c := range list.Items {
-		switch c.State {
-		case "exited", "created", "dead":
-			continue
-		}
 		id := c.ID
 		if len(c.Names) > 0 {
 			id = strings.TrimPrefix(c.Names[0], "/")
+		}
+		switch c.State {
+		case "exited", "created", "dead":
+			if c.Labels[labelComposeProject] == project || c.Labels["windlass.helper"] != "" {
+				continue
+			}
+			return fmt.Errorf("stopped container %s, which is not in project %s, uses volume %s; remove it, then restore again",
+				id, project, name)
 		}
 		return fmt.Errorf("container %s (%s) uses volume %s; stop the services that use it, then restore again",
 			id, c.State, name)
@@ -455,10 +485,10 @@ const volumeHoldPrefix = ".windlass-replaced-"
 // putVolumes puts each volume of vols back from the volume tar at src. On a
 // failure every volume it changed is undone, and the error says if one could
 // not be.
-func (l *Local) putVolumes(ctx context.Context, src string, vols []archivedVolume) ([]putVolume, error) {
+func (l *Local) putVolumes(ctx context.Context, project, src string, vols []archivedVolume) ([]putVolume, error) {
 	var done []putVolume
 	for _, v := range vols {
-		p, err := l.putVolume(ctx, src, v)
+		p, err := l.putVolume(ctx, project, src, v)
 		if err != nil {
 			if p != nil {
 				done = append(done, *p)
@@ -473,7 +503,7 @@ func (l *Local) putVolumes(ctx context.Context, src string, vols []archivedVolum
 // putVolume moves the volume's contents aside, or creates it when Docker has
 // none, and copies the archive's entries in. A non-nil putVolume says what
 // to undo, even with an error.
-func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*putVolume, error) {
+func (l *Local) putVolume(ctx context.Context, project, src string, v archivedVolume) (*putVolume, error) {
 	cli, err := l.helperReady(ctx)
 	if err != nil {
 		return nil, err
@@ -492,7 +522,7 @@ func (l *Local) putVolume(ctx context.Context, src string, v archivedVolume) (*p
 		return nil, err
 	default:
 		// A deploy may have started a service since the restore checked.
-		if err := volumeUsers(ctx, cli, v.Name); err != nil {
+		if err := volumeUsers(ctx, cli, v.Name, project); err != nil {
 			return nil, err
 		}
 		token := make([]byte, 6)
