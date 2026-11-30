@@ -12,7 +12,7 @@ import (
 
 const createBackup = `-- name: CreateBackup :one
 INSERT INTO backups (project_id, kind, destination) VALUES (?, ?, ?)
-RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256
+RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256, encrypted_to
 `
 
 type CreateBackupParams struct {
@@ -44,6 +44,7 @@ func (q *Queries) CreateBackup(ctx context.Context, arg CreateBackupParams) (Bac
 		&i.VerifyTables,
 		&i.VerifyRows,
 		&i.Sha256,
+		&i.EncryptedTo,
 	)
 	return i, err
 }
@@ -61,6 +62,7 @@ const finishBackup = `-- name: FinishBackup :exec
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
     verify_status = ?, verify_detail = ?, verify_tables = ?, verify_rows = ?, sha256 = ?,
+    encrypted_to = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?
 `
@@ -79,6 +81,7 @@ type FinishBackupParams struct {
 	VerifyTables sql.NullInt64
 	VerifyRows   sql.NullInt64
 	Sha256       string
+	EncryptedTo  string
 	ID           int64
 }
 
@@ -97,13 +100,14 @@ func (q *Queries) FinishBackup(ctx context.Context, arg FinishBackupParams) erro
 		arg.VerifyTables,
 		arg.VerifyRows,
 		arg.Sha256,
+		arg.EncryptedTo,
 		arg.ID,
 	)
 	return err
 }
 
 const getBackup = `-- name: GetBackup :one
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256 FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256, b.encrypted_to FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ? AND b.id = ?
 `
@@ -136,6 +140,7 @@ func (q *Queries) GetBackup(ctx context.Context, arg GetBackupParams) (Backup, e
 		&i.VerifyTables,
 		&i.VerifyRows,
 		&i.Sha256,
+		&i.EncryptedTo,
 	)
 	return i, err
 }
@@ -163,7 +168,7 @@ func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (Backu
 }
 
 const listBackupsForPrune = `-- name: ListBackupsForPrune :many
-SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256 FROM backups
+SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256, encrypted_to FROM backups
 WHERE project_id = ? AND status = 'done' AND destination = ?
 ORDER BY id DESC
 `
@@ -202,6 +207,7 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 			&i.VerifyTables,
 			&i.VerifyRows,
 			&i.Sha256,
+			&i.EncryptedTo,
 		); err != nil {
 			return nil, err
 		}
@@ -397,7 +403,7 @@ func (q *Queries) ListLatestVerifyProblems(ctx context.Context) ([]ListLatestVer
 }
 
 const listProjectBackups = `-- name: ListProjectBackups :many
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256 FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256, b.encrypted_to FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ?
 ORDER BY b.id DESC
@@ -433,6 +439,7 @@ func (q *Queries) ListProjectBackups(ctx context.Context, name string) ([]Backup
 			&i.VerifyTables,
 			&i.VerifyRows,
 			&i.Sha256,
+			&i.EncryptedTo,
 		); err != nil {
 			return nil, err
 		}

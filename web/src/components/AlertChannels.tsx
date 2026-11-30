@@ -53,6 +53,7 @@ const EVENT_LABEL: Record<string, string> = {
   no_backup: "No recent backup",
   backup_failed: "Backup failed",
   backup_unverified: "Backup failed its restore check",
+  backup_key_changed: "Backup encryption key changed",
   proxy: "Proxy problem",
   update: "Update available",
   drift: "Files changed since deploy",

@@ -3,6 +3,7 @@ package attention
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/windlass-dev/windlass/internal/agent"
 	"github.com/windlass-dev/windlass/internal/agent/fake"
+	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/store"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
@@ -559,5 +561,72 @@ func TestBackupUnverified(t *testing.T) {
 	}
 	if items[1].Tone != ToneWarn || items[1].Title != "wiki: the database dump's restore check could not run" {
 		t.Errorf("wiki = %+v", items[1])
+	}
+}
+
+func TestBackupKeyChanged(t *testing.T) {
+	const keyA = "age1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1111"
+	const keyB = "age1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2222"
+	ctx := context.Background()
+	now := time.Now().UTC()
+	at := func(ago time.Duration) string { return now.Add(-ago).Format(time.RFC3339) }
+	tests := []struct {
+		name   string
+		rec    *backups.KeysUsed
+		raw    string
+		title  string
+		detail []string
+	}{
+		{name: "nothing recorded"},
+		{name: "first plain backup", rec: &backups.KeysUsed{Project: "shop"}},
+		{
+			name: "turned on", rec: &backups.KeysUsed{Keys: keyA, Project: "shop", Changed: at(time.Hour)},
+			title: "Backups are now encrypted", detail: []string{"encrypted to age1aaaaaa…aa1111", "First seen on shop's backup of "},
+		},
+		{
+			name: "turned off", rec: &backups.KeysUsed{Previous: keyA, Project: "shop", Changed: at(time.Hour)},
+			title: "Backups are no longer encrypted", detail: []string{"Before, they were encrypted to age1aaaaaa…aa1111"},
+		},
+		{
+			name: "swapped", rec: &backups.KeysUsed{Keys: keyB + "\n" + keyA, Previous: keyA, Project: "blog", Changed: at(6 * 24 * time.Hour)},
+			title:  "Backups are encrypted to a new key",
+			detail: []string{"age1bbbbbb…bb2222 and age1aaaaaa…aa1111, before to age1aaaaaa…aa1111", "blog's backup"},
+		},
+		{name: "a week on", rec: &backups.KeysUsed{Keys: keyA, Previous: keyB, Project: "shop", Changed: at(7 * 24 * time.Hour)}},
+		// An unreadable record is skipped, not the whole list.
+		{name: "unreadable", raw: "{"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tt.rec != nil || tt.raw != "" {
+				raw, _ := json.Marshal(tt.rec)
+				if tt.raw != "" {
+					raw = []byte(tt.raw)
+				}
+				if err := e.q.SetSetting(ctx, db.SetSettingParams{Key: backups.KeysUsedSetting, Value: string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			items := e.list(t)
+			if tt.title == "" {
+				if len(items) != 0 {
+					t.Fatalf("items = %s", kinds(items))
+				}
+				return
+			}
+			if len(items) != 1 {
+				t.Fatalf("items = %s", kinds(items))
+			}
+			it := items[0]
+			if it.Kind != KindBackupKeyChanged || it.Title != tt.title || it.Tone != ToneWarn || it.Link != "/settings/backups" {
+				t.Fatalf("item = %+v", it)
+			}
+			for _, d := range tt.detail {
+				if !strings.Contains(it.Detail, d) {
+					t.Errorf("detail %q lacks %q", it.Detail, d)
+				}
+			}
+		})
 	}
 }

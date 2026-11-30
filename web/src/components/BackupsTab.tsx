@@ -5,12 +5,12 @@ import { api } from "../api/client";
 import { useCan } from "../api/auth";
 import { Button } from "../ui/Button";
 import { Card, CardHeader, CardFooter } from "../ui/Card";
-import { Field, Input, Select, Switch } from "../ui/Field";
-import { StatusPill } from "../ui/Badge";
+import { Field, Input, Select, Switch, Textarea } from "../ui/Field";
+import { StatusPill, Tag } from "../ui/Badge";
 import { Skeleton } from "../ui/Skeleton";
 import { Modal, useConfirm } from "../ui/Modal";
 import { useToast, errorText } from "../ui/Toast";
-import { formatBytes, formatDateTime, timeAgo } from "../ui/format";
+import { formatBytes, formatDateTime, shortKey, timeAgo } from "../ui/format";
 
 interface Backup {
   id: number;
@@ -29,6 +29,8 @@ interface Backup {
   /** What the restore check of the database dump found; absent when none was asked for. */
   verify?: "verified" | "unverified" | "not_run" | "nothing";
   verify_detail?: string;
+  /** The age public keys the archive was encrypted to; absent when it is plain. */
+  encrypted_to?: string[];
   created_at: string;
 }
 
@@ -78,17 +80,23 @@ export default function BackupsTab({ project }: { project: string }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: key }),
   });
   const restore = useMutation({
-    mutationFn: ({ id, volumes }: { id: number; volumes: string[] }) =>
-      api(`/projects/${project}/backups/${id}/restore`, { method: "POST", body: JSON.stringify({ volumes }) }),
+    mutationFn: ({ id, volumes, identity }: { id: number; volumes: string[]; identity: string }) =>
+      api(`/projects/${project}/backups/${id}/restore`, {
+        method: "POST",
+        body: JSON.stringify({ volumes, identity }),
+      }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["projects", project] }),
   });
   // The backup whose restore dialog is open, when it holds volumes.
   const [restoring, setRestoring] = useState<Backup | null>(null);
 
-  const runRestore = (b: Backup, volumes: string[]) =>
+  // The secret key is sent once and not kept: the mutation is reset when it
+  // settles, so its variables no longer hold it.
+  const runRestore = (b: Backup, volumes: string[], identity = "") =>
     restore.mutate(
-      { id: b.id, volumes },
+      { id: b.id, volumes, identity },
       {
+        onSettled: () => restore.reset(),
         onSuccess: () => {
           setRestoring(null);
           toast.ok(
@@ -103,7 +111,7 @@ export default function BackupsTab({ project }: { project: string }) {
     );
 
   const doRestore = async (b: Backup) => {
-    if (restorable(b).length > 0) {
+    if (restorable(b).length > 0 || b.encrypted_to?.length) {
       setRestoring(b);
       return;
     }
@@ -200,7 +208,14 @@ export default function BackupsTab({ project }: { project: string }) {
                       {b.volumes?.map((v) => <VolumeLine key={v.key} v={v} />)}
                       {b.status === "done" && b.verify && <VerifyLine b={b} />}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-fg2">{b.destination === "s3" ? "S3" : "This server"}</td>
+                    <td className="whitespace-nowrap px-4 py-3 text-fg2">
+                      {b.destination === "s3" ? "S3" : "This server"}
+                      {b.encrypted_to?.length ? (
+                        <Tag className="ml-2" tone="accent">
+                          <span title={`Encrypted to ${b.encrypted_to.join(" and ")}`}>Encrypted</span>
+                        </Tag>
+                      ) : null}
+                    </td>
                     <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-fg2">{formatBytes(b.size)}</td>
                     <td className="px-4 py-3">
                       {b.status === "done" && b.db_dump === "failed" ? (
@@ -252,7 +267,7 @@ export default function BackupsTab({ project }: { project: string }) {
           backup={restoring}
           pending={restore.isPending}
           onClose={() => setRestoring(null)}
-          onRestore={(volumes) => runRestore(restoring, volumes)}
+          onRestore={(volumes, identity) => runRestore(restoring, volumes, identity)}
         />
       )}
     </div>
@@ -315,9 +330,11 @@ function VolumeLine({ v }: { v: BackupVolume }) {
   );
 }
 
-// RestoreDialog confirms a restore of a backup that holds volumes and asks
-// which to put back. None are chosen at first: putting a volume back
-// replaces live data, and needs the services that use it stopped.
+// RestoreDialog confirms a restore of a backup that holds volumes or is
+// encrypted. It asks which volumes to put back, and for the secret key of an
+// encrypted backup. No volume is chosen at first: putting one back replaces
+// live data, and needs the services that use it stopped. The key lives in
+// this dialog's state only, so closing it drops the key.
 function RestoreDialog({
   backup,
   pending,
@@ -327,10 +344,12 @@ function RestoreDialog({
   backup: Backup;
   pending: boolean;
   onClose: () => void;
-  onRestore: (volumes: string[]) => void;
+  onRestore: (volumes: string[], identity: string) => void;
 }) {
   const [chosen, setChosen] = useState<string[]>([]);
+  const [identity, setIdentity] = useState("");
   const vols = restorable(backup);
+  const encrypted = (backup.encrypted_to?.length ?? 0) > 0;
   return (
     <Modal
       onClose={onClose}
@@ -342,7 +361,13 @@ function RestoreDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button data-autofocus variant="dangerSolid" loading={pending} onClick={() => onRestore(chosen)}>
+          <Button
+            data-autofocus={!encrypted || undefined}
+            variant="dangerSolid"
+            loading={pending}
+            disabled={encrypted && identity.trim() === ""}
+            onClick={() => onRestore(chosen, identity)}
+          >
             {chosen.length === 0
               ? "Restore files"
               : `Restore files and ${chosen.length} ${chosen.length === 1 ? "volume" : "volumes"}`}
@@ -350,11 +375,31 @@ function RestoreDialog({
         </>
       }
     >
-      <p className="text-sm text-fg2">
-        Volumes are left as they are unless you choose them. A chosen volume&apos;s contents are replaced with the
-        copy in this backup, so stop every service that uses it first; the restore refuses while one runs.
-      </p>
-      <div className="mt-3 space-y-3">
+      {encrypted && (
+        <Field
+          className="mb-4"
+          label="Secret key"
+          hint={`This backup is encrypted to ${backup.encrypted_to!.map(shortKey).join(" and ")}. Paste the matching AGE-SECRET-KEY-1... line. It is used for this restore and not stored.`}
+        >
+          <Textarea
+            data-autofocus
+            rows={2}
+            spellCheck={false}
+            autoComplete="off"
+            className="font-mono text-xs"
+            value={identity}
+            onChange={(e) => setIdentity(e.target.value)}
+            placeholder="AGE-SECRET-KEY-1..."
+          />
+        </Field>
+      )}
+      {vols.length > 0 && (
+        <p className="text-sm text-fg2">
+          Volumes are left as they are unless you choose them. A chosen volume&apos;s contents are replaced with the
+          copy in this backup, so stop every service that uses it first; the restore refuses while one runs.
+        </p>
+      )}
+      <div className="mt-3 space-y-3 empty:hidden">
         {vols.map((v) => (
           <Switch
             key={v.key}

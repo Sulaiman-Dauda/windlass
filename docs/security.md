@@ -130,9 +130,17 @@ It is not sandboxed. Install only plugins you trust as much as Windlass itself. 
 ## Backups
 
 A project backup is a compressed archive of the project directory, `.env` included, plus a
-database dump where there is one. Windlass does not encrypt it. Anyone who can read the
-backups directory or the S3 bucket can read every secret in those projects, so restrict the
-bucket to the one key Windlass uses. See [Backups and restore](./backups-and-restore.md).
+database dump where there is one. By default Windlass does not encrypt it, and anyone who
+can read the backups directory or the S3 bucket can read every secret in those projects.
+Restrict the bucket to the one key Windlass uses either way.
+
+An admin can turn on encryption with [age](https://age-encryption.org) under **Settings,
+Backups**. Windlass then holds only your public key, so neither the bucket nor the server
+itself can read new backups; restoring one needs your secret key, which you paste in for
+that restore and Windlass does not keep. Backups made before it was turned on stay plain.
+While a backup runs, its database dump sits plain in a temporary file on the server, and
+while an encrypted backup is restored its decrypted copy does too; both are deleted when
+the job ends. See [Encrypting backups](./backups-and-restore.md#encrypting-backups).
 
 ## What the installer fetches
 

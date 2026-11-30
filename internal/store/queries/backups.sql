@@ -6,6 +6,7 @@ RETURNING *;
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
     verify_status = ?, verify_detail = ?, verify_tables = ?, verify_rows = ?, sha256 = ?,
+    encrypted_to = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 

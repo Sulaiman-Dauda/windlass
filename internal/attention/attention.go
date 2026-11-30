@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/backups"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/internal/update"
 )
@@ -37,6 +38,9 @@ const (
 	// KindBackupUnverified: the latest check of a project's database dump
 	// failed, or could not run.
 	KindBackupUnverified = "backup_unverified"
+	// KindBackupKeyChanged: a finished backup was encrypted to other keys
+	// than the one before it, so whoever changed them is seen.
+	KindBackupKeyChanged = "backup_key_changed"
 	KindProxy            = "proxy"
 	KindUpdate           = "update"
 	KindCaddyResume      = "caddy_resume"
@@ -190,6 +194,13 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	}
 	for _, b := range verifyProblems {
 		list.Items = append(list.Items, backupUnverifiedItem(b))
+	}
+	// One unreadable record must not take the whole list, and every alert
+	// with it.
+	if it, ok, err := BackupKeyChanged(ctx, s.q, list.CheckedAt); err != nil {
+		s.logger.Warn("attention: read the backup keys used", "error", err)
+	} else if ok {
+		list.Items = append(list.Items, it)
 	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
@@ -351,6 +362,62 @@ func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
 	}
 	return Item{Kind: KindBackupUnverified, Tone: tone, Project: b.ProjectName, Title: title,
 		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// BackupKeyChanged is the backup key change row, when there is one. Alerts
+// reads it alone when the change happens, rather than the whole list.
+func BackupKeyChanged(ctx context.Context, q *db.Queries, now time.Time) (Item, bool, error) {
+	used, _, err := backups.LoadKeysUsed(ctx, q)
+	if err != nil {
+		return Item{}, false, err
+	}
+	it, ok := backupKeyChangedItem(used, now)
+	return it, ok, nil
+}
+
+// keyChangeShown is how long a key change stays in Needs you.
+const keyChangeShown = 7 * 24 * time.Hour
+
+// backupKeyChangedItem says backups are encrypted to other keys than
+// before, for keyChangeShown after the first backup that used them.
+// Encryption is one setting for every project, so the row is not one
+// project's.
+func backupKeyChangedItem(u backups.KeysUsed, now time.Time) (Item, bool) {
+	at, err := time.Parse(time.RFC3339, u.Changed)
+	if err != nil || now.Sub(at) >= keyChangeShown {
+		return Item{}, false
+	}
+	first := fmt.Sprintf("First seen on %s's backup of %s UTC", u.Project, at.UTC().Format("02/01/2006 at 15:04"))
+	var title, detail string
+	switch {
+	case u.Previous == "":
+		title = "Backups are now encrypted"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ". " + first + ". Check these are your keys."
+	case u.Keys == "":
+		title = "Backups are no longer encrypted"
+		detail = "Backups are plain. Before, they were encrypted to " + keyList(u.Previous) + ". " + first + "."
+	default:
+		title = "Backups are encrypted to a new key"
+		detail = "Backups are encrypted to " + keyList(u.Keys) + ", before to " + keyList(u.Previous) + ". " +
+			first + ". Check these are your keys."
+	}
+	return Item{Kind: KindBackupKeyChanged, Tone: ToneWarn, Title: title, Detail: detail,
+		Link: "/settings/backups", Action: "View encryption"}, true
+}
+
+// keyList names stored age keys by their start and end.
+func keyList(raw string) string {
+	var short []string
+	for line := range strings.Lines(raw) {
+		k := strings.TrimSpace(line)
+		if len(k) > 20 {
+			k = k[:10] + "…" + k[len(k)-6:]
+		}
+		if k != "" {
+			short = append(short, k)
+		}
+	}
+	return strings.Join(short, " and ")
 }
 
 func deployItem(f db.ListLatestFailedDeploymentsRow) Item {

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+
+	"filippo.io/age"
 )
 
 // Fake implements agent.Agent. The zero value is usable; configure fields
@@ -122,6 +125,11 @@ type Fake struct {
 	ScratchMemory map[string]int64
 	// CorruptArchives makes ArchiveSHA256 report a different hash.
 	CorruptArchives map[string]bool
+	// EncryptedTo maps an encrypted archive's path to the recipients it
+	// was made for; DecryptArchive opens it with a matching age secret key.
+	// TamperedArchives fail DecryptArchive's authentication check.
+	EncryptedTo      map[string][]string
+	TamperedArchives map[string]bool
 
 	// Archives maps archive paths to project-file snapshots.
 	Archives map[string]map[string][]byte
@@ -170,36 +178,38 @@ func New() *Fake {
 			Hostname: "fake-node", OS: "linux", Arch: "amd64",
 			DockerVersion: "27.0.0", ComposeVersion: "2.30.0", CaddyVersion: "2.8.0",
 		},
-		Fail:            map[string]error{},
-		Files:           map[string]map[string][]byte{},
-		Statuses:        map[string][]agent.ServiceStatus{},
-		Resolved:        map[string]agent.ResolvedConfig{},
-		ProxyAvailable:  true,
-		GitCommit:       "0000000000000000000000000000000000000000",
-		Archives:        map[string]map[string][]byte{},
-		Spools:          map[string][]byte{},
-		HTTPResponses:   map[string]agent.HTTPCheckResult{},
-		OffBranch:       map[string]bool{},
-		History:         map[string][]agent.GitCommit{},
-		RemoteHeads:     map[string]string{},
-		Volumes:         map[string]int64{},
-		VolumeFiles:     map[string]map[string][]byte{},
-		VolumeBroken:    map[string]string{},
-		VolumeUsers:     map[string]string{},
-		ExecScripts:     map[string]ExecScript{},
-		ExecInput:       map[string][]byte{},
-		ExecCmds:        map[string][]string{},
-		Scratch:         map[string]string{},
-		ScratchMemory:   map[string]int64{},
-		CorruptArchives: map[string]bool{},
-		Hashes:          map[string]map[string]string{},
-		HashFiles:       map[string][]string{},
-		Unmatched:       map[string]map[string]bool{},
-		ImageIDs:        map[string]string{},
-		LogLines:        map[string][]agent.LogLine{},
-		LogOpts:         map[string][]agent.LogOpts{},
-		DockerFree:      100 << 30,
-		ProjectsFree:    100 << 30,
+		Fail:             map[string]error{},
+		Files:            map[string]map[string][]byte{},
+		Statuses:         map[string][]agent.ServiceStatus{},
+		Resolved:         map[string]agent.ResolvedConfig{},
+		ProxyAvailable:   true,
+		GitCommit:        "0000000000000000000000000000000000000000",
+		Archives:         map[string]map[string][]byte{},
+		EncryptedTo:      map[string][]string{},
+		TamperedArchives: map[string]bool{},
+		Spools:           map[string][]byte{},
+		HTTPResponses:    map[string]agent.HTTPCheckResult{},
+		OffBranch:        map[string]bool{},
+		History:          map[string][]agent.GitCommit{},
+		RemoteHeads:      map[string]string{},
+		Volumes:          map[string]int64{},
+		VolumeFiles:      map[string]map[string][]byte{},
+		VolumeBroken:     map[string]string{},
+		VolumeUsers:      map[string]string{},
+		ExecScripts:      map[string]ExecScript{},
+		ExecInput:        map[string][]byte{},
+		ExecCmds:         map[string][]string{},
+		Scratch:          map[string]string{},
+		ScratchMemory:    map[string]int64{},
+		CorruptArchives:  map[string]bool{},
+		Hashes:           map[string]map[string]string{},
+		HashFiles:        map[string][]string{},
+		Unmatched:        map[string]map[string]bool{},
+		ImageIDs:         map[string]string{},
+		LogLines:         map[string][]agent.LogLine{},
+		LogOpts:          map[string][]agent.LogOpts{},
+		DockerFree:       100 << 30,
+		ProjectsFree:     100 << 30,
 	}
 }
 
@@ -724,6 +734,12 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 	if err := s.f.record(fmt.Sprintf("fs.archive(%s)", project), nil); err != nil {
 		return agent.ArchiveInfo{}, err
 	}
+	// Like the real agent, a key age cannot parse fails the archive.
+	for _, r := range req.Recipients {
+		if _, err := age.ParseRecipients(strings.NewReader(r)); err != nil {
+			return agent.ArchiveInfo{}, fmt.Errorf("encryption key: %w", err)
+		}
+	}
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
 	files, ok := s.f.Files[project]
@@ -782,6 +798,10 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 		snapshot[VolumesManifestPath] = raw
 	}
 	path := fmt.Sprintf("/fake/backups/%s-%d.tar.gz", project, len(s.f.Archives))
+	if len(req.Recipients) > 0 {
+		path += ".age"
+		s.f.EncryptedTo[path] = slices.Clone(req.Recipients)
+	}
 	s.f.Archives[path] = snapshot
 	if len(skipped) > 0 {
 		// As the real archive does, the snapshot carries what it left out.
@@ -869,6 +889,40 @@ func (s fsFake) RemoveArchive(ctx context.Context, archivePath string) error {
 	delete(s.f.Archives, archivePath)
 	delete(s.f.Spools, archivePath)
 	return nil
+}
+
+// DecryptArchive checks identity against the recipients the archive was
+// made for, with the real age parser, and puts a plain copy of the snapshot
+// at the archive's path plus ".plain".
+func (s fsFake) DecryptArchive(ctx context.Context, archivePath, identity string) (string, error) {
+	if err := s.f.record("fs.decrypt("+archivePath+")", nil); err != nil {
+		return "", err
+	}
+	ids, err := age.ParseIdentities(strings.NewReader(identity))
+	if err != nil {
+		return "", agent.ErrNotAKey
+	}
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	snapshot, ok := s.f.Archives[archivePath]
+	if !ok {
+		return "", fs.ErrNotExist
+	}
+	match := false
+	for _, id := range ids {
+		if x, ok := id.(*age.X25519Identity); ok && slices.Contains(s.f.EncryptedTo[archivePath], x.Recipient().String()) {
+			match = true
+		}
+	}
+	if !match {
+		return "", agent.ErrWrongKey
+	}
+	if s.f.TamperedArchives[archivePath] {
+		return "", errors.New("the archive failed age's authentication check")
+	}
+	plain := archivePath + ".plain"
+	s.f.Archives[plain] = snapshot
+	return plain, nil
 }
 
 func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error {

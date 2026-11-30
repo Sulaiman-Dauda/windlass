@@ -42,6 +42,7 @@ const (
 	KindNoBackup         = "no_backup"
 	KindBackupFailed     = "backup_failed"
 	KindBackupUnverified = "backup_unverified"
+	KindBackupKeyChanged = "backup_key_changed"
 	KindProxy            = "proxy"
 	KindUpdate           = "update"
 	KindDrift            = "drift"
@@ -54,8 +55,8 @@ const (
 // shows them.
 var Kinds = []string{
 	KindDeployFailed, KindDeploySucceeded, KindContainerDied, KindRestartLoop,
-	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindBackupFailed, KindBackupUnverified, KindProxy,
-	KindUpdate, KindDrift, KindDNS, KindCaddyResume, KindBinaryOwner,
+	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindBackupFailed, KindBackupUnverified, KindBackupKeyChanged,
+	KindProxy, KindUpdate, KindDrift, KindDNS, KindCaddyResume, KindBinaryOwner,
 }
 
 // Event is one alert.

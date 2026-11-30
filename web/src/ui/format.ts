@@ -99,3 +99,8 @@ export function formatUptime(seconds: number): string {
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
 }
+
+/** Shortens an age public key to its start and end. */
+export function shortKey(k: string): string {
+  return k.length <= 20 ? k : `${k.slice(0, 10)}…${k.slice(-6)}`;
+}

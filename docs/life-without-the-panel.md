@@ -133,3 +133,21 @@ or inspect/extract one with standard archive tools. Windlass attempts a native S
 any project with a PostgreSQL, MySQL or MariaDB container, recognised by service or image
 name, before archiving; failure of that best-effort dump does not prevent the filesystem
 archive.
+
+An archive ending in `.tar.gz.age` is encrypted with age. Decrypt it to a file with the
+matching secret key, extract it only if `age` succeeds, then delete the decrypted copy:
+
+```sh
+age -d -i windlass-backups.key -o backup.tar.gz shop-20261130-020000-abc.tar.gz.age &&
+  tar -xzf backup.tar.gz -C restore/
+rm -f backup.tar.gz
+```
+
+Do not pipe `age -d` straight into `tar`. `age` checks the archive piece by piece and exits
+with an error at the first piece that was changed, so a pipe can extract files from a
+tampered archive before the error. With `-o` and `&&`, nothing is extracted unless the whole
+archive checked out. A failed `age` can leave part of `backup.tar.gz` behind, which is why
+the `rm` runs either way.
+
+`age` is a single binary from https://age-encryption.org, or your package manager. Without
+the secret key the archive cannot be opened.

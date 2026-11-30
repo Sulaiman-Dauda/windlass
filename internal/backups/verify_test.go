@@ -265,7 +265,7 @@ func TestRestoreRefusesAChangedArchive(t *testing.T) {
 	}
 	ag.CorruptArchives[rec.Path] = true
 	before := len(ag.Calls)
-	err = s.Restore(ctx, "shop", rec.ID, nil)
+	err = s.Restore(ctx, "shop", rec.ID, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("restore of a changed archive: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestRestoreRefusesAChangedArchive(t *testing.T) {
 		}
 	}
 	delete(ag.CorruptArchives, rec.Path)
-	if err := s.Restore(ctx, "shop", rec.ID, nil); err != nil {
+	if err := s.Restore(ctx, "shop", rec.ID, nil, ""); err != nil {
 		t.Fatalf("restore of the archive as written: %v", err)
 	}
 }

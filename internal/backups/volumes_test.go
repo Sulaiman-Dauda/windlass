@@ -209,14 +209,14 @@ func TestRestoreVolumes(t *testing.T) {
 	ag.VolumeFiles["shop_pgdata"] = map[string][]byte{"PG_VERSION": []byte("18\n")}
 
 	for _, bad := range [][]string{{"cache"}, {"shared"}, {"nope"}} {
-		if err := s.Restore(ctx, "shop", rec.ID, bad); !errors.Is(err, ErrBadRestore) {
+		if err := s.Restore(ctx, "shop", rec.ID, bad, ""); !errors.Is(err, ErrBadRestore) {
 			t.Errorf("restore %v = %v, want ErrBadRestore", bad, err)
 		}
 	}
 	if len(ag.RestoredVolumes) != 0 {
 		t.Fatalf("restored %v after refusals", ag.RestoredVolumes)
 	}
-	if err := s.Restore(ctx, "shop", rec.ID, []string{"uploads"}); err != nil {
+	if err := s.Restore(ctx, "shop", rec.ID, []string{"uploads"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := ag.VolumeFiles["shop_uploads"]; len(got) != 1 || string(got["a.jpg"]) != "image" {
