@@ -143,7 +143,11 @@ with a dump. If a restore stops part way and cannot put a kept path back, its er
 holding directory the path is in, and later restores of that project refuse until the files
 are moved back and the `.windlass-carry-*` directory is deleted. Paths the backup left out, such as the database's files, are
 kept from the project as it is now rather than deleted, and so is a directory a container owns
-that the backup does not hold at all, such as a database started after the backup. Files Windlass cannot delete itself,
+that the backup does not hold at all, such as a database started after the backup. Only
+directories are kept this way, not files: a file a container wrote since the backup goes with
+the restore, as any file the backup lacks does. So a directory planted since the backup also
+survives; after a break-in, check the project for directories you do not recognise before
+deploying it again. Files Windlass cannot delete itself,
 such as a database directory a container owns, are deleted through Docker. Where Docker
 cannot do that, the restore stops before changing anything and names up to three of them:
 moving them aside would start that database on an empty directory at the next deploy.
