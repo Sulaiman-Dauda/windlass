@@ -261,8 +261,8 @@ func TestExtractOwnedEntries(t *testing.T) {
 		{Typeflag: tar.TypeDir, Name: "pg", Mode: 0o700, Uid: 999, Gid: 999},
 		reg("pg/bin", 0o4755),
 	}), dst, &spool, volumeSpool{w: io.Discard})
-	if err != nil || !has {
-		t.Fatalf("extract = %v, %v", has, err)
+	if err != nil || !has.hasOwned {
+		t.Fatalf("extract = %v, %v", has.hasOwned, err)
 	}
 	if _, err := os.Lstat(filepath.Join(dst, "pg")); !os.IsNotExist(err) {
 		t.Errorf("owned pg was extracted as this user: %v", err)

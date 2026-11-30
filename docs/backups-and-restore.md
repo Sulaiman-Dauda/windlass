@@ -10,8 +10,9 @@ Only Postgres, MySQL and MariaDB get a dump. From v0.64 the project's named volu
 the archive too (see [Volumes](#volumes)); before v0.64 they were not. Data elsewhere outside
 the project directory, such as a bind mount of `/srv/media`, is not.
 
-From v0.64, files in the project that Windlass cannot read, such as a database directory a
-container owns (uid 999, mode 0700), are copied through Docker with their owners and modes.
+From v0.64, files in the project that another user owns, such as a database directory a
+container owns (uid 999, mode 0700) or uploads a web server writes as uid 33, are copied
+through Docker with their owners and modes, whether Windlass can read them or not.
 Docker runs a short-lived `busybox` container with no network for this, pinned by digest,
 and pulls the image the first time it is needed. Before v0.64 such a file failed the whole
 backup.
@@ -22,7 +23,9 @@ are left out: the dump covers them, and a copy of a running database's files is 
 it. Config and init files bound into the database stay in the archive. Each row lists what it
 left out, and a restore keeps those paths as they are. If Docker cannot copy an unreadable
 file, because it is not running or runs rootless or with user namespaces, which change file
-owners, the file is left out and the row shows **Some files left out** with the reason.
+owners, a file it cannot read is left out and the row shows **Some files left out** with the
+reason, and one it can read is copied as plain files, which a restore gives to Windlass's
+user.
 
 ## Volumes
 
@@ -36,7 +39,8 @@ are not copied. These volumes are left out, and the row says why:
 - a volume Docker does not have yet, because the project has never been deployed
 - one you turned off in the Backups tab, such as a cache; this applies to **Back up now** as
   well as the schedule
-- the database's own volume, when its dump is in the backup: the dump covers it
+- the volume the database keeps its data in, when its dump is in the backup: the dump covers
+  it. Other volumes of the database service, such as WAL archives or init scripts, are copied
 
 Without the dump, the database's volume is copied instead, with a note saying so, since its
 files are then the only copy of the data. A second database in the project is never dumped,
@@ -95,7 +99,8 @@ each scheduled run, whether its backup succeeded or failed, Windlass keeps the n
 backups for that destination up to the retention count and deletes the rest. Backups taken
 with **Back up now** count towards that number and can be pruned with them. One exception:
 when every backup kept failed to copy a volume whole, the newest older backup that has it
-whole is kept as well, so a volume that fails on every run still has one copy.
+whole is kept as well, so a volume that fails on every run still has one copy. A backup that
+could not read the compose file to find the volumes counts as failing them all.
 
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
 they are secrets at rest wherever they land.
@@ -123,7 +128,9 @@ Restore replaces the **project directory** with the archive: compose file, envir
 file, and the other files that were there, the database dump among them at
 `.windlass/backup/db_dump.sql`. Files added since the backup are removed. It extracts to a
 staging directory first, and the old directory is only deleted once the restored one is in
-place, so a damaged archive, or a file it cannot write, leaves the project as it was.
+place, so a damaged archive, or a file it cannot write, leaves the project as it was. The
+whole archive is read, its checksum included, before anything moves. Files and directories
+keep their modes.
 Symbolic links come back with their targets; a backup taken before v0.64 recorded none, so
 its links are not restored. A restore is refused while a backup of the project is running;
 try again when it finishes.
@@ -135,7 +142,8 @@ database's files with it. Stop the database before restoring such a backup, and 
 with a dump. If a restore stops part way and cannot put a kept path back, its error names the
 holding directory the path is in, and later restores of that project refuse until the files
 are moved back and the `.windlass-carry-*` directory is deleted. Paths the backup left out, such as the database's files, are
-kept from the project as it is now rather than deleted. Files Windlass cannot delete itself,
+kept from the project as it is now rather than deleted, and so is a directory a container owns
+that the backup does not hold at all, such as a database started after the backup. Files Windlass cannot delete itself,
 such as a database directory a container owns, are deleted through Docker. Where Docker
 cannot do that, the restore stops before changing anything and names up to three of them:
 moving them aside would start that database on an empty directory at the next deploy.
@@ -158,8 +166,9 @@ the copy in the backup, and files added since are removed. A volume that no long
 created again with its Docker name, driver, options and labels.
 
 Stop every service that uses a chosen volume first. The restore refuses before changing
-anything while any container mounts it and is not stopped, in this project or another, and
-names the container. It also refuses when Docker's disk has no room for the volume's copy,
+anything while any container mounts it and is not stopped, in this project or another, while
+a stopped container of another project mounts it, or while the volume is labelled for another
+project, and names the container or project. It also refuses when Docker's disk has no room for the volume's copy,
 since the old contents stay inside the volume, in a `.windlass-replaced-` directory, until
 the restore is done. If any step fails, each volume gets its old contents back, and a volume
 the restore created is removed. A `.windlass-replaced-` directory still in a volume holds its
@@ -171,7 +180,9 @@ Deploy afterwards to start the services again. While a restore changes a project
 else starts its services: Deploy and a push with auto-deploy on wait and start when the
 restore ends, and a rollback, a promotion to it, a staging copied from it, Start and Restart
 are refused. A restore does not begin while the project is deploying, starting or
-restarting, or while a new staging is copying its data. Stop is always allowed. The hold is per project: a container of another project
+restarting, or while a new staging is copying its data. Stop is always allowed. If the restore
+fails, a deploy that waited for it is dropped, and the server log says so, since the project
+may be part restored: check it, then deploy. The hold is per project: a container of another project
 that mounts the same volume is caught only by the check just before each volume changes.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
