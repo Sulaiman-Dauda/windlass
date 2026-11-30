@@ -26,6 +26,9 @@ interface Backup {
   skipped_paths?: { path: string; kind: "requested" | "unreadable"; reason: string }[];
   /** The project's named volumes; absent for backups taken before v0.64. */
   volumes?: BackupVolume[];
+  /** What the restore check of the database dump found; absent when none was asked for. */
+  verify?: "verified" | "unverified" | "not_run" | "nothing";
+  verify_detail?: string;
   created_at: string;
 }
 
@@ -55,6 +58,7 @@ interface Schedule {
   retention_count: number;
   enabled: boolean;
   skip_volumes: string[];
+  verify: "off" | "weekly" | "every";
 }
 
 export default function BackupsTab({ project }: { project: string }) {
@@ -69,7 +73,8 @@ export default function BackupsTab({ project }: { project: string }) {
   });
 
   const create = useMutation({
-    mutationFn: () => api(`/projects/${project}/backups`, { method: "POST" }),
+    mutationFn: (verify: boolean) =>
+      api(`/projects/${project}/backups`, { method: "POST", body: JSON.stringify({ verify }) }),
     onSuccess: () => qc.invalidateQueries({ queryKey: key }),
   });
   const restore = useMutation({
@@ -110,6 +115,17 @@ export default function BackupsTab({ project }: { project: string }) {
     if (ok) runRestore(b, []);
   };
 
+  const backUp = (verify: boolean) =>
+    create.mutate(verify, {
+      onSuccess: (b) => {
+        const rec = b as Backup;
+        if (rec.verify === "unverified") toast.err("Backup saved, but its database dump did not pass the restore check", rec.verify_detail);
+        else if (rec.verify === "not_run") toast.err("Backup saved, but the restore check could not run", rec.verify_detail);
+        else toast.ok("Backup complete", rec.verify === "verified" ? `Restore check: ${rec.verify_detail}` : undefined);
+      },
+      onError: (e) => toast.err("Backup failed", errorText(e)),
+    });
+
   return (
     <div className="max-w-5xl space-y-5">
       <Card className="overflow-hidden">
@@ -118,20 +134,27 @@ export default function BackupsTab({ project }: { project: string }) {
           description="Each backup archives the project directory (Compose files, .env, configs), its named volumes, and a database dump for template databases."
           actions={
             can("member") && (
-              <Button
-                variant="primary"
-                size="sm"
-                icon="archive"
-                loading={create.isPending}
-                onClick={() =>
-                  create.mutate(undefined, {
-                    onSuccess: () => toast.ok("Backup complete"),
-                    onError: (e) => toast.err("Backup failed", errorText(e)),
-                  })
-                }
-              >
-                Back up now
-              </Button>
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  loading={create.isPending && create.variables}
+                  disabled={create.isPending}
+                  title="Also load the database dump into a throwaway database and count its tables and rows"
+                  onClick={() => backUp(true)}
+                >
+                  Back up and verify
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="archive"
+                  loading={create.isPending && !create.variables}
+                  disabled={create.isPending}
+                  onClick={() => backUp(false)}
+                >
+                  Back up now
+                </Button>
+              </div>
             )
           }
         />
@@ -175,6 +198,7 @@ export default function BackupsTab({ project }: { project: string }) {
                           </div>
                         ))}
                       {b.volumes?.map((v) => <VolumeLine key={v.key} v={v} />)}
+                      {b.status === "done" && b.verify && <VerifyLine b={b} />}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-fg2">{b.destination === "s3" ? "S3" : "This server"}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-fg2">{formatBytes(b.size)}</td>
@@ -186,6 +210,8 @@ export default function BackupsTab({ project }: { project: string }) {
                             <div className="mt-1 max-w-56 text-xs text-fg3">{b.db_dump_error}</div>
                           )}
                         </>
+                      ) : b.status === "done" && b.verify === "unverified" ? (
+                        <StatusPill tone="err">Dump did not restore</StatusPill>
                       ) : b.status === "done" && b.volumes?.some((v) => v.status === "failed") ? (
                         <StatusPill tone="warn">Volume not copied whole</StatusPill>
                       ) : b.status === "done" && b.skipped_paths?.some((s) => s.kind === "unreadable") ? (
@@ -248,6 +274,25 @@ function restoreText(b: Backup): string {
     (b.db_dump === "failed" || !b.db_dump
       ? " This backup has no database dump. If the project keeps a database directory, it is replaced with the copy in the backup while the database runs, so stop the database first."
       : "")
+  );
+}
+
+const verifyLabel: Record<NonNullable<Backup["verify"]>, string> = {
+  verified: "Restore check passed",
+  unverified: "Restore check failed",
+  not_run: "Restore check could not run",
+  nothing: "No restore check",
+};
+
+// VerifyLine says what loading the backup's dump into a throwaway database found.
+function VerifyLine({ b }: { b: Backup }) {
+  const v = b.verify!;
+  const tone = v === "unverified" ? "text-err" : v === "not_run" ? "text-warn" : v === "verified" ? "text-ok" : "";
+  return (
+    <div className="mt-1 max-w-72 break-words text-xs text-fg3">
+      <span className={tone}>{verifyLabel[v]}</span>
+      {b.verify_detail ? `: ${b.verify_detail}` : ""}
+    </div>
   );
 }
 
@@ -397,6 +442,17 @@ function ScheduleEditor({ project, latest }: { project: string; latest?: Backup 
               <option value="s3">S3</option>
             </Select>
           </Field>
+          <Field label="Check the dump restores" className="w-52">
+            <Select
+              value={current.verify}
+              disabled={!editable || !current.enabled}
+              onChange={(e) => update({ verify: e.target.value as Schedule["verify"] })}
+            >
+              <option value="off">Never</option>
+              <option value="weekly">Once a week</option>
+              <option value="every">Every backup</option>
+            </Select>
+          </Field>
           <Field label="Keep the last" className="w-32">
             <Input
               type="number"
@@ -407,6 +463,12 @@ function ScheduleEditor({ project, latest }: { project: string; latest?: Backup 
             />
           </Field>
         </div>
+        {current.verify !== "off" && current.enabled && (
+          <p className="text-sm text-fg3">
+            The check loads the database dump into a throwaway copy of the database, with no network, and counts the
+            tables and rows. It needs free memory for that copy, set in Settings, Backups.
+          </p>
+        )}
         {current.destination === "s3" && (
           <p className="text-sm text-fg3">
             Backups go to the S3 bucket an admin sets in{" "}

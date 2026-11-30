@@ -33,6 +33,7 @@ not send an old secret to a new server.
 | --- | --- |
 | `deploy_failed` | A project's latest deploy failed. Sent at once. |
 | `backup_failed` | A project's latest backup failed, or finished without the database dump it should hold. Sent at once, and the recovery goes out when a later backup finishes well. |
+| `backup_unverified` | The latest restore check of a project's database dump failed, or could not run (too little free memory, or the throwaway database did not start). Sent at once; the recovery goes out when a later check passes. |
 | `deploy_succeeded` | A deploy finished. Only to channels that pick it. |
 | `container_died` | A container exited with a non-zero code, was not stopped on purpose, and its service has no running container. |
 | `restart_loop` | One service crashed 3 times inside 10 minutes. |
@@ -55,8 +56,6 @@ Open incidents are kept in the database, so restarting Windlass does not repeat 
 lose a recovery. Every number above is a setting under **When to alert** on the same page:
 the wait before alerting, how often an open problem repeats, the restart loop's crashes and
 minutes, the certificate days and the disk percentage (shared with Needs you).
-
-A backup that failed is not an event yet; it comes with the backup work in v0.64.
 
 ## Delivery
 

@@ -514,3 +514,41 @@ func TestBackupWithFailedVolume(t *testing.T) {
 		t.Errorf("shop = %+v", items[1])
 	}
 }
+
+// The latest restore check of each project's dump decides: a later backup
+// that did not check does not hide a failed check, a later passed one does.
+func TestBackupUnverified(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	finish := func(p db.Project, verify, detail string) {
+		t.Helper()
+		b, err := e.q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: "scheduled", Destination: "local"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.q.FinishBackup(ctx, db.FinishBackupParams{Status: "done",
+			DbDump:       sql.NullString{String: "included", Valid: true},
+			VerifyStatus: verify, VerifyDetail: detail, ID: b.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shop, blog, wiki, api := e.project(t, "shop"), e.project(t, "blog"), e.project(t, "wiki"), e.project(t, "api")
+	finish(shop, "unverified", "the dump did not load into a fresh database: ERROR:  syntax error")
+	finish(shop, "", "")
+	finish(blog, "unverified", "x")
+	finish(blog, "verified", "3 tables, 9 rows")
+	finish(wiki, "not_run", "the check needs 768 MiB of free memory and the server has 300 MiB")
+	finish(api, "nothing", "no database in this project to check")
+
+	items := e.list(t)
+	if got := kinds(items); got != "backup_unverified:shop backup_unverified:wiki" {
+		t.Fatalf("items = %s", got)
+	}
+	if items[0].Tone != ToneError || items[0].Detail != "the dump did not load into a fresh database: ERROR:  syntax error." ||
+		items[0].Link != "/projects/shop/backups" {
+		t.Errorf("shop = %+v", items[0])
+	}
+	if items[1].Tone != ToneWarn || items[1].Title != "wiki: the database dump's restore check could not run" {
+		t.Errorf("wiki = %+v", items[1])
+	}
+}

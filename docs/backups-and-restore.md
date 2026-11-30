@@ -88,9 +88,49 @@ v0.62 show **Database dump not recorded**, because earlier versions did not reco
 A project with volumes and no backup schedule shows on the dashboard's **Needs you** list
 until you give it one. Staging projects and anonymous volumes are left out.
 
+## Checking a dump restores
+
+A dump that was written is not proof it loads. **Back up and verify** in the Backups tab, or
+`{"verify": true}` on `POST /api/v1/projects/{name}/backups`, loads the dump into a throwaway
+copy of the database and counts what arrived. The copy runs the live database container's
+own image and environment, so it makes the same user and database, but it has no network,
+no mounts and a memory limit, and it is deleted with its storage when the check ends. It
+never connects to the live database. Postgres, MySQL and MariaDB are checked.
+
+The check runs after the dump and before the archive is written. It reads the list of live
+tables from the database's catalog, which scans no table. Then it loads the dump with
+`psql -v ON_ERROR_STOP=1` or the `mysql` client, so the first error stops it, and counts the
+rows in every table. Each backup row then says one of:
+
+- **Restore check passed**, with the tables and rows counted, such as `14 tables, 52,301 rows`.
+- **Restore check failed**: the dump did not load (the first `ERROR` line is shown, never the
+  rows after it), the dump ends without the line its tool writes last so it was cut short, or
+  a table in the live database is not in the restored copy.
+- **Restore check could not run**: the server had too little free memory, or the throwaway
+  database did not start or answer within 5 minutes. The backup is fine; the dump is unchecked.
+- **No restore check**: there was no dump to check.
+
+A failed or skipped check never fails the backup, which is kept either way. The latest check
+of each project decides the **Needs you** row and the `backup_unverified` alert, so a later
+backup that did not check leaves a failed check showing, and a later passed check clears it.
+
+The throwaway database may use 1,024 MiB unless an admin changes it under **Settings,
+Backups**. The check is skipped when the server has less free memory than that limit plus
+256 MiB, so it cannot starve the live services. An empty MySQL 8.4 holds about 450 MiB on
+its own; Postgres and MariaDB need far less. A large database needs a larger limit, and the
+load takes about as long as a restore would. A throwaway that runs out of memory and stops
+mid-load reports **could not run**, not a failed check, and says to raise the limit.
+
+Known limit: a Postgres dump that grants to roles the image does not create, such as extra
+roles made by hand, fails the check with `role "..." does not exist`. The dump itself is
+fine for a database that has those roles.
+
 ## Scheduling
 
-Set an interval of hourly, daily or weekly, a destination, and how many to retain. After
+Set an interval of hourly, daily or weekly, a destination, and how many to retain.
+**Check the dump restores** runs the check above on a schedule: never (the default), once a
+week, or on every backup. Once a week checks the next backup when no check in the last 7
+days passed or failed; a check that could not run is tried again at the next backup. After
 each scheduled run, whether its backup succeeded or failed, Windlass keeps the newest completed
 backups for that destination up to the retention count and deletes the rest. Backups taken
 with **Back up now** count towards that number and can be pruned with them. One exception:
@@ -118,6 +158,11 @@ Backups on a server are a hedge against a mistake. Backups off the server are a 
 against losing the server. If the data matters, use the second kind.
 
 ## Restoring
+
+Each backup from v0.64 records the SHA-256 of its archive as written. A restore checks it
+before anything in the project changes, after any download from S3, and refuses an archive
+whose hash differs: it was damaged on disk or in the bucket, or is not the file the backup
+wrote. Backups taken before v0.64 have no hash and restore as before.
 
 Restore replaces the **project directory** with the archive: compose file, environment
 file, and the other files that were there, the database dump among them at

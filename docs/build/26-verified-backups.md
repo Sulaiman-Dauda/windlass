@@ -1,0 +1,55 @@
+# 26 Verified backups
+
+Status: built 30/11/2026 on `feat/verified-restore`. U3 of the v0.64 plan (B3).
+
+## Goal
+
+A backup can prove its database dump restores. The dump is loaded into a throwaway copy of
+the database, made from the live container's image and environment with no network, no
+mounts and a memory limit, and the tables and rows are counted. The result goes on the
+backup: verified, unverified, not_run or nothing. Unverified and not_run show under Needs
+you and alert as `backup_unverified`. Each archive's SHA-256 is recorded, and a restore
+refuses an archive whose hash differs.
+
+## Touches
+
+- `migrations/0017_backup_verify.sql`: `backups.verify_status`, `verify_detail`,
+  `verify_tables`, `verify_rows`, `sha256`; `backup_schedules.verify`. Plain ADD COLUMN.
+- `internal/agent/agent.go`, `local/scratch.go`, `local/archive.go`, `fake/fake.go`:
+  `StartScratch`, `RemoveScratch`, `OpenArchive`, `ArchiveSHA256`, `ArchiveInfo.SHA256`.
+  Scratch containers carry `windlass.helper=verify`; ones a crash left are removed after 6
+  hours, and RemoveScratch refuses any container without the label.
+- `internal/dbdetect/dbdetect.go`: `TableCommands` (catalog only), `CountCommands`,
+  `DumpTrailers`.
+- `internal/backups/verify.go`, `service.go`: the check, `Run(..., verify)`, the weekly
+  schedule rule, the hash check in `Restore` before the deploy hold.
+- `internal/attention`, `internal/notify`, `internal/alerts`: `backup_unverified`.
+- `internal/api/backups.go`, `api.go`: `verify` on create and schedule,
+  `/system/backups/settings` for `backups_verify_memory_mb`.
+- `internal/mcp`: `verify_detail` is scrubbed like the other error fields.
+- `web/src`: Backups tab row line, **Back up and verify**, schedule select; Settings,
+  Backups memory field; alert label and icon.
+- `api/openapi.yaml`, `docs/backups-and-restore.md`, `docs/alerts.md`.
+
+## Risk and rollback
+
+The check only reads the live database's catalog; the load goes into the throwaway. A
+failed or skipped check never fails the backup. The dump spool is plain on disk while the
+check runs, as it already was while the archive was written. Migration 0017 is forward
+only; an older binary ignores the new columns, so rollback is the previous binary.
+
+Known limits: a Postgres dump that grants to roles the image does not make fails the load.
+The throwaway runs whatever the live image's entrypoint does, under the memory limit.
+
+## Done when
+
+`make test` passes with `TestVerifyDump`, `TestVerifyNothingToCheck`,
+`TestRestoreRefusesAChangedArchive`, `TestVerifyDue`, `TestBackupUnverified` and
+`TestBackupVerifySettings`; `make test-integration` passes `TestDumpDatabaseRealContainers`, which now loads each dump
+of Postgres, Postgres with SCRAM, MySQL 8.4 and MariaDB 11 into a throwaway, expects it
+verified, expects a dump cut to two thirds refused, and expects no throwaway left; a
+fresh-context review has read the diff.
+
+Found on real containers: an empty MySQL 8.4 was killed for memory at 512 MiB, which the
+first draft reported as a dump that did not load. The default is now 1024 MiB, and a
+throwaway that stops mid-load reports not_run.

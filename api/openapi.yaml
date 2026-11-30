@@ -232,6 +232,25 @@ components:
               reason: { type: string }
               note: { type: string, example: "copied while app ran, so files being written may not match" }
               size: { type: integer, description: Bytes of file data copied }
+        verify:
+          type: string
+          enum: [verified, unverified, not_run, nothing]
+          description: |
+            What loading the database dump into a throwaway copy of the
+            database found. verified: it loaded and every live table is in it;
+            unverified: it did not load, was cut short, or lacks a live table;
+            not_run: too little free memory, or the throwaway did not start;
+            nothing: there was no dump to check. Absent when no check was asked
+            for. A check never fails the backup.
+        verify_detail:
+          type: string
+          example: "14 tables, 52,301 rows"
+          description: The counts, or why the check failed or did not run. Holds the first ERROR line of a failed load, never the rows after it.
+        verify_tables: { type: integer, description: Tables counted, when verified }
+        verify_rows: { type: integer, description: Rows counted across them, when verified }
+        sha256:
+          type: string
+          description: SHA-256 of the archive as written. A restore refuses an archive whose hash differs. Absent for backups taken before v0.64.
         created_at: { type: string }
 
 paths:
@@ -987,6 +1006,31 @@ paths:
         "204": { description: Saved (credentials stored encrypted) }
         "400": { description: "bad_request: endpoint, bucket, access_key and secret_key are required" }
 
+  /system/backups/settings:
+    get:
+      summary: Panel-wide backup settings (admin)
+      operationId: getBackupSettings
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200":
+          description: "{settings, defaults, min, max}, each {verify_memory_mb}"
+    put:
+      summary: Set the memory, in MiB, the throwaway database of a restore check may use (admin)
+      operationId: setBackupSettings
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verify_memory_mb]
+              properties:
+                verify_memory_mb: { type: integer, minimum: 128, maximum: 65536, description: "Default 1024. The check is skipped when the server has less free memory than this plus 256 MiB" }
+      responses:
+        "204": { description: Saved }
+        "400": { description: "bad_request: outside 128 to 65536" }
+
   /projects:
     get:
       summary: List projects
@@ -1545,6 +1589,7 @@ paths:
               type: object
               properties:
                 destination: { type: string, enum: [local, s3], description: "Defaults to local" }
+                verify: { type: boolean, description: "Load the database dump into a throwaway database and count it before the archive is written. Defaults to false" }
       responses:
         "201":
           description: Backup record
@@ -1580,7 +1625,7 @@ paths:
         "400": { description: The body is not valid JSON, or names a volume the backup does not hold whole }
         "404": { description: No such backup for this project }
         "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting, restarting or being copied to a new staging" }
-        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, a file in it could not be written, or a volume is in use or would not fit" }
+        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read or its SHA-256 differs from the one recorded, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:
     get:
@@ -1588,7 +1633,7 @@ paths:
       operationId: getBackupSchedule
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{interval, destination, retention_count, enabled, skip_volumes}" }
+        "200": { description: "{interval, destination, retention_count, enabled, verify, skip_volumes}" }
     put:
       summary: Set the backup schedule (member; hourly|daily|weekly)
       operationId: setBackupSchedule
@@ -1604,12 +1649,17 @@ paths:
                 destination: { type: string, enum: [local, s3] }
                 retention_count: { type: integer }
                 enabled: { type: boolean }
+                verify:
+                  type: string
+                  enum: [off, weekly, every]
+                  description: How often a scheduled backup checks its dump restores. weekly checks when no check in the last 7 days passed or failed. Absent leaves it as it is.
                 skip_volumes:
                   type: array
                   items: { type: string }
                   description: Volume keys every backup leaves out, manual ones included. Absent leaves the list as it is.
       responses:
         "204": { description: Saved }
+        "400": { description: "bad_request: an interval, destination or verify value it does not take" }
 
   /registries:
     get:

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,27 @@ func (f fsLocal) RemoveArchive(ctx context.Context, archivePath string) error {
 		return nil
 	}
 	return err
+}
+
+func (f fsLocal) OpenArchive(ctx context.Context, archivePath string) (io.ReadCloser, error) {
+	clean, err := f.inBackupsDir(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(clean) // #nosec G304 -- inside the backups dir
+}
+
+func (f fsLocal) ArchiveSHA256(ctx context.Context, archivePath string) (string, error) {
+	r, err := f.OpenArchive(ctx, archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, ctxReader{ctx, r}); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 // spoolPrefix starts every SpoolFile name.
@@ -189,7 +211,8 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	tmpName := out.Name()
 	defer os.Remove(tmpName)
 
-	gz := gzip.NewWriter(out)
+	sum := sha256.New()
+	gz := gzip.NewWriter(io.MultiWriter(out, sum))
 	tw := tar.NewWriter(gz)
 
 	// Files are opened through root: a container can swap a file for a
@@ -338,7 +361,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	if err != nil {
 		return agent.ArchiveInfo{}, err
 	}
-	info.Path, info.Size = dest, st.Size()
+	info.Path, info.Size, info.SHA256 = dest, st.Size(), hex.EncodeToString(sum.Sum(nil))
 	return info, nil
 }
 

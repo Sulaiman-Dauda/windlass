@@ -153,3 +153,49 @@ var LoadCommands = map[string]string{
 	"postgres": pgUser + `exec psql -q -w -v ON_ERROR_STOP=1 -U "$u" -d "$db"`,
 	"mysql":    mysqlRoot + `exec "$cli" "$@"`,
 }
+
+// The verify commands read the same variables as DumpCommands. Each prints
+// one line per application table, tab-separated, schema.table first.
+// TableCommands only read the catalog, so they are cheap on a live
+// database; CountCommands count every row, and run only in a backup's
+// throwaway copy.
+const (
+	pgTables = `SELECT n.nspname || '.' || c.relname FROM pg_class c ` +
+		`JOIN pg_namespace n ON n.oid = c.relnamespace ` +
+		`WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') ` +
+		`AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1`
+	pgCounts = `SELECT n.nspname || '.' || c.relname, ` +
+		`(xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text ` +
+		`FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ` +
+		`WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') ` +
+		`AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1`
+	mysqlApp    = `table_type = 'BASE TABLE' AND table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')`
+	mysqlTables = `SELECT CONCAT(table_schema, '.', table_name) FROM information_schema.tables WHERE ` + mysqlApp + ` ORDER BY 1`
+	// One UNION ALL of a count per table, built and run as a prepared
+	// statement; a server with no application tables runs an empty select.
+	mysqlCounts = `SET SESSION group_concat_max_len = 16777216; ` +
+		`SELECT GROUP_CONCAT(CONCAT('SELECT ', QUOTE(CONCAT(table_schema, '.', table_name)), ', COUNT(*) FROM ` +
+		"`', REPLACE(table_schema, '`', '``'), '`.`', REPLACE(table_name, '`', '``'), '`'" +
+		`) SEPARATOR ' UNION ALL ') INTO @q FROM information_schema.tables WHERE ` + mysqlApp + `; ` +
+		`SET @q = IFNULL(@q, 'SELECT 1, 1 FROM DUAL WHERE 0'); PREPARE s FROM @q; EXECUTE s;`
+)
+
+// TableCommands list a database's application tables, one per line.
+var TableCommands = map[string]string{
+	"postgres": pgUser + `exec psql -X -q -A -t -w -U "$u" -d "$db" <<'SQL'` + "\n" + pgTables + ";\nSQL\n",
+	"mysql":    mysqlRoot + `exec "$cli" "$@" -N -B <<'SQL'` + "\n" + mysqlTables + ";\nSQL\n",
+}
+
+// CountCommands list a database's application tables with their exact row
+// counts, "schema.table<TAB>rows" per line.
+var CountCommands = map[string]string{
+	"postgres": pgUser + `exec psql -X -q -A -t -F "$(printf '\t')" -w -v ON_ERROR_STOP=1 -U "$u" -d "$db" <<'SQL'` + "\n" + pgCounts + ";\nSQL\n",
+	"mysql":    mysqlRoot + `exec "$cli" "$@" -N -B <<'SQL'` + "\n" + mysqlCounts + "\nSQL\n",
+}
+
+// DumpTrailers are the line each engine's dump tool writes last, only when
+// the dump finished. A dump without it was cut short.
+var DumpTrailers = map[string]string{
+	"postgres": "-- PostgreSQL database dump complete",
+	"mysql":    "-- Dump completed",
+}

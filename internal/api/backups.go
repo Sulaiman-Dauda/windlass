@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,8 +34,16 @@ type backupDTO struct {
 	SkippedPaths []agent.SkippedPath `json:"skipped_paths,omitempty"`
 	// Volumes are the project's named volumes and what the backup did with
 	// each; absent for a backup taken before Windlass copied volumes.
-	Volumes   []agent.VolumeResult `json:"volumes,omitempty"`
-	CreatedAt string               `json:"created_at"`
+	Volumes []agent.VolumeResult `json:"volumes,omitempty"`
+	// Verify is what the check of the database dump found: verified,
+	// unverified, not_run or nothing; absent when no check was asked for.
+	Verify       string `json:"verify,omitempty"`
+	VerifyDetail string `json:"verify_detail,omitempty"`
+	VerifyTables *int64 `json:"verify_tables,omitempty"`
+	VerifyRows   *int64 `json:"verify_rows,omitempty"`
+	// SHA256 is the archive's hash as written; a restore checks it.
+	SHA256    string `json:"sha256,omitempty"`
+	CreatedAt string `json:"created_at"`
 }
 
 func toBackupDTO(b db.Backup) backupDTO {
@@ -44,8 +53,18 @@ func toBackupDTO(b db.Backup) backupDTO {
 		DBDump: b.DbDump.String, DBDumpError: b.DbDumpError.String,
 		SkippedPaths: backups.DecodeSkipped(b.SkippedPaths),
 		Volumes:      backups.DecodeVolumes(b.Volumes),
-		CreatedAt:    b.CreatedAt,
+		Verify:       b.VerifyStatus, VerifyDetail: b.VerifyDetail,
+		VerifyTables: nullInt(b.VerifyTables), VerifyRows: nullInt(b.VerifyRows),
+		SHA256:    b.Sha256,
+		CreatedAt: b.CreatedAt,
 	}
+}
+
+func nullInt(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	return &n.Int64
 }
 
 func (a *API) backupRoutes(r chi.Router) {
@@ -83,6 +102,9 @@ func (a *API) handleListBackups(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Destination string `json:"destination"`
+		// Verify loads the database dump into a throwaway copy of the
+		// database and counts it before the archive is written.
+		Verify bool `json:"verify"`
 	}
 	// An empty body means a local backup. A body that does not parse must
 	// not quietly become one when it named another destination.
@@ -92,7 +114,7 @@ func (a *API) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
-	b, err := a.Backups.Run(r.Context(), name, "manual", req.Destination)
+	b, err := a.Backups.Run(r.Context(), name, "manual", req.Destination, req.Verify)
 	if errors.Is(err, projects.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "project not found")
 		return
@@ -169,6 +191,7 @@ func (a *API) handleGetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		"destination":     sched.Destination,
 		"retention_count": sched.RetentionCount,
 		"enabled":         sched.Enabled != 0,
+		"verify":          sched.Verify,
 		"skip_volumes":    skipVolumesOut(sched.SkipVolumes),
 	})
 }
@@ -179,6 +202,8 @@ func (a *API) handleSetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		Destination    string `json:"destination"`
 		RetentionCount int64  `json:"retention_count"`
 		Enabled        bool   `json:"enabled"`
+		// Verify is off, weekly or every; absent leaves it as it is.
+		Verify *string `json:"verify"`
 		// SkipVolumes are the volume keys every backup leaves out; absent
 		// leaves the list as it is.
 		SkipVolumes *[]string `json:"skip_volumes"`
@@ -187,6 +212,12 @@ func (a *API) handleSetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
+	if req.Verify != nil {
+		if err := backups.CheckVerify(*req.Verify); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
 	if req.SkipVolumes != nil {
 		if err := backups.CheckSkipVolumes(*req.SkipVolumes); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -194,7 +225,7 @@ func (a *API) handleSetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := chi.URLParam(r, "name")
-	err := a.Backups.SetSchedule(r.Context(), name, req.Interval, req.Destination, req.RetentionCount, req.Enabled, req.SkipVolumes)
+	err := a.Backups.SetSchedule(r.Context(), name, req.Interval, req.Destination, req.RetentionCount, req.Enabled, req.Verify, req.SkipVolumes)
 	if errors.Is(err, projects.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "project not found")
 		return
@@ -235,6 +266,37 @@ func (a *API) handleSetS3Config(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := auth.UserFrom(r.Context())
 	a.Audit.Write(r.Context(), user.ID, "backup.s3_configure", "", "", remoteIP(r), nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// backupSettings are the panel-wide backup settings.
+type backupSettings struct {
+	// VerifyMemoryMB is the memory, in MiB, a throwaway database that
+	// checks a dump may use.
+	VerifyMemoryMB int `json:"verify_memory_mb"`
+}
+
+func (a *API) handleGetBackupSettings(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings": backupSettings{VerifyMemoryMB: a.Backups.VerifyMemoryMB(r.Context())},
+		"defaults": backupSettings{VerifyMemoryMB: backups.DefaultVerifyMemoryMB},
+		"min":      backupSettings{VerifyMemoryMB: backups.MinVerifyMemoryMB},
+		"max":      backupSettings{VerifyMemoryMB: backups.MaxVerifyMemoryMB},
+	})
+}
+
+func (a *API) handleSetBackupSettings(w http.ResponseWriter, r *http.Request) {
+	var req backupSettings
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if err := a.Backups.SetVerifyMemoryMB(r.Context(), req.VerifyMemoryMB); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	user, _ := auth.UserFrom(r.Context())
+	a.Audit.Write(r.Context(), user.ID, "backup.settings", "", "", remoteIP(r), req)
 	w.WriteHeader(http.StatusNoContent)
 }
 

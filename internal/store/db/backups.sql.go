@@ -12,7 +12,7 @@ import (
 
 const createBackup = `-- name: CreateBackup :one
 INSERT INTO backups (project_id, kind, destination) VALUES (?, ?, ?)
-RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes
+RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256
 `
 
 type CreateBackupParams struct {
@@ -39,6 +39,11 @@ func (q *Queries) CreateBackup(ctx context.Context, arg CreateBackupParams) (Bac
 		&i.DbDumpError,
 		&i.SkippedPaths,
 		&i.Volumes,
+		&i.VerifyStatus,
+		&i.VerifyDetail,
+		&i.VerifyTables,
+		&i.VerifyRows,
+		&i.Sha256,
 	)
 	return i, err
 }
@@ -55,6 +60,7 @@ func (q *Queries) DeleteBackup(ctx context.Context, id int64) error {
 const finishBackup = `-- name: FinishBackup :exec
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
+    verify_status = ?, verify_detail = ?, verify_tables = ?, verify_rows = ?, sha256 = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?
 `
@@ -68,6 +74,11 @@ type FinishBackupParams struct {
 	DbDumpError  sql.NullString
 	SkippedPaths string
 	Volumes      string
+	VerifyStatus string
+	VerifyDetail string
+	VerifyTables sql.NullInt64
+	VerifyRows   sql.NullInt64
+	Sha256       string
 	ID           int64
 }
 
@@ -81,13 +92,18 @@ func (q *Queries) FinishBackup(ctx context.Context, arg FinishBackupParams) erro
 		arg.DbDumpError,
 		arg.SkippedPaths,
 		arg.Volumes,
+		arg.VerifyStatus,
+		arg.VerifyDetail,
+		arg.VerifyTables,
+		arg.VerifyRows,
+		arg.Sha256,
 		arg.ID,
 	)
 	return err
 }
 
 const getBackup = `-- name: GetBackup :one
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256 FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ? AND b.id = ?
 `
@@ -115,12 +131,17 @@ func (q *Queries) GetBackup(ctx context.Context, arg GetBackupParams) (Backup, e
 		&i.DbDumpError,
 		&i.SkippedPaths,
 		&i.Volumes,
+		&i.VerifyStatus,
+		&i.VerifyDetail,
+		&i.VerifyTables,
+		&i.VerifyRows,
+		&i.Sha256,
 	)
 	return i, err
 }
 
 const getBackupSchedule = `-- name: GetBackupSchedule :one
-SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at, skip_volumes FROM backup_schedules WHERE project_id = ?
+SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at, skip_volumes, verify FROM backup_schedules WHERE project_id = ?
 `
 
 func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (BackupSchedule, error) {
@@ -135,12 +156,27 @@ func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (Backu
 		&i.Enabled,
 		&i.LastRunAt,
 		&i.SkipVolumes,
+		&i.Verify,
 	)
 	return i, err
 }
 
+const lastVerifyAttempt = `-- name: LastVerifyAttempt :one
+SELECT CAST(COALESCE(MAX(finished_at), '') AS TEXT) FROM backups
+WHERE project_id = ? AND verify_status IN ('verified', 'unverified')
+`
+
+// When a project's dump was last loaded and checked, well or not. A check
+// that could not run does not count, so the next backup tries again.
+func (q *Queries) LastVerifyAttempt(ctx context.Context, projectID int64) (string, error) {
+	row := q.db.QueryRowContext(ctx, lastVerifyAttempt, projectID)
+	var column_1 string
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listBackupsForPrune = `-- name: ListBackupsForPrune :many
-SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes FROM backups
+SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes, verify_status, verify_detail, verify_tables, verify_rows, sha256 FROM backups
 WHERE project_id = ? AND status = 'done' AND destination = ?
 ORDER BY id DESC
 `
@@ -174,6 +210,11 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 			&i.DbDumpError,
 			&i.SkippedPaths,
 			&i.Volumes,
+			&i.VerifyStatus,
+			&i.VerifyDetail,
+			&i.VerifyTables,
+			&i.VerifyRows,
+			&i.Sha256,
 		); err != nil {
 			return nil, err
 		}
@@ -189,7 +230,7 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 }
 
 const listDueSchedules = `-- name: ListDueSchedules :many
-SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, s.skip_volumes, p.name AS project_name
+SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, s.skip_volumes, s.verify, p.name AS project_name
 FROM backup_schedules s
 JOIN projects p ON p.id = s.project_id
 WHERE s.enabled = 1
@@ -204,6 +245,7 @@ type ListDueSchedulesRow struct {
 	Enabled        int64
 	LastRunAt      sql.NullString
 	SkipVolumes    string
+	Verify         string
 	ProjectName    string
 }
 
@@ -225,6 +267,7 @@ func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, 
 			&i.Enabled,
 			&i.LastRunAt,
 			&i.SkipVolumes,
+			&i.Verify,
 			&i.ProjectName,
 		); err != nil {
 			return nil, err
@@ -301,8 +344,62 @@ func (q *Queries) ListLatestBackupProblems(ctx context.Context) ([]ListLatestBac
 	return items, nil
 }
 
+const listLatestVerifyProblems = `-- name: ListLatestVerifyProblems :many
+SELECT p.name AS project_name, b.id, b.kind, b.verify_status, b.verify_detail, b.finished_at
+FROM projects p
+JOIN backups b ON b.id = (
+    SELECT l.id FROM backups l
+    WHERE l.project_id = p.id AND l.status = 'done'
+        AND l.verify_status IN ('verified', 'unverified', 'not_run')
+    ORDER BY l.id DESC LIMIT 1
+)
+WHERE b.verify_status IN ('unverified', 'not_run')
+ORDER BY p.name
+`
+
+type ListLatestVerifyProblemsRow struct {
+	ProjectName  string
+	ID           int64
+	Kind         string
+	VerifyStatus string
+	VerifyDetail string
+	FinishedAt   sql.NullString
+}
+
+// Projects whose latest backup that tried to verify its dump found it
+// unverified, or could not run the check. A later verified backup clears it.
+func (q *Queries) ListLatestVerifyProblems(ctx context.Context) ([]ListLatestVerifyProblemsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listLatestVerifyProblems)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLatestVerifyProblemsRow
+	for rows.Next() {
+		var i ListLatestVerifyProblemsRow
+		if err := rows.Scan(
+			&i.ProjectName,
+			&i.ID,
+			&i.Kind,
+			&i.VerifyStatus,
+			&i.VerifyDetail,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProjectBackups = `-- name: ListProjectBackups :many
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes, b.verify_status, b.verify_detail, b.verify_tables, b.verify_rows, b.sha256 FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ?
 ORDER BY b.id DESC
@@ -333,6 +430,11 @@ func (q *Queries) ListProjectBackups(ctx context.Context, name string) ([]Backup
 			&i.DbDumpError,
 			&i.SkippedPaths,
 			&i.Volumes,
+			&i.VerifyStatus,
+			&i.VerifyDetail,
+			&i.VerifyTables,
+			&i.VerifyRows,
+			&i.Sha256,
 		); err != nil {
 			return nil, err
 		}
@@ -377,13 +479,14 @@ func (q *Queries) TouchScheduleRun(ctx context.Context, id int64) error {
 }
 
 const upsertBackupSchedule = `-- name: UpsertBackupSchedule :exec
-INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, verify)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(project_id) DO UPDATE SET
     interval = excluded.interval,
     destination = excluded.destination,
     retention_count = excluded.retention_count,
-    enabled = excluded.enabled
+    enabled = excluded.enabled,
+    verify = excluded.verify
 `
 
 type UpsertBackupScheduleParams struct {
@@ -392,6 +495,7 @@ type UpsertBackupScheduleParams struct {
 	Destination    string
 	RetentionCount int64
 	Enabled        int64
+	Verify         string
 }
 
 func (q *Queries) UpsertBackupSchedule(ctx context.Context, arg UpsertBackupScheduleParams) error {
@@ -401,18 +505,20 @@ func (q *Queries) UpsertBackupSchedule(ctx context.Context, arg UpsertBackupSche
 		arg.Destination,
 		arg.RetentionCount,
 		arg.Enabled,
+		arg.Verify,
 	)
 	return err
 }
 
 const upsertBackupScheduleWithSkipVolumes = `-- name: UpsertBackupScheduleWithSkipVolumes :exec
-INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, verify, skip_volumes)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(project_id) DO UPDATE SET
     interval = excluded.interval,
     destination = excluded.destination,
     retention_count = excluded.retention_count,
     enabled = excluded.enabled,
+    verify = excluded.verify,
     skip_volumes = excluded.skip_volumes
 `
 
@@ -422,6 +528,7 @@ type UpsertBackupScheduleWithSkipVolumesParams struct {
 	Destination    string
 	RetentionCount int64
 	Enabled        int64
+	Verify         string
 	SkipVolumes    string
 }
 
@@ -434,6 +541,7 @@ func (q *Queries) UpsertBackupScheduleWithSkipVolumes(ctx context.Context, arg U
 		arg.Destination,
 		arg.RetentionCount,
 		arg.Enabled,
+		arg.Verify,
 		arg.SkipVolumes,
 	)
 	return err

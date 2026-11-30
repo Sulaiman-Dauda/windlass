@@ -31,29 +31,30 @@ import (
 // Event kinds a channel can filter on. The Needs you kinds use the same names
 // as internal/attention, so one name means one thing across the panel.
 const (
-	KindTest            = "test"
-	KindDeployFailed    = "deploy_failed"
-	KindDeploySucceeded = "deploy_succeeded"
-	KindContainerDied   = "container_died"
-	KindRestartLoop     = "restart_loop"
-	KindUnhealthy       = "unhealthy"
-	KindCertExpiring    = "cert_expiring"
-	KindDisk            = "disk"
-	KindNoBackup        = "no_backup"
-	KindBackupFailed    = "backup_failed"
-	KindProxy           = "proxy"
-	KindUpdate          = "update"
-	KindDrift           = "drift"
-	KindDNS             = "dns"
-	KindCaddyResume     = "caddy_resume"
-	KindBinaryOwner     = "binary_owner"
+	KindTest             = "test"
+	KindDeployFailed     = "deploy_failed"
+	KindDeploySucceeded  = "deploy_succeeded"
+	KindContainerDied    = "container_died"
+	KindRestartLoop      = "restart_loop"
+	KindUnhealthy        = "unhealthy"
+	KindCertExpiring     = "cert_expiring"
+	KindDisk             = "disk"
+	KindNoBackup         = "no_backup"
+	KindBackupFailed     = "backup_failed"
+	KindBackupUnverified = "backup_unverified"
+	KindProxy            = "proxy"
+	KindUpdate           = "update"
+	KindDrift            = "drift"
+	KindDNS              = "dns"
+	KindCaddyResume      = "caddy_resume"
+	KindBinaryOwner      = "binary_owner"
 )
 
 // Kinds lists every kind a channel filter may name, in the order the panel
 // shows them.
 var Kinds = []string{
 	KindDeployFailed, KindDeploySucceeded, KindContainerDied, KindRestartLoop,
-	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindBackupFailed, KindProxy,
+	KindUnhealthy, KindCertExpiring, KindDisk, KindNoBackup, KindBackupFailed, KindBackupUnverified, KindProxy,
 	KindUpdate, KindDrift, KindDNS, KindCaddyResume, KindBinaryOwner,
 }
 

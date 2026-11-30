@@ -5,6 +5,7 @@ RETURNING *;
 -- name: FinishBackup :exec
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
+    verify_status = ?, verify_detail = ?, verify_tables = ?, verify_rows = ?, sha256 = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 
@@ -29,24 +30,26 @@ ORDER BY id DESC;
 DELETE FROM backups WHERE id = ?;
 
 -- name: UpsertBackupSchedule :exec
-INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(project_id) DO UPDATE SET
-    interval = excluded.interval,
-    destination = excluded.destination,
-    retention_count = excluded.retention_count,
-    enabled = excluded.enabled;
-
--- name: UpsertBackupScheduleWithSkipVolumes :exec
--- One write, so a schedule and its volume opt-outs change together or not
--- at all.
-INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, verify)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(project_id) DO UPDATE SET
     interval = excluded.interval,
     destination = excluded.destination,
     retention_count = excluded.retention_count,
     enabled = excluded.enabled,
+    verify = excluded.verify;
+
+-- name: UpsertBackupScheduleWithSkipVolumes :exec
+-- One write, so a schedule and its volume opt-outs change together or not
+-- at all.
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, verify, skip_volumes)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(project_id) DO UPDATE SET
+    interval = excluded.interval,
+    destination = excluded.destination,
+    retention_count = excluded.retention_count,
+    enabled = excluded.enabled,
+    verify = excluded.verify,
     skip_volumes = excluded.skip_volumes;
 
 -- name: SetBackupScheduleSkipVolumes :exec
@@ -83,4 +86,24 @@ JOIN backups b ON b.id = (
     ORDER BY l.id DESC LIMIT 1
 )
 WHERE b.status = 'failed' OR b.db_dump = 'failed' OR b.volumes LIKE '%"status":"failed"%'
+ORDER BY p.name;
+
+-- name: LastVerifyAttempt :one
+-- When a project's dump was last loaded and checked, well or not. A check
+-- that could not run does not count, so the next backup tries again.
+SELECT CAST(COALESCE(MAX(finished_at), '') AS TEXT) FROM backups
+WHERE project_id = ? AND verify_status IN ('verified', 'unverified');
+
+-- name: ListLatestVerifyProblems :many
+-- Projects whose latest backup that tried to verify its dump found it
+-- unverified, or could not run the check. A later verified backup clears it.
+SELECT p.name AS project_name, b.id, b.kind, b.verify_status, b.verify_detail, b.finished_at
+FROM projects p
+JOIN backups b ON b.id = (
+    SELECT l.id FROM backups l
+    WHERE l.project_id = p.id AND l.status = 'done'
+        AND l.verify_status IN ('verified', 'unverified', 'not_run')
+    ORDER BY l.id DESC LIMIT 1
+)
+WHERE b.verify_status IN ('unverified', 'not_run')
 ORDER BY p.name;

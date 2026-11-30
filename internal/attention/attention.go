@@ -34,10 +34,13 @@ const (
 	KindDisk         = "disk"
 	KindNoBackup     = "no_backup"
 	KindBackupFailed = "backup_failed"
-	KindProxy        = "proxy"
-	KindUpdate       = "update"
-	KindCaddyResume  = "caddy_resume"
-	KindBinaryOwner  = "binary_owner"
+	// KindBackupUnverified: the latest check of a project's database dump
+	// failed, or could not run.
+	KindBackupUnverified = "backup_unverified"
+	KindProxy            = "proxy"
+	KindUpdate           = "update"
+	KindCaddyResume      = "caddy_resume"
+	KindBinaryOwner      = "binary_owner"
 )
 
 // Tones, most urgent first. The list is sorted by them.
@@ -181,6 +184,13 @@ func (s *Service) build(ctx context.Context) (List, error) {
 	for _, b := range backupProblems {
 		list.Items = append(list.Items, backupFailedItem(b))
 	}
+	verifyProblems, err := s.q.ListLatestVerifyProblems(ctx)
+	if err != nil {
+		return List{}, fmt.Errorf("list unverified backups: %w", err)
+	}
+	for _, b := range verifyProblems {
+		list.Items = append(list.Items, backupUnverifiedItem(b))
+	}
 	projects, err := s.q.ListProjects(ctx)
 	if err != nil {
 		return List{}, fmt.Errorf("list projects: %w", err)
@@ -323,6 +333,23 @@ func backupFailedItem(b db.ListLatestBackupProblemsRow) Item {
 		detail = strings.TrimRight(reason, ".") + "."
 	}
 	return Item{Kind: KindBackupFailed, Tone: ToneError, Project: b.ProjectName, Title: title,
+		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
+}
+
+// backupUnverifiedItem says the latest check of a project's database dump
+// found it would not restore, or could not run. The backup itself is kept.
+func backupUnverifiedItem(b db.ListLatestVerifyProblemsRow) Item {
+	title := fmt.Sprintf("%s: the latest database dump did not pass its restore check", b.ProjectName)
+	tone := ToneError
+	if b.VerifyStatus == "not_run" {
+		title = fmt.Sprintf("%s: the database dump's restore check could not run", b.ProjectName)
+		tone = ToneWarn
+	}
+	detail := "The backups tab has the details."
+	if reason := firstLine(b.VerifyDetail); reason != "" {
+		detail = strings.TrimRight(reason, ".") + "."
+	}
+	return Item{Kind: KindBackupUnverified, Tone: tone, Project: b.ProjectName, Title: title,
 		Detail: detail, Link: "/projects/" + b.ProjectName + "/backups", Action: "View backups"}
 }
 

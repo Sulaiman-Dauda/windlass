@@ -198,7 +198,7 @@ func TestBackupRecordsWhatHappenedToTheDatabaseDump(t *testing.T) {
 			if tt.script != nil {
 				ag.ExecScripts["pg"] = *tt.script
 			}
-			rec, err := s.Run(context.Background(), "shop", "manual", "local")
+			rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 			if err != nil {
 				t.Fatalf("backup failed: %v", err)
 			}
@@ -271,7 +271,7 @@ func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 			}}
 			ag.Files["shop"]["data/pg/PG_VERSION"] = []byte("17\n")
 			ag.Files["shop"]["init.sql"] = []byte("CREATE TABLE t;")
-			rec, err := s.Run(ctx, "shop", "manual", "local")
+			rec, err := s.Run(ctx, "shop", "manual", "local", false)
 			if err != nil {
 				t.Fatal(err)
 			}

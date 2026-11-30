@@ -1,0 +1,228 @@
+package backups
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/agent/fake"
+	"github.com/windlass-dev/windlass/internal/store/db"
+)
+
+const goodDump = "CREATE TABLE public.users (id int);\nCOPY public.users FROM stdin;\n1\n\\.\n\n--\n-- PostgreSQL database dump complete\n--\n\n"
+
+// verifyEnv is a project with one postgres container whose catalog lists
+// users and orders. load and counts script the throwaway copy.
+type verifyEnv struct {
+	dump, tables string
+	load         fake.ExecScript
+	counts       string
+	readyExit    int
+	// goneAfterLoad makes the throwaway stop answering once a load ran.
+	goneAfterLoad, loaded bool
+}
+
+func newVerifyEnv() *verifyEnv {
+	return &verifyEnv{
+		dump:   goodDump,
+		tables: "public.orders\npublic.users\n",
+		counts: "public.orders\t5\npublic.users\t1200\n",
+	}
+}
+
+func (e *verifyEnv) install(ag *fake.Fake) {
+	pg := agent.Container{ID: "pg", Name: "shop-db-1", ComposeProject: "shop", ComposeService: "db", Image: "postgres:17", State: "running"}
+	ag.Containers = []agent.Container{pg}
+	ag.Metrics = agent.HostMetrics{MemoryTotal: 8 << 30, MemoryUsed: 2 << 30}
+	ag.ExecFunc = func(id string, cmd []string) (fake.ExecScript, bool) {
+		line := strings.Join(cmd, " ")
+		switch {
+		case id == "pg" && strings.Contains(line, "pg_class") && !strings.Contains(line, "count"):
+			return fake.ExecScript{Output: e.tables}, true
+		case id == "pg" && strings.Contains(line, "pg_dump"):
+			return fake.ExecScript{Output: e.dump}, true
+		case strings.HasPrefix(id, "scratch-") && strings.Contains(line, "pg_isready"):
+			if e.goneAfterLoad && e.loaded {
+				return fake.ExecScript{Exit: 2}, true
+			}
+			return fake.ExecScript{Exit: e.readyExit}, true
+		case strings.HasPrefix(id, "scratch-") && strings.Contains(line, "ON_ERROR_STOP") && strings.Contains(line, "count"):
+			return fake.ExecScript{Output: e.counts}, true
+		case strings.HasPrefix(id, "scratch-") && strings.Contains(line, "ON_ERROR_STOP"):
+			e.loaded = true
+			return e.load, true
+		}
+		return fake.ExecScript{}, false
+	}
+}
+
+func TestVerifyDump(t *testing.T) {
+	tests := []struct {
+		name       string
+		edit       func(e *verifyEnv, ag *fake.Fake)
+		status     string
+		detail     string
+		noScratch  bool
+		wantTables int64
+	}{
+		{name: "verified", status: verifyOK, detail: "2 tables, 1,205 rows", wantTables: 2},
+		{
+			name: "load error keeps the ERROR line only",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 3, Stderr: "psql:<stdin>:12: ERROR:  relation \"x\" does not exist\nLINE 1: INSERT INTO x VALUES ('secret');"}
+			},
+			status: verifyBad, detail: `the dump did not load into a fresh database: ERROR:  relation "x" does not exist`,
+		},
+		{
+			name: "throwaway killed for memory",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 1, Stderr: "ERROR 2013 (HY000) at line 924: Lost connection to MySQL server during query"}
+			},
+			status: verifyNotRun, detail: "out of its 1024 MiB of memory",
+		},
+		{
+			name: "throwaway gone after the load",
+			edit: func(e *verifyEnv, _ *fake.Fake) {
+				e.load = fake.ExecScript{Exit: 2, Stderr: "psql: error: something odd"}
+				e.goneAfterLoad = true
+			},
+			status: verifyNotRun, detail: "stopped during the load",
+		},
+		{
+			name:   "cut short",
+			edit:   func(e *verifyEnv, _ *fake.Fake) { e.dump = "CREATE TABLE public.users (id int);\n" },
+			status: verifyBad, detail: "cut short",
+		},
+		{
+			name:   "live table missing from the dump",
+			edit:   func(e *verifyEnv, _ *fake.Fake) { e.counts = "public.users\t1200\n" },
+			status: verifyBad, detail: "tables the dump does not: public.orders",
+		},
+		{
+			name:   "too little memory",
+			edit:   func(_ *verifyEnv, ag *fake.Fake) { ag.Metrics.MemoryUsed = 8<<30 - 600<<20 },
+			status: verifyNotRun, detail: "needs 1280 MiB of free memory and the server has 600 MiB", noScratch: true,
+		},
+		{
+			name:   "throwaway never ready",
+			edit:   func(e *verifyEnv, _ *fake.Fake) { e.readyExit = 1 },
+			status: verifyNotRun, detail: "did not start",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, ag, q := newRunEnv(t)
+			env := newVerifyEnv()
+			env.install(ag)
+			if tt.edit != nil {
+				tt.edit(env, ag)
+			}
+			ctx := context.Background()
+			ready, poll := verifyReadyTimeout, verifyPoll
+			verifyReadyTimeout, verifyPoll = 50*time.Millisecond, 10*time.Millisecond
+			t.Cleanup(func() { verifyReadyTimeout, verifyPoll = ready, poll })
+			rec, err := s.Run(ctx, "shop", "manual", "local", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Status != "done" {
+				t.Fatalf("status = %s (%s); a failed check must not fail the backup", rec.Status, rec.Error.String)
+			}
+			if rec.VerifyStatus != tt.status || !strings.Contains(rec.VerifyDetail, tt.detail) {
+				t.Fatalf("verify = %s %q, want %s containing %q", rec.VerifyStatus, rec.VerifyDetail, tt.status, tt.detail)
+			}
+			if strings.Contains(rec.VerifyDetail, "secret") {
+				t.Fatalf("detail quotes the failing row: %q", rec.VerifyDetail)
+			}
+			if tt.wantTables > 0 && (!rec.VerifyTables.Valid || rec.VerifyTables.Int64 != tt.wantTables) {
+				t.Fatalf("verify_tables = %+v", rec.VerifyTables)
+			}
+			if rec.Sha256 == "" {
+				t.Fatal("no sha256 recorded")
+			}
+			if len(ag.Scratch) != 0 {
+				t.Fatalf("throwaway databases left behind: %v", ag.Scratch)
+			}
+			started := false
+			for _, c := range ag.Calls {
+				started = started || strings.HasPrefix(c, "docker.startscratch")
+			}
+			if started == tt.noScratch {
+				t.Fatalf("throwaway started = %v, want %v; calls %v", started, !tt.noScratch, ag.Calls)
+			}
+			stored, err := q.GetBackup(ctx, db.GetBackupParams{Name: "shop", ID: rec.ID})
+			if err != nil || stored.VerifyStatus != tt.status {
+				t.Fatalf("stored verify = %q, %v", stored.VerifyStatus, err)
+			}
+		})
+	}
+}
+
+func TestVerifyNothingToCheck(t *testing.T) {
+	s, ag, _ := newRunEnv(t)
+	ag.Containers = []agent.Container{{ID: "web", ComposeProject: "shop", ComposeService: "web", Image: "nginx", State: "running"}}
+	rec, err := s.Run(context.Background(), "shop", "manual", "local", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.VerifyStatus != verifyNothing {
+		t.Fatalf("verify = %q, want nothing", rec.VerifyStatus)
+	}
+	rec, err = s.Run(context.Background(), "shop", "manual", "local", false)
+	if err != nil || rec.VerifyStatus != "" {
+		t.Fatalf("unasked check recorded %q, %v", rec.VerifyStatus, err)
+	}
+}
+
+func TestRestoreRefusesAChangedArchive(t *testing.T) {
+	s, ag, _ := newRunEnv(t)
+	newVerifyEnv().install(ag)
+	ctx := context.Background()
+	rec, err := s.Run(ctx, "shop", "manual", "local", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.CorruptArchives[rec.Path] = true
+	before := len(ag.Calls)
+	err = s.Restore(ctx, "shop", rec.ID, nil)
+	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("restore of a changed archive: %v", err)
+	}
+	for _, c := range ag.Calls[before:] {
+		if strings.HasPrefix(c, "fs.restore(") {
+			t.Fatalf("restore went ahead: %v", ag.Calls[before:])
+		}
+	}
+	delete(ag.CorruptArchives, rec.Path)
+	if err := s.Restore(ctx, "shop", rec.ID, nil); err != nil {
+		t.Fatalf("restore of the archive as written: %v", err)
+	}
+}
+
+func TestVerifyDue(t *testing.T) {
+	s, ag, q := newRunEnv(t)
+	newVerifyEnv().install(ag)
+	ctx := context.Background()
+	p, err := q.GetProjectByName(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if s.verifyDue(ctx, p.ID, VerifyOff, now) || !s.verifyDue(ctx, p.ID, VerifyEvery, now) {
+		t.Fatal("off or every gave the wrong answer")
+	}
+	if !s.verifyDue(ctx, p.ID, VerifyWeekly, now) {
+		t.Fatal("weekly with no check yet should verify")
+	}
+	if _, err := s.Run(ctx, "shop", "scheduled", "local", true); err != nil {
+		t.Fatal(err)
+	}
+	if s.verifyDue(ctx, p.ID, VerifyWeekly, now.Add(time.Hour)) {
+		t.Fatal("weekly verified again within the week")
+	}
+	if !s.verifyDue(ctx, p.ID, VerifyWeekly, now.Add(verifyWeek+time.Hour)) {
+		t.Fatal("weekly did not verify after a week")
+	}
+}
