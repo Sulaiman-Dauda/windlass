@@ -106,7 +106,7 @@ func TestBackupChoosesVolumes(t *testing.T) {
 		ag.Volumes["shop_pgwal"] = 3
 		ag.Containers = []agent.Container{web, pg}
 		ag.ExecScripts["pg"] = fake.ExecScript{Output: "CREATE TABLE marker;"}
-		rec, err := s.Run(context.Background(), "shop", "manual", "local")
+		rec, err := s.Run(context.Background(), "shop", "manual", "local", false)
 		if err != nil {
 			t.Fatal(err)
 		}
