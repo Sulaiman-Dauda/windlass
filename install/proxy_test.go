@@ -171,7 +171,7 @@ func TestRerunRestartsChangedProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(unit, []byte("# an older unit\n"+string(old)), 0o600); err != nil {
+	if err := os.WriteFile(unit, []byte("# an older unit\n"+string(old)), 0o600); err != nil { // #nosec G703 -- path is inside the test's t.TempDir
 		t.Fatal(err)
 	}
 	got := run("1")
