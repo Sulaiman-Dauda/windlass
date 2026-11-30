@@ -20,6 +20,9 @@ all are fixed in the second commit.
   that deploys already take, so the check and the start cannot interleave.
 - `internal/deploy/pipeline.go`, `promote.go`, `queue.go`: refuse or queue while held; a
   release starts the waiting deploy.
+- `internal/store/queries/jobs.sql`: `CountActiveSeeds`, the queued or running deploy jobs
+  whose payload copies from a project; read only, no migration.
+- `internal/staging/recreate.go`: refuse before deleting the old staging while live restores.
 - `internal/backups/service.go`: the restore takes the hold after any S3 download and
   releases it when the restore returns.
 - `internal/api/deployments.go`, `backups.go`, `git.go`, `staging.go`, `cmd/windlass/main.go`:
