@@ -171,7 +171,7 @@ Deploy afterwards to start the services again. While a restore changes a project
 else starts its services: Deploy and a push with auto-deploy on wait and start when the
 restore ends, and a rollback, a promotion to it, a staging copied from it, Start and Restart
 are refused. A restore does not begin while the project is deploying, starting or
-restarting. Stop is always allowed. The hold is per project: a container of another project
+restarting, or while a new staging is copying its data. Stop is always allowed. The hold is per project: a container of another project
 that mounts the same volume is caught only by the check just before each volume changes.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,

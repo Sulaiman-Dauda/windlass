@@ -3,6 +3,8 @@ package deploy
 import (
 	"context"
 	"errors"
+
+	"github.com/windlass-dev/windlass/internal/store/db"
 )
 
 var (
@@ -12,6 +14,9 @@ var (
 	// ErrServicesStarting is returned by HoldForRestore while the project's
 	// services are being started or restarted outside a deployment.
 	ErrServicesStarting = errors.New("the project's services are being started or restarted")
+	// ErrStagingCopying is returned by HoldForRestore while a staging's
+	// first deployment is still to copy, or copying, the project's data.
+	ErrStagingCopying = errors.New("a staging is copying this project's data")
 )
 
 // HoldForRestore keeps deployments, and starts and restarts of the
@@ -41,6 +46,15 @@ func (s *Service) HoldForRestore(ctx context.Context, projectName string) (relea
 	if active > 0 {
 		return nil, ErrDeployInProgress
 	}
+	// A staging's seed mounts this project's volumes from its own job, so
+	// it is not one of this project's deployments.
+	seeds, err := s.q.CountActiveSeeds(ctx, db.CountActiveSeedsParams{JobType: JobType, Seed: projectName})
+	if err != nil {
+		return nil, err
+	}
+	if seeds > 0 {
+		return nil, ErrStagingCopying
+	}
 	s.restoring[projectName] = true
 	after := context.WithoutCancel(ctx)
 	return func() {
@@ -69,6 +83,14 @@ func (s *Service) BeginStart(projectName string) (done func(), err error) {
 			delete(s.starting, projectName)
 		}
 	}, nil
+}
+
+// Restoring reports whether a restore holds the project now. A caller that
+// would undo work when DeployFirst refuses checks it first.
+func (s *Service) Restoring(projectName string) bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return s.restoring[projectName]
 }
 
 // heldForRestore reports whether a deployment of the project, or one that

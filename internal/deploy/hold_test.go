@@ -107,3 +107,26 @@ func TestRestoreHoldWaitsForNothingRunning(t *testing.T) {
 	}
 	release()
 }
+
+// A staging's first deployment copies the project's volumes from its own
+// job, so a restore of the project waits for it as for its own deploys.
+func TestRestoreHoldWaitsForStagingCopy(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if _, err := e.deploy.projects.Create(ctx, projects.CreateReq{Name: "app-staging"}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := e.deploy.DeployFirst(ctx, "app-staging", "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.deploy.HoldForRestore(ctx, "app"); !errors.Is(err, ErrStagingCopying) {
+		t.Fatalf("restore while a staging copies = %v, want ErrStagingCopying", err)
+	}
+	e.runUntilFinished(t, d.ID)
+	release, err := e.deploy.HoldForRestore(ctx, "app")
+	if err != nil {
+		t.Fatalf("restore once the copy ended = %v", err)
+	}
+	release()
+}

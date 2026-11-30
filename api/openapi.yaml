@@ -1379,7 +1379,7 @@ paths:
         "201": { description: "{project, result: {deployment, rewritten, skipped, webhook_secret?, webhook_registered, password?, password_user?}}; password is returned only here, Windlass keeps only its bcrypt hash" }
         "400": { description: "acknowledgement_required, or bad_request" }
         "404": { description: Not found }
-        "409": { description: "staging_blocked: the preflight found a blocker; conflict: the staging already exists" }
+        "409": { description: "staging_blocked: the preflight found a blocker; conflict: the staging already exists, or live is being restored" }
     put:
       summary: Change a staging's settings (member)
       description: Called on the staging project.
@@ -1452,7 +1452,7 @@ paths:
         "400": { description: "acknowledgement_required, or invalid JSON" }
         "403": { description: "forbidden, session_required, password_required, or invalid_password" }
         "404": { description: Project not found }
-        "409": { description: "not_recreatable, shared_volume, or staging_blocked" }
+        "409": { description: "not_recreatable, shared_volume, staging_blocked, or conflict: live is being restored" }
         "429": { description: Credential attempt rate limit exceeded }
         "503": { description: Password check capacity exhausted }
 
@@ -1579,7 +1579,7 @@ paths:
         "204": { description: Restored; deploy to apply }
         "400": { description: The body is not valid JSON, or names a volume the backup does not hold whole }
         "404": { description: No such backup for this project }
-        "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting or restarting" }
+        "409": { description: "conflict: a backup or restore of this project is already running, or it is deploying, starting, restarting or being copied to a new staging" }
         "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:

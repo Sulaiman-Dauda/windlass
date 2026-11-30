@@ -8,7 +8,11 @@ the v0.64 plan, before the release.
 A restore and anything that starts the same project's services never overlap. While a
 restore changes a project, a deploy or a push waits and starts when it ends; a rollback, a
 promotion to it, a staging seeded from it, Start and Restart are refused. A restore does not
-begin while the project is deploying, starting or restarting.
+begin while the project is deploying, starting or restarting, or a staging copies its data.
+
+A fresh Opus review found a staging seed already queued could still copy mid-restore, a
+staging recreate that deleted the old staging before being refused, and two wrong statuses;
+all are fixed in the second commit.
 
 ## Touches
 

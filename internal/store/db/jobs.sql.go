@@ -58,6 +58,27 @@ func (q *Queries) ClaimNextJob(ctx context.Context) (Job, error) {
 	return i, err
 }
 
+const countActiveSeeds = `-- name: CountActiveSeeds :one
+SELECT COUNT(*) FROM jobs
+WHERE type = ?1
+  AND status IN ('queued', 'running')
+  AND json_extract(payload, '$.seed') = ?2
+`
+
+type CountActiveSeedsParams struct {
+	JobType string
+	Seed    string
+}
+
+// Jobs of type job_type, queued or running, whose payload copies data from
+// the project named seed.
+func (q *Queries) CountActiveSeeds(ctx context.Context, arg CountActiveSeedsParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countActiveSeeds, arg.JobType, arg.Seed)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const enqueueJob = `-- name: EnqueueJob :one
 INSERT INTO jobs (type, payload) VALUES (?, ?) RETURNING id, type, payload, status, step, attempts, run_after, locked_at, created_at, updated_at
 `

@@ -421,8 +421,8 @@ func TestRestoreHoldsDeploys(t *testing.T) {
 
 	busy := errors.New("a deployment is already running for this project")
 	svc.SetDeployHold(&fakeHold{err: busy})
-	if err := svc.Restore(ctx, "shop", rec.ID, nil); !errors.Is(err, ErrRestoreBlocked) || !errors.Is(err, busy) {
-		t.Fatalf("restore during a deploy = %v, want ErrRestoreBlocked wrapping the reason", err)
+	if err := svc.Restore(ctx, "shop", rec.ID, nil); !errors.Is(err, busy) {
+		t.Fatalf("restore during a deploy = %v, want the hold's reason", err)
 	}
 	if restored() {
 		t.Fatal("restore touched the project while it was deploying")

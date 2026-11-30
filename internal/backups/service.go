@@ -32,9 +32,6 @@ var (
 	ErrBackupInProgress = errors.New("a backup or restore is already running for this project")
 	// ErrBadRestore is a restore request the backup cannot meet.
 	ErrBadRestore = errors.New("invalid restore")
-	// ErrRestoreBlocked wraps the reason a restore did not start: a
-	// deployment, or a start or restart, of the project is running.
-	ErrRestoreBlocked = errors.New("restore not started")
 )
 
 const s3SettingKey = "backups.s3"
@@ -398,7 +395,7 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 	if s.deploys != nil {
 		release, err := s.deploys.HoldForRestore(ctx, projectName)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrRestoreBlocked, err)
+			return fmt.Errorf("restore not started: %w", err)
 		}
 		defer release()
 	}
