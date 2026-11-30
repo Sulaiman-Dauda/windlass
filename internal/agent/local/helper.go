@@ -1,7 +1,9 @@
 package local
 
 import (
+	"archive/tar"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -157,18 +159,37 @@ func (h *fileHelper) close() { removeHelper(context.Background(), h.cli, h.id) }
 
 // sameDir checks the helper sees the directory the panel does. When the
 // panel runs in a container its paths need not exist on the host, and a
-// bind mount would then show a different directory or none.
+// bind mount would then show a different directory or none. A marker file
+// with a random token is written here and read back through Docker; a
+// timestamp would change under any write to the directory.
 func (h *fileHelper) sameDir(ctx context.Context) error {
-	st, err := h.cli.ContainerStatPath(ctx, h.id, client.ContainerStatPathOptions{Path: helperMount})
-	if err != nil {
-		return fmt.Errorf("%w: %w", errNoHelper, err)
-	}
-	local, err := os.Stat(h.hostDir)
+	marker, err := os.CreateTemp(h.hostDir, ".windlass-helper-*")
 	if err != nil {
 		return err
 	}
-	if !st.Stat.Mtime.Equal(local.ModTime()) || st.Stat.Mode.Perm() != local.Mode().Perm() {
-		return fmt.Errorf("%w: Docker sees a different directory at %s; is the panel in a container?", errNoHelper, h.hostDir)
+	name := marker.Name()
+	defer os.Remove(name)
+	token := rand.Text()
+	_, err = marker.WriteString(token)
+	if cerr := marker.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	different := fmt.Errorf("%w: Docker sees a different directory at %s; is the panel in a container?", errNoHelper, h.hostDir)
+	rc, err := h.copyOut(ctx, filepath.Base(name))
+	if err != nil {
+		return fmt.Errorf("%w: %w", different, err)
+	}
+	defer rc.Close()
+	tr := tar.NewReader(rc)
+	if _, err := tr.Next(); err != nil {
+		return different
+	}
+	got, err := io.ReadAll(io.LimitReader(tr, int64(len(token))+1))
+	if err != nil || string(got) != token {
+		return different
 	}
 	return nil
 }
@@ -233,7 +254,8 @@ func (h *fileHelper) run(ctx context.Context) error {
 
 // helperRemove deletes rels, slash paths under hostDir, as root. busybox rm
 // does not follow links, and a link in a path's middle resolves inside the
-// helper, never to the host.
+// helper, never to the host. hostDir may be the projects dir, when a whole
+// project or restore dir goes, so callers pass one top-level name there.
 func (l *Local) helperRemove(ctx context.Context, hostDir string, rels ...string) error {
 	if len(rels) == 0 {
 		return nil

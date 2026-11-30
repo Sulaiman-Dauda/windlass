@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -303,5 +304,182 @@ func TestRestoreOwnedWithoutHelperChangesNothing(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 1 {
 		t.Fatalf("projects dir holds %d entries, want only app", len(entries))
+	}
+}
+
+// rawEntry is one entry of a hand-made archive.
+type rawEntry struct {
+	hdr  tar.Header
+	body string
+}
+
+// rawArchive writes a tar.gz of entries into the backups dir. An entry
+// marked owned carries the record a copy through Docker writes.
+func rawArchive(t *testing.T, f fsLocal, skipped []agent.SkippedPath, entries ...rawEntry) string {
+	t.Helper()
+	m, err := json.Marshal(archiveManifest{Version: manifestVersion, Skipped: skipped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries = append(entries, rawEntry{tar.Header{Name: manifestPath, Typeflag: tar.TypeReg, Mode: 0o600}, string(m)})
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		h := e.hdr
+		h.Size = int64(len(e.body))
+		h.Format = tar.FormatPAX
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := f.l.backupsDir()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "raw.tar.gz")
+	if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// liveProject makes project app with a compose file and two database
+// directories a backup would leave out.
+func liveProject(t *testing.T, f fsLocal) string {
+	t.Helper()
+	ctx := context.Background()
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"compose.yaml": "live", "data/pg/PG_VERSION": "17", "data/my/ibdata1": "rows",
+	} {
+		if err := f.WriteFile(ctx, "app", name, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// assertLive checks project app still holds what liveProject wrote, and
+// that nothing a restore made is left beside it.
+func assertLive(t *testing.T, f fsLocal, dir string) {
+	t.Helper()
+	for name, want := range map[string]string{
+		"compose.yaml": "live", "data/pg/PG_VERSION": "17", "data/my/ibdata1": "rows",
+	} {
+		if got, err := f.ReadFile(context.Background(), "app", name); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".windlass-") {
+				t.Errorf("left behind %s", filepath.Join(d, e.Name()))
+			}
+		}
+	}
+}
+
+var dbSkips = []agent.SkippedPath{
+	{Path: "data/pg", Kind: agent.SkipRequested, Reason: "dump"},
+	{Path: "data/my", Kind: agent.SkipRequested, Reason: "dump"},
+}
+
+// A failure after the skipped paths were carried out of the project puts
+// them back: here the owned files cannot be restored without Docker.
+func TestRestoreFailureAfterCarryPutsSkippedPathsBack(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	owned := map[string]string{ownedRecord: "1"}
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"},
+		rawEntry{tar.Header{Name: "secrets", Typeflag: tar.TypeDir, Mode: 0o700, Uid: 999, PAXRecords: owned}, ""},
+	)
+	err := f.RestoreProject(context.Background(), "app", src)
+	if err == nil || !strings.Contains(err.Error(), "Docker") {
+		t.Fatalf("RestoreProject = %v, want the owned-files refusal", err)
+	}
+	assertLive(t, f, dir)
+}
+
+// A carry that fails part way puts back the paths already carried, and the
+// staging dir is removed without taking them along.
+func TestRestoreCarryFailurePutsEarlierPathsBack(t *testing.T) {
+	f, _ := newFS(t)
+	dir := liveProject(t, f)
+	src := rawArchive(t, f, dbSkips,
+		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"})
+	shiftFault = func(rel string) error {
+		if rel == "data/my" {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	t.Cleanup(func() { shiftFault = nil })
+	if err := f.RestoreProject(context.Background(), "app", src); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("RestoreProject = %v, want the injected failure", err)
+	}
+	assertLive(t, f, dir)
+}
+
+// The manifest's paths come from the archive, so a restore refuses, before
+// moving anything, any that would be reached through a link or collide.
+func TestRestoreRefusesBadSkippedPaths(t *testing.T) {
+	owned := map[string]string{ownedRecord: "1"}
+	for _, tt := range []struct {
+		name    string
+		want    string
+		skipped []agent.SkippedPath
+		entries []rawEntry
+		live    func(t *testing.T, dir string)
+	}{
+		{name: "archive link on the way", want: "not a directory", skipped: dbSkips, entries: []rawEntry{
+			{tar.Header{Name: "data", Typeflag: tar.TypeSymlink, Linkname: "../other/data"}, ""},
+		}},
+		{name: "archive holds the path", want: "data/my exists", skipped: dbSkips, entries: []rawEntry{
+			{tar.Header{Name: "data/my/ibdata1", Typeflag: tar.TypeReg, Mode: 0o644}, "old"},
+		}},
+		{name: "owned entry inside the path", want: "archive holds data/pg/base", skipped: dbSkips, entries: []rawEntry{
+			{tar.Header{Name: "data/pg/base", Typeflag: tar.TypeDir, Mode: 0o700, PAXRecords: owned}, ""},
+		}},
+		{name: "owned link on the way", want: "archive has data on the way", skipped: dbSkips, entries: []rawEntry{
+			{tar.Header{Name: "data", Typeflag: tar.TypeSymlink, Linkname: "/tmp", PAXRecords: owned}, ""},
+		}},
+		{name: "nested paths", want: "leaves out both", skipped: []agent.SkippedPath{{Path: "data"}, {Path: "data/pg"}}},
+		{name: "outside the project", want: "invalid project path", skipped: []agent.SkippedPath{{Path: "../other"}}},
+		{name: "project link on the way", want: "project: link on the way", skipped: []agent.SkippedPath{{Path: "link/pg"}}, live: func(t *testing.T, dir string) {
+			if err := os.Symlink("data", filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newFS(t)
+			dir := liveProject(t, f)
+			if tt.live != nil {
+				tt.live(t, dir)
+			}
+			src := rawArchive(t, f, tt.skipped, tt.entries...)
+			if err := f.RestoreProject(context.Background(), "app", src); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("RestoreProject = %v, want an error naming %q", err, tt.want)
+			}
+			assertLive(t, f, dir)
+		})
 	}
 }

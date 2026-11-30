@@ -71,6 +71,9 @@ export default function BackupsTab({ project }: { project: string }) {
         `The project directory is replaced with the copy taken ${timeAgo(b.created_at)}. Running containers are not touched until you deploy.` +
         (b.skipped_paths?.length
           ? ` ${b.skipped_paths.map((s) => s.path).join(", ")} ${b.skipped_paths.length === 1 ? "is" : "are"} not in this backup and stay as they are now.`
+          : "") +
+        (b.db_dump !== "included"
+          ? " This backup has no database dump. If the project keeps a database directory, it is replaced with the copy in the backup while the database runs, so stop the database first."
           : ""),
       confirmLabel: "Restore files",
     });

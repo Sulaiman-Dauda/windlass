@@ -225,6 +225,23 @@ func TestBackupRecordsWhatHappenedToTheDatabaseDump(t *testing.T) {
 // With the dump in the archive, the database's bind mounts inside the
 // project are left out, recorded on the row and kept by a restore. Binds
 // outside the project, or of the whole project, are not touched.
+func TestHoldsDatabaseData(t *testing.T) {
+	for target, want := range map[string]bool{
+		"/var/lib/postgresql/data":             true,
+		"/var/lib/postgresql":                  true,
+		"/var/lib/mysql":                       true,
+		"/var/lib":                             true,
+		"/srv/pg":                              true, // PGDATA below
+		"/etc/mysql/conf.d/my.cnf":             false,
+		"/docker-entrypoint-initdb.d/init.sql": false,
+		"/var/lib/postgresql-backups":          false,
+	} {
+		if got := holdsDatabaseData(target, map[string]string{"PGDATA": "/srv/pg/data"}); got != want {
+			t.Errorf("holdsDatabaseData(%q) = %v, want %v", target, got, want)
+		}
+	}
+}
+
 func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 	pg := agent.Container{ID: "pg", Name: "shop-db-1", ComposeProject: "shop", ComposeService: "db", Image: "postgres:17", State: "running"}
 	for _, tt := range []struct {
@@ -244,11 +261,13 @@ func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 				"db": {Image: "postgres:17", Mounts: []agent.Mount{
 					{Type: "bind", Source: "/srv/projects/shop/data/pg", Target: "/var/lib/postgresql/data"},
 					{Type: "bind", Source: "/srv/projects/shop", Target: "/app"},
+					{Type: "bind", Source: "/srv/projects/shop/init.sql", Target: "/docker-entrypoint-initdb.d/init.sql"},
 					{Type: "bind", Source: "/etc/ssl", Target: "/etc/ssl"},
 					{Type: "volume", Source: "shop_cache", Target: "/cache"},
 				}},
 			}}
 			ag.Files["shop"]["data/pg/PG_VERSION"] = []byte("17\n")
+			ag.Files["shop"]["init.sql"] = []byte("CREATE TABLE t;")
 			rec, err := s.Run(ctx, "shop", "manual", "local")
 			if err != nil {
 				t.Fatal(err)
@@ -263,6 +282,9 @@ func TestBackupLeavesOutDatabaseFilesItDumped(t *testing.T) {
 			}
 			if len(got) != 1 || got[0].Path != tt.want || got[0].Kind != agent.SkipRequested || archived {
 				t.Fatalf("skipped %+v, archived %v; want only %s, requested", got, archived, tt.want)
+			}
+			if _, ok := ag.Archives[rec.Path]["init.sql"]; !ok {
+				t.Fatal("an init file bound into the database was left out; the dump does not cover it")
 			}
 			rows, err := q.ListProjectBackups(ctx, "shop")
 			if err != nil || len(rows) != 1 || rows[0].SkippedPaths != rec.SkippedPaths {

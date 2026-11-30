@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -212,9 +214,36 @@ func (s *Service) execute(ctx context.Context, p db.Project, destination string)
 	return info.Path, info.Size, dump, info.Skipped, nil
 }
 
+// databaseDataDirs are where the database images Windlass dumps keep their
+// data. PGDATA, when the service sets it, is added.
+var databaseDataDirs = []string{
+	"/var/lib/postgresql", // the official image; /data below it before Postgres 18
+	"/var/lib/mysql",      // MySQL, MariaDB, Percona
+	"/home/postgres/pgdata",
+	"/bitnami/postgresql", "/bitnami/mysql", "/bitnami/mariadb",
+}
+
+// holdsDatabaseData reports whether a mount at target holds the database's
+// data directory, or lies inside it.
+func holdsDatabaseData(target string, env map[string]string) bool {
+	dirs := databaseDataDirs
+	if pgdata := env["PGDATA"]; pgdata != "" {
+		dirs = append(slices.Clone(dirs), path.Clean(pgdata))
+	}
+	target = path.Clean(target)
+	for _, d := range dirs {
+		if target == d || strings.HasPrefix(target, d+"/") || strings.HasPrefix(d, target+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // databaseBinds returns the bind mounts of the database service inside the
-// project directory, as project-relative paths with the reason to skip
-// them. A bind of the whole project directory is never skipped.
+// project directory that hold its data, as project-relative paths with the
+// reason to skip them. Config and init files bound into the container are
+// not data the dump covers, so they stay in the archive, and a bind of the
+// whole project directory is never skipped.
 func (s *Service) databaseBinds(ctx context.Context, project, service string) map[string]string {
 	if service == "" {
 		return nil
@@ -230,14 +259,14 @@ func (s *Service) databaseBinds(ctx context.Context, project, service string) ma
 	}
 	skip := map[string]string{}
 	for _, m := range svc.Mounts {
-		if m.Type != "bind" || m.Source == "" {
+		if m.Type != "bind" || m.Source == "" || !holdsDatabaseData(m.Target, svc.Environment) {
 			continue
 		}
 		rel, err := filepath.Rel(cfg.WorkingDir, m.Source)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
-		skip[filepath.ToSlash(rel)] = fmt.Sprintf("files of database service %s; the dump in this backup covers them", service)
+		skip[filepath.ToSlash(rel)] = fmt.Sprintf("data of database service %s; the dump in this backup covers it", service)
 	}
 	return skip
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -289,7 +290,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 	})
 	if walkErr == nil && len(unreadable) > 0 {
 		var owned []agent.SkippedPath
-		info.Owned, owned, walkErr = f.archiveOwned(ctx, tw, dir, unreadable)
+		info.Owned, owned, walkErr = f.archiveOwned(ctx, tw, dir, unreadable, skip)
 		info.Skipped = append(info.Skipped, owned...)
 	}
 	if walkErr == nil {
@@ -341,7 +342,11 @@ func skipEntry(fi os.FileInfo) error {
 // Docker file helper, keeping their owners and modes. When the helper cannot
 // run, each path is returned as skipped, with why, rather than failing the
 // whole backup.
-func (f fsLocal) archiveOwned(ctx context.Context, tw *tar.Writer, dir string, rels []string) ([]string, []agent.SkippedPath, error) {
+//
+// A path to skip inside one of them, such as a database's data under a
+// directory its container owns, is left out of the copy and returned as
+// skipped.
+func (f fsLocal) archiveOwned(ctx context.Context, tw *tar.Writer, dir string, rels []string, skip map[string]string) ([]string, []agent.SkippedPath, error) {
 	h, err := f.l.newFileHelper(ctx, dir, true, nil)
 	if err != nil {
 		if !errors.Is(err, errNoHelper) {
@@ -355,39 +360,67 @@ func (f fsLocal) archiveOwned(ctx context.Context, tw *tar.Writer, dir string, r
 		return nil, skipped, nil
 	}
 	defer h.close()
+	var skipped []agent.SkippedPath
+	leaveOut := func(name string) bool {
+		for p, reason := range skip {
+			if !atOrUnder(name, p) {
+				continue
+			}
+			if !slices.ContainsFunc(skipped, func(s agent.SkippedPath) bool { return s.Path == p }) {
+				skipped = append(skipped, agent.SkippedPath{Path: p, Kind: agent.SkipRequested, Reason: reason})
+			}
+			return true
+		}
+		return false
+	}
 	for _, rel := range rels {
-		if err := copyOwned(ctx, h, tw, rel); err != nil {
+		ls, err := copyOwned(ctx, h, tw, rel, leaveOut)
+		if err != nil {
 			return nil, nil, err
 		}
+		skipped = append(skipped, ls...)
 	}
-	return rels, nil, nil
+	slices.SortFunc(skipped, func(a, b agent.SkippedPath) int { return strings.Compare(a.Path, b.Path) })
+	return rels, skipped, nil
 }
 
 // copyOwned appends the tree at rel, read through h, to tw under rel.
-func copyOwned(ctx context.Context, h *fileHelper, tw *tar.Writer, rel string) error {
+//
+// Entries leaveOut names are not written. A hard link to one of them would
+// have nothing to link to on restore, so it is left out too, and returned.
+func copyOwned(ctx context.Context, h *fileHelper, tw *tar.Writer, rel string, leaveOut func(string) bool) ([]agent.SkippedPath, error) {
 	rc, err := h.copyOut(ctx, rel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rc.Close()
+	var links []agent.SkippedPath
 	parent := path.Dir(rel)
 	tr := tar.NewReader(ctxReader{ctx, rc})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return links, nil
 		}
 		if err != nil {
-			return fmt.Errorf("copy %s through Docker: %w", rel, err)
+			return nil, fmt.Errorf("copy %s through Docker: %w", rel, err)
 		}
 		name := path.Join(parent, path.Clean(hdr.Name))
 		if name != rel && !strings.HasPrefix(name, rel+"/") {
-			return fmt.Errorf("copy %s through Docker: unexpected entry %q", rel, hdr.Name)
+			return nil, fmt.Errorf("copy %s through Docker: unexpected entry %q", rel, hdr.Name)
+		}
+		if leaveOut(name) {
+			continue
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir, tar.TypeReg, tar.TypeSymlink:
 		case tar.TypeLink:
 			hdr.Linkname = path.Join(parent, path.Clean(hdr.Linkname))
+			if leaveOut(hdr.Linkname) {
+				links = append(links, agent.SkippedPath{Path: name, Kind: agent.SkipRequested,
+					Reason: "a hard link to " + hdr.Linkname + ", which this backup leaves out"})
+				continue
+			}
 		default:
 			continue
 		}
@@ -402,11 +435,11 @@ func copyOwned(ctx context.Context, h *fileHelper, tw *tar.Writer, rel string) e
 			out.Size = 0
 		}
 		if err := tw.WriteHeader(out); err != nil {
-			return err
+			return nil, err
 		}
 		if out.Size > 0 {
 			if _, err := io.CopyN(tw, tr, out.Size); err != nil {
-				return fmt.Errorf("copy %s through Docker: %w", name, err)
+				return nil, fmt.Errorf("copy %s through Docker: %w", name, err)
 			}
 		}
 	}
@@ -511,43 +544,90 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 	if err != nil {
 		return err
 	}
-	if hasOwned {
-		if err := f.restoreOwned(ctx, parent, staging, owned.Name()); err != nil {
-			return err
-		}
-	}
 	m, err := readManifest(staging)
 	if err != nil {
 		return err
 	}
-	carried, err := f.carrySkipped(ctx, parent, dir, staging, m.Skipped)
+	var ownedKinds map[string]byte
+	if hasOwned {
+		if ownedKinds, err = tarKinds(owned.Name()); err != nil {
+			return err
+		}
+	}
+	// Every check runs before the first move, so a refusal changes nothing.
+	keep, err := planCarry(dir, staging, m.Skipped, ownedKinds)
 	if err != nil {
 		return err
 	}
-	if err := f.swapDir(ctx, staging, dir); err != nil {
-		if uerr := f.uncarry(ctx, parent, dir, staging, carried); uerr != nil {
+
+	// From here a failure puts back what was carried out of the project.
+	var carried []string
+	fail := func(err error) error {
+		if uerr := f.uncarry(ctx, dir, staging, carried); uerr != nil {
 			keepStaging = true
-			return fmt.Errorf("%w; files kept from the project are now in %s: %w", err, staging, uerr)
+			return fmt.Errorf("%w; files kept from the project are still in %s: %w", err, staging, uerr)
 		}
 		return err
+	}
+	for _, rel := range keep {
+		if err := f.shift(ctx, dir, staging, rel); err != nil {
+			return fail(fmt.Errorf("keep %s from the project: %w", rel, err))
+		}
+		carried = append(carried, rel)
+	}
+	if hasOwned {
+		if err := f.restoreOwned(ctx, staging, owned.Name()); err != nil {
+			return fail(err)
+		}
+	}
+	if err := f.swapDir(ctx, staging, dir); err != nil {
+		return fail(err)
 	}
 	return nil
 }
 
 // restoreOwned copies the owned entries spooled at src into staging through
-// the Docker file helper, which gives them back their owners and modes.
-func (f fsLocal) restoreOwned(ctx context.Context, parent, staging, src string) error {
+// the Docker file helper, which gives them back their owners and modes. The
+// helper mounts staging alone, which no container can reach.
+func (f fsLocal) restoreOwned(ctx context.Context, staging, src string) error {
 	in, err := os.Open(src) // #nosec G304 -- src is a temp file this restore created in the backups dir
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	h, err := f.l.newFileHelper(ctx, parent, false, nil)
+	h, err := f.l.newFileHelper(ctx, staging, false, nil)
 	if err != nil {
 		return fmt.Errorf("stopped before changing anything: the backup holds files a container owns, which only Docker can put back: %w", err)
 	}
 	defer h.close()
-	return h.copyIn(ctx, filepath.Base(staging), in)
+	return h.copyIn(ctx, ".", in)
+}
+
+// tarKinds maps the cleaned entry names of the tar at src, and its hard
+// link targets, to their tar type.
+func tarKinds(src string) (map[string]byte, error) {
+	in, err := os.Open(src) // #nosec G304 -- src is a temp file this restore created in the backups dir
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	kinds := map[string]byte{}
+	tr := tar.NewReader(in)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return kinds, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		kinds[path.Clean(hdr.Name)] = hdr.Typeflag
+		if hdr.Typeflag == tar.TypeLink {
+			if _, seen := kinds[path.Clean(hdr.Linkname)]; !seen {
+				kinds[path.Clean(hdr.Linkname)] = tar.TypeReg
+			}
+		}
+	}
 }
 
 // readManifest reads the manifest a restore unpacked into staging. An
@@ -567,65 +647,178 @@ func readManifest(staging string) (archiveManifest, error) {
 	return m, nil
 }
 
-// carrySkipped moves each path the backup left out from the live project
-// into staging, so a restore keeps the database files its dump stands for
-// instead of deleting them. It returns the paths it moved.
-func (f fsLocal) carrySkipped(ctx context.Context, parent, dir, staging string, skipped []agent.SkippedPath) ([]string, error) {
-	var carried []string
+// atOrUnder reports whether the slash path p is base or inside it.
+func atOrUnder(p, base string) bool {
+	return p == base || strings.HasPrefix(p, base+"/")
+}
+
+// planCarry checks the paths a backup left out against the archive and the
+// live project, and returns those to keep from the project, which a restore
+// carries into staging. The archive's manifest names them, so none may be
+// in the archive, nested in another, or reached through a link of the
+// archive or of the project: each would put back or move the wrong files.
+func planCarry(dir, staging string, skipped []agent.SkippedPath, owned map[string]byte) ([]string, error) {
+	live, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer live.Close()
+	stage, err := os.OpenRoot(staging)
+	if err != nil {
+		return nil, err
+	}
+	defer stage.Close()
+
+	var rels, keep []string
 	for _, s := range skipped {
 		rel, err := cleanRel(s.Path)
 		if err != nil {
-			return carried, err
+			return nil, err
 		}
-		from := filepath.Join(dir, filepath.FromSlash(rel))
-		if _, err := os.Lstat(from); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return carried, err
+		for _, other := range rels {
+			if atOrUnder(rel, other) || atOrUnder(other, rel) {
+				return nil, fmt.Errorf("archive manifest leaves out both %s and %s", other, rel)
+			}
 		}
-		to := filepath.Join(staging, filepath.FromSlash(rel))
-		if _, err := os.Lstat(to); err == nil {
-			return carried, fmt.Errorf("archive holds %s, which its manifest says it left out", rel)
+		rels = append(rels, rel)
+		// Docker replaces a directory with an entry of another kind, so an
+		// owned entry on the way to rel must be a directory, or it would
+		// delete what the restore keeps.
+		for name, kind := range owned {
+			if atOrUnder(name, rel) {
+				return nil, fmt.Errorf("archive holds %s, which its manifest says it left out", name)
+			}
+			if atOrUnder(rel, name) && kind != tar.TypeDir {
+				return nil, fmt.Errorf("archive has %s on the way to %s, which is not a directory", name, rel)
+			}
 		}
-		if err := os.MkdirAll(filepath.Dir(to), 0o750); err != nil {
-			return carried, err
+		if err := noLinkOnPath(stage, rel, true); err != nil {
+			return nil, fmt.Errorf("archive: %w", err)
 		}
-		if err := f.move(ctx, parent, from, to); err != nil {
-			return carried, fmt.Errorf("keep %s from the project: %w", rel, err)
+		if err := noLinkOnPath(live, rel, false); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("project: %w", err)
 		}
-		carried = append(carried, rel)
+		keep = append(keep, rel)
 	}
-	return carried, nil
+	return keep, nil
 }
 
-// uncarry moves carried paths back into the project after a failed swap.
-func (f fsLocal) uncarry(ctx context.Context, parent, dir, staging string, carried []string) error {
+// noLinkOnPath checks each directory on the way to rel under root is a real
+// directory. With absent, rel itself must not exist; otherwise it must, and
+// fs.ErrNotExist says it does not. A directory this user cannot read ends
+// the check: the Docker file helper resolves what is below it inside root.
+func noLinkOnPath(root *os.Root, rel string, absent bool) error {
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		sub := strings.Join(parts[:i+1], "/")
+		fi, err := root.Lstat(sub)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if absent {
+				return nil
+			}
+			return err
+		case errors.Is(err, fs.ErrPermission):
+			return nil
+		case err != nil:
+			return err
+		}
+		if i == len(parts)-1 {
+			if absent {
+				return fmt.Errorf("%s exists, which the manifest says was left out", rel)
+			}
+			return nil
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%s on the way to %s is not a directory", sub, rel)
+		}
+	}
+	return nil
+}
+
+// uncarry moves carried paths back into the project after a failed restore.
+func (f fsLocal) uncarry(ctx context.Context, dir, staging string, carried []string) error {
 	var errs []error
 	for _, rel := range carried {
-		from := filepath.Join(staging, filepath.FromSlash(rel))
-		to := filepath.Join(dir, filepath.FromSlash(rel))
-		errs = append(errs, f.move(context.WithoutCancel(ctx), parent, from, to))
+		if err := f.shift(context.WithoutCancel(ctx), staging, dir, rel); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rel, err))
+		}
 	}
 	return errors.Join(errs...)
 }
 
-// move renames from to to, both under parent, through the Docker file
-// helper when this user may not: a directory another user owns cannot
-// change parent without write access to it.
-func (f fsLocal) move(ctx context.Context, parent, from, to string) error {
-	err := os.Rename(from, to)
-	if err == nil || !os.IsPermission(err) {
+// shiftFault, set only by tests, fails a shift of the rel it names.
+var shiftFault func(rel string) error
+
+// shift moves rel from the directory from to the same place in to. Neither
+// move reaches past its own directory: rel goes into a fresh holding dir
+// inside from, the holding dir, which this user owns, is renamed into to,
+// and rel is moved out of it there. So a link on rel's way, planted by a
+// container or an archive, cannot carry anything into another project.
+func (f fsLocal) shift(ctx context.Context, from, to, rel string) error {
+	if shiftFault != nil {
+		if err := shiftFault(rel); err != nil {
+			return err
+		}
+	}
+	hold, err := os.MkdirTemp(from, ".windlass-carry-*")
+	if err != nil {
 		return err
 	}
-	src, rerr := filepath.Rel(parent, from)
-	if rerr != nil {
+	name := filepath.Base(hold)
+	held := name + "/x"
+	if err := f.moveWithin(ctx, from, rel, held); err != nil {
+		_ = os.Remove(hold)
 		return err
 	}
-	dst, rerr := filepath.Rel(parent, to)
-	if rerr != nil {
+	back := func(err error) error {
+		if uerr := f.moveWithin(context.WithoutCancel(ctx), from, held, rel); uerr != nil {
+			return fmt.Errorf("%w; %s is now at %s/x: %w", err, rel, hold, uerr)
+		}
+		_ = os.Remove(hold)
 		return err
 	}
-	if herr := f.l.helperMove(ctx, parent, filepath.ToSlash(src), filepath.ToSlash(dst)); herr != nil {
+	if err := os.Rename(hold, filepath.Join(to, name)); err != nil {
+		return back(err)
+	}
+	root, err := os.OpenRoot(to)
+	if err == nil {
+		err = root.MkdirAll(path.Dir(rel), 0o750)
+		if err == nil {
+			err = f.moveWithin(ctx, to, held, rel)
+		}
+		if err == nil {
+			_ = root.Remove(name)
+		}
+		_ = root.Close()
+	}
+	if err != nil {
+		if rerr := os.Rename(filepath.Join(to, name), hold); rerr != nil {
+			return fmt.Errorf("%w; %s is now at %s/x: %w", err, rel, filepath.Join(to, name), rerr)
+		}
+		return back(err)
+	}
+	return nil
+}
+
+// moveWithin renames from to to, slash paths under dir, without leaving dir.
+// It goes through the Docker file helper, mounted on dir alone, when this
+// user may not: a directory another user owns cannot change parent without
+// write access to it.
+func (f fsLocal) moveWithin(ctx context.Context, dir, from, to string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	err = root.Rename(from, to)
+	_ = root.Close()
+	if err == nil || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	if herr := f.l.helperMove(ctx, dir, from, to); herr != nil {
 		return fmt.Errorf("%w; through Docker: %w", err, herr)
 	}
 	return nil
@@ -781,8 +974,8 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool
 }
 
 // copyOwnedEntry writes one owned entry to ow as it was archived. Only the
-// kinds copyOwned writes are accepted, and a hard link must point at an
-// earlier owned entry, which Docker then resolves inside the restore.
+// kinds copyOwned writes are accepted, and a hard link must stay inside the
+// archive; Docker resolves it inside the helper's mount of staging.
 func copyOwnedEntry(ow *tar.Writer, hdr *tar.Header, r io.Reader) error {
 	switch hdr.Typeflag {
 	case tar.TypeDir, tar.TypeReg, tar.TypeSymlink, tar.TypeLink:
@@ -942,9 +1135,13 @@ func (f fsLocal) checkRemovable(ctx context.Context, dir string) error {
 	if len(stuck) == 0 {
 		return nil
 	}
-	if err := f.l.helperUsable(ctx); err != nil {
+	// The old project is deleted through a helper on its parent, so that is
+	// the helper tried here, the same-directory check included.
+	h, err := f.l.newFileHelper(ctx, filepath.Dir(dir), true, nil)
+	if err != nil {
 		return fmt.Errorf("stopped before changing anything: Windlass cannot delete %s in the project, which a container may own, and %w", strings.Join(stuck, ", "), err)
 	}
+	h.close()
 	return nil
 }
 

@@ -193,6 +193,71 @@ func TestRestoreKeepsOwnedSkippedPathRealDocker(t *testing.T) {
 	}
 }
 
+// A database directory skipped inside a directory its container owns is
+// left out of the copy through Docker, not archived as a live copy, and a
+// restore keeps it while giving the parent back its owner.
+func TestSkipInsideOwnedDirRealDocker(t *testing.T) {
+	f, ctx := helperFS(t)
+	dir, err := f.EnsureProject(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownAs(t, f, ctx, "app", "data/pg")
+	data := helperMount + "/app/data"
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"echo conf > "+data+"/extra.conf && chown 999:999 "+data+" "+data+"/extra.conf && chmod 700 "+data); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.ArchiveProject(ctx, "app", agent.ArchiveReq{Skip: map[string]string{"data/pg": "dump"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Owned) != 1 || info.Owned[0] != "data" || len(info.Skipped) != 1 || info.Skipped[0].Path != "data/pg" {
+		t.Fatalf("Owned = %v, Skipped = %+v", info.Owned, info.Skipped)
+	}
+	hdrs, _ := readArchive(t, info.Path)
+	for name := range hdrs {
+		if atOrUnder(name, "data/pg") {
+			t.Errorf("archive holds skipped %s", name)
+		}
+	}
+	if hdrs["data/extra.conf"] == nil {
+		t.Error("archive lacks data/extra.conf")
+	}
+
+	if err := f.l.helperRun(ctx, f.l.cfg.ProjectsDir, "sh", "-c",
+		"echo live > "+data+"/pg/PG_VERSION && rm "+data+"/extra.conf"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	if uid := ownerOf(t, filepath.Join(dir, "data")); uid != 999 {
+		t.Errorf("data owner = %d, want 999", uid)
+	}
+	h, err := f.l.newFileHelper(ctx, dir, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	for rel, want := range map[string]string{"data/pg/PG_VERSION": "live\n", "data/extra.conf": "conf\n"} {
+		rc, err := h.copyOut(ctx, rel)
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		var body string
+		if err := tarEntries(rc, func(_ string, _ int, b string) { body = b }); err != nil {
+			t.Fatal(err)
+		}
+		if body != want {
+			t.Errorf("%s = %q, want %q", rel, body, want)
+		}
+	}
+	if entries, _ := os.ReadDir(f.l.cfg.ProjectsDir); len(entries) != 1 {
+		t.Errorf("projects dir holds %d entries after restore, want only app", len(entries))
+	}
+}
+
 // tarEntries calls fn for each entry of the tar rc, then closes it.
 func tarEntries(rc io.ReadCloser, fn func(name string, uid int, body string)) error {
 	defer rc.Close()

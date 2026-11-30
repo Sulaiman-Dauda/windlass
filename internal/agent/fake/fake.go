@@ -5,6 +5,7 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -98,9 +99,6 @@ type Fake struct {
 
 	// Archives maps archive paths to project-file snapshots.
 	Archives map[string]map[string][]byte
-	// ArchiveSkips maps archive paths to the paths each left out, which a
-	// restore keeps from the project as it is.
-	ArchiveSkips map[string][]string
 	// Spools maps SpoolFile paths to their contents until RemoveArchive.
 	Spools map[string][]byte
 
@@ -153,7 +151,6 @@ func New() *Fake {
 		ProxyAvailable: true,
 		GitCommit:      "0000000000000000000000000000000000000000",
 		Archives:       map[string]map[string][]byte{},
-		ArchiveSkips:   map[string][]string{},
 		Spools:         map[string][]byte{},
 		HTTPResponses:  map[string]agent.HTTPCheckResult{},
 		OffBranch:      map[string]bool{},
@@ -725,14 +722,31 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 	}
 	path := fmt.Sprintf("/fake/backups/%s-%d.tar.gz", project, len(s.f.Archives))
 	s.f.Archives[path] = snapshot
-	for _, sk := range skipped {
-		s.f.ArchiveSkips[path] = append(s.f.ArchiveSkips[path], sk.Path)
+	if len(skipped) > 0 {
+		// As the real archive does, the snapshot carries what it left out.
+		manifest, err := json.Marshal(skipped)
+		if err != nil {
+			return agent.ArchiveInfo{}, err
+		}
+		snapshot[ManifestPath] = manifest
 	}
 	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped}, nil
 }
 
 // skippedBy returns the entry of skip that name is at or under, and its
 // reason.
+// ManifestPath is where a fake archive snapshot keeps the paths it left
+// out, as JSON.
+const ManifestPath = ".windlass/backup/manifest.json"
+
+func skipMap(skipped []agent.SkippedPath) map[string]string {
+	m := make(map[string]string, len(skipped))
+	for _, s := range skipped {
+		m[s.Path] = s.Reason
+	}
+	return m
+}
+
 func skippedBy(skip map[string]string, name string) (string, string) {
 	for p, reason := range skip {
 		if name == p || strings.HasPrefix(name, p+"/") {
@@ -767,15 +781,25 @@ func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string)
 	if !ok {
 		return fs.ErrNotExist
 	}
+	var skipped []agent.SkippedPath
+	if raw, ok := snapshot[ManifestPath]; ok {
+		if err := json.Unmarshal(raw, &skipped); err != nil {
+			return err
+		}
+	}
 	restored := map[string][]byte{}
 	for name, data := range snapshot {
+		if name == ManifestPath {
+			continue
+		}
+		if under, _ := skippedBy(skipMap(skipped), name); under != "" {
+			return fmt.Errorf("archive holds %s, which its manifest says it left out", name)
+		}
 		restored[name] = append([]byte(nil), data...)
 	}
 	for name, data := range s.f.Files[project] {
-		for _, kept := range s.f.ArchiveSkips[archivePath] {
-			if name == kept || strings.HasPrefix(name, kept+"/") {
-				restored[name] = data
-			}
+		if under, _ := skippedBy(skipMap(skipped), name); under != "" {
+			restored[name] = data
 		}
 	}
 	s.f.Files[project] = restored
