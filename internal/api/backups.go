@@ -30,7 +30,10 @@ type backupDTO struct {
 	// SkippedPaths are the project paths the archive left out, each with
 	// why. A restore keeps them as they are.
 	SkippedPaths []agent.SkippedPath `json:"skipped_paths,omitempty"`
-	CreatedAt    string              `json:"created_at"`
+	// Volumes are the project's named volumes and what the backup did with
+	// each; absent for a backup taken before Windlass copied volumes.
+	Volumes   []agent.VolumeResult `json:"volumes,omitempty"`
+	CreatedAt string               `json:"created_at"`
 }
 
 func toBackupDTO(b db.Backup) backupDTO {
@@ -39,6 +42,7 @@ func toBackupDTO(b db.Backup) backupDTO {
 		Status: b.Status, Error: b.Error.String,
 		DBDump: b.DbDump.String, DBDumpError: b.DbDumpError.String,
 		SkippedPaths: backups.DecodeSkipped(b.SkippedPaths),
+		Volumes:      backups.DecodeVolumes(b.Volumes),
 		CreatedAt:    b.CreatedAt,
 	}
 }
@@ -114,9 +118,23 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = a.Backups.Restore(r.Context(), name, id)
+	var req struct {
+		// Volumes are the keys of the backup's volumes to put back too.
+		Volumes []string `json:"volumes"`
+	}
+	// An empty body restores the project's files alone, as before volumes.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+
+	err = a.Backups.Restore(r.Context(), name, id, req.Volumes)
 	if errors.Is(err, backups.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "backup not found")
+		return
+	}
+	if errors.Is(err, backups.ErrBadRestore) {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	if errors.Is(err, backups.ErrBackupInProgress) {
@@ -129,7 +147,7 @@ func (a *API) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := auth.UserFrom(r.Context())
 	a.Audit.Write(r.Context(), user.ID, "backup.restore", "project", name, remoteIP(r),
-		map[string]int64{"backup": id})
+		map[string]any{"backup": id, "volumes": req.Volumes})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -148,6 +166,7 @@ func (a *API) handleGetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		"destination":     sched.Destination,
 		"retention_count": sched.RetentionCount,
 		"enabled":         sched.Enabled != 0,
+		"skip_volumes":    skipVolumesOut(sched.SkipVolumes),
 	})
 }
 
@@ -157,13 +176,25 @@ func (a *API) handleSetBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		Destination    string `json:"destination"`
 		RetentionCount int64  `json:"retention_count"`
 		Enabled        bool   `json:"enabled"`
+		// SkipVolumes are the volume keys every backup leaves out; absent
+		// leaves the list as it is.
+		SkipVolumes *[]string `json:"skip_volumes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
+	if req.SkipVolumes != nil {
+		if err := backups.CheckSkipVolumes(*req.SkipVolumes); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
 	name := chi.URLParam(r, "name")
 	err := a.Backups.SetSchedule(r.Context(), name, req.Interval, req.Destination, req.RetentionCount, req.Enabled)
+	if err == nil && req.SkipVolumes != nil {
+		err = a.Backups.SetSkipVolumes(r.Context(), name, *req.SkipVolumes)
+	}
 	if errors.Is(err, projects.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "project not found")
 		return
@@ -205,4 +236,12 @@ func (a *API) handleSetS3Config(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFrom(r.Context())
 	a.Audit.Write(r.Context(), user.ID, "backup.s3_configure", "", "", remoteIP(r), nil)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// skipVolumesOut is the schedule's skip_volumes as a JSON array, never null.
+func skipVolumesOut(raw string) []string {
+	if keys := backups.DecodeSkipVolumes(raw); keys != nil {
+		return keys
+	}
+	return []string{}
 }

@@ -129,8 +129,9 @@ func (c ctxReader) Read(p []byte) (int, error) {
 const manifestPath = agent.BackupStagingDir + "/manifest.json"
 
 // manifestVersion 2 marks archives that hold symlink targets, owned paths
-// and a manifest. Archives without one are version 1.
-const manifestVersion = 2
+// and a manifest, and 3 those that may also hold named volumes. Archives
+// without a manifest are version 1.
+const manifestVersion = 3
 
 // ownedRecord is the PAX record on every entry copied through Docker, so a
 // restore knows to give it back with its owner.
@@ -140,6 +141,7 @@ type archiveManifest struct {
 	Version int                 `json:"version"`
 	Owned   []string            `json:"owned,omitempty"`
 	Skipped []agent.SkippedPath `json:"skipped,omitempty"`
+	Volumes []archivedVolume    `json:"volumes,omitempty"`
 }
 
 // cleanRel validates a project-relative slash path.
@@ -217,7 +219,7 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 			if fi == nil || !fi.IsDir() || !errors.Is(err, fs.ErrPermission) || rel == "." {
 				return err
 			}
-			if slash == agent.BackupStagingDir || fi.Name() == ".git" {
+			if slash == agent.BackupStagingDir || slash == agent.VolumesArchiveDir || fi.Name() == ".git" {
 				return filepath.SkipDir
 			}
 			if reason, ok := skip[slash]; ok {
@@ -242,6 +244,11 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 		// so an archive cannot carry an old dump its record says it lacks.
 		if fi.IsDir() && slash == agent.BackupStagingDir {
 			return filepath.SkipDir
+		}
+		// .windlass/volumes is where the archive keeps named volumes. A
+		// project file there would read back as a volume's.
+		if slash == agent.VolumesArchiveDir || strings.HasPrefix(slash, agent.VolumesArchiveDir+"/") {
+			return skipEntry(fi)
 		}
 		// Skip git internals: backups capture the deployable state, and a
 		// git project re-syncs its history from the remote.
@@ -301,9 +308,13 @@ func (f fsLocal) ArchiveProject(ctx context.Context, project string, req agent.A
 			}
 		}
 	}
+	var volumes []archivedVolume
+	if walkErr == nil && len(req.Volumes) > 0 {
+		volumes, info.Volumes, walkErr = f.archiveVolumes(ctx, tw, req.Volumes)
+	}
 	if walkErr == nil {
 		walkErr = writeManifest(tw, archiveManifest{
-			Version: manifestVersion, Owned: info.Owned, Skipped: info.Skipped,
+			Version: manifestVersion, Owned: info.Owned, Skipped: info.Skipped, Volumes: volumes,
 		})
 	}
 
@@ -401,6 +412,9 @@ func copyOwned(ctx context.Context, h *fileHelper, tw *tar.Writer, rel string, l
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			if err := drainClean(rc); err != nil {
+				return nil, fmt.Errorf("copy %s through Docker: %w", rel, err)
+			}
 			return links, nil
 		}
 		if err != nil {
@@ -504,7 +518,7 @@ func (f fsLocal) addExtra(tw *tar.Writer, name, src string) error {
 	return err
 }
 
-func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string) error {
+func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error {
 	dir, err := f.projectDir(project)
 	if err != nil {
 		return err
@@ -541,15 +555,35 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 		return err
 	}
 	defer os.Remove(owned.Name())
-	hasOwned, err := extractArchive(ctx, clean, staging, owned)
-	if cerr := owned.Close(); err == nil {
-		err = cerr
+	// The volumes asked for are spooled as one tar; the rest are read past.
+	vols, err := os.CreateTemp(backups, ".windlass-volumes-*")
+	if err != nil {
+		_ = owned.Close()
+		return err
+	}
+	defer os.Remove(vols.Name())
+	want := map[string]bool{}
+	for _, key := range volumes {
+		want[key] = true
+	}
+	hasOwned, err := extractArchive(ctx, clean, staging, owned, volumeSpool{vols, want})
+	for _, c := range []*os.File{owned, vols} {
+		if cerr := c.Close(); err == nil {
+			err = cerr
+		}
 	}
 	if err != nil {
 		return err
 	}
 	m, err := readManifest(staging)
 	if err != nil {
+		return err
+	}
+	putBack, err := planVolumes(m, volumes)
+	if err != nil {
+		return err
+	}
+	if err := f.l.checkVolumesFree(ctx, putBack); err != nil {
 		return err
 	}
 	var ownedKinds map[string]byte
@@ -590,15 +624,34 @@ func (f fsLocal) RestoreProject(ctx context.Context, project, archivePath string
 			return fail(err)
 		}
 	}
-	if err := f.swapDir(ctx, staging, dir); err != nil {
-		if errors.Is(err, agent.ErrRestoreLeftover) {
-			// staging is the project now, carried paths included; only
-			// the old files are left to delete.
-			return err
-		}
+	// Volumes go last before the swap: undoing them is a move inside each
+	// volume, and the swap is one rename.
+	put, err := f.l.putVolumes(ctx, vols.Name(), putBack)
+	if err != nil {
 		return fail(err)
 	}
+	if err := f.swapDir(ctx, staging, dir); err != nil {
+		if !errors.Is(err, agent.ErrRestoreLeftover) {
+			return fail(f.l.undoVolumes(ctx, put, err))
+		}
+		// staging is the project now, carried paths included; only the
+		// old files are left to delete.
+		if derr := f.l.dropVolumeHolds(ctx, put); derr != nil {
+			return fmt.Errorf("%w; volumes: %w", err, derr)
+		}
+		return err
+	}
+	if err := f.l.dropVolumeHolds(ctx, put); err != nil {
+		return fmt.Errorf("%w: volumes: %w", agent.ErrRestoreLeftover, err)
+	}
 	return nil
+}
+
+// volumeSpool is where extractArchive writes the entries of the volumes a
+// restore puts back.
+type volumeSpool struct {
+	w    io.Writer
+	want map[string]bool
 }
 
 // dropNested deletes each path of skip that lies inside another. The outer
@@ -903,7 +956,9 @@ func (f fsLocal) removeTree(ctx context.Context, parent, p string) error {
 // can be written through a link, wherever it points. Entries the archive
 // copied through Docker are written as a tar to owned instead, for the
 // caller to put back with their owners; it reports whether there were any.
-func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool, error) {
+// Entries of the volumes vols wants are written as a tar to vols.w, and
+// those of other volumes are read past; none lands in dst.
+func extractArchive(ctx context.Context, src, dst string, owned io.Writer, vols volumeSpool) (bool, error) {
 	in, err := os.Open(src) // #nosec G304 -- the caller checks src is in the backups dir
 	if err != nil {
 		return false, err
@@ -921,6 +976,7 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool
 	defer root.Close()
 
 	ow := tar.NewWriter(owned)
+	vw := tar.NewWriter(vols.w)
 	hasOwned := false
 	tr := tar.NewReader(ctxReader{ctx, gz})
 	var links []*tar.Header
@@ -941,6 +997,24 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool
 		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return false, fmt.Errorf("archive contains invalid path %q", hdr.Name)
+		}
+		slash := filepath.ToSlash(rel)
+		if key, ok := hdr.PAXRecords[volumeRecord]; ok {
+			if !volumeKeyPattern.MatchString(key) || !atOrUnder(slash, volumePrefix(key)) {
+				return false, fmt.Errorf("archive has volume entry %q outside volume %q", hdr.Name, key)
+			}
+			if vols.want[key] {
+				if err := copyVolumeEntry(vw, hdr, tr); err != nil {
+					return false, err
+				}
+			}
+			continue
+		}
+		// Only volume entries may sit under .windlass/volumes; an archive
+		// from before v0.64 has none there, and a project file there is
+		// never put back.
+		if atOrUnder(slash, agent.VolumesArchiveDir) {
+			continue
 		}
 		if hdr.PAXRecords[ownedRecord] != "" {
 			if err := copyOwnedEntry(ow, hdr, tr); err != nil {
@@ -978,6 +1052,9 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool
 		}
 	}
 	if err := ow.Close(); err != nil {
+		return false, err
+	}
+	if err := vw.Close(); err != nil {
 		return false, err
 	}
 	// A link under another link of the archive would be made through it,
@@ -1025,6 +1102,29 @@ func extractArchive(ctx context.Context, src, dst string, owned io.Writer) (bool
 		}
 	}
 	return hasOwned, nil
+}
+
+// copyVolumeEntry writes one volume entry to vw as it was archived. Only
+// the kinds copyVolumeEntries writes are accepted; volumeEntries checks
+// names and hard links when it reads them back.
+func copyVolumeEntry(vw *tar.Writer, hdr *tar.Header, r io.Reader) error {
+	switch hdr.Typeflag {
+	case tar.TypeDir, tar.TypeReg, tar.TypeSymlink, tar.TypeLink:
+	default:
+		return fmt.Errorf("archive has volume entry %q of type %q", hdr.Name, hdr.Typeflag)
+	}
+	if hdr.Typeflag != tar.TypeReg && hdr.Size != 0 {
+		return fmt.Errorf("archive has volume entry %q with data", hdr.Name)
+	}
+	if err := vw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	if hdr.Size > 0 {
+		if _, err := io.CopyN(vw, r, hdr.Size); err != nil {
+			return fmt.Errorf("read %s: %w", hdr.Name, err)
+		}
+	}
+	return nil
 }
 
 // copyOwnedEntry writes one owned entry to ow as it was archived. Only the

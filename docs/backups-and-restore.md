@@ -6,9 +6,9 @@ fetches its history again on the next deploy. When the project has a Postgres, M
 MariaDB container, Windlass also takes a native dump and adds it to the archive as
 `.windlass/backup/db_dump.sql`.
 
-Only Postgres, MySQL and MariaDB get a dump. Data outside the project directory, named
-Docker volumes included, is not in the archive, so a MongoDB or Redis that keeps its data
-in a volume needs a backup of its own.
+Only Postgres, MySQL and MariaDB get a dump. From v0.64 the project's named volumes are in
+the archive too (see [Volumes](#volumes)); before v0.64 they were not. Data elsewhere outside
+the project directory, such as a bind mount of `/srv/media`, is not.
 
 From v0.64, files in the project that Windlass cannot read, such as a database directory a
 container owns (uid 999, mode 0700), are copied through Docker with their owners and modes.
@@ -23,6 +23,36 @@ it. Config and init files bound into the database stay in the archive. Each row 
 left out, and a restore keeps those paths as they are. If Docker cannot copy an unreadable
 file, because it is not running or runs rootless or with user namespaces, which change file
 owners, the file is left out and the row shows **Some files left out** with the reason.
+
+## Volumes
+
+From v0.64 a backup copies each named volume the compose file declares, through the same
+`busybox` helper, with the volume mounted read-only. Owners and modes are kept, and the files
+sit in the archive under `.windlass/volumes/<key>/`, where `<key>` is the volume's name in
+the compose file. A restore never writes them into the project directory. Anonymous volumes
+are not copied. These volumes are left out, and the row says why:
+
+- a volume declared `external`, which belongs to something outside the project
+- a volume Docker does not have yet, because the project has never been deployed
+- one you turned off in the Backups tab, such as a cache; this applies to **Back up now** as
+  well as the schedule
+- the database's own volume, when its dump is in the backup: the dump covers it
+
+Without the dump, the database's volume is copied instead, with a note saying so, since its
+files are then the only copy of the data. A second database in the project is never dumped,
+so its volumes are always copied, with a note. A copy of a running database's files may not
+open cleanly; prefer a backup with a dump.
+
+Volumes are copied while the project runs. A volume that a running service uses gets the note
+**copied while web ran**, naming the services, because a file being written during the copy
+may not match the rest. If a file changes size under the copy, that volume is marked **not
+copied whole**, the rest of the backup is still taken, the row shows **Volume not copied
+whole**, and the project goes on the dashboard's **Needs you** list. Such a volume cannot be
+restored from that backup.
+
+Before copying volumes, Windlass checks that the disk the archive goes to has room for the
+project and its volumes, before compression, and refuses the backup with both figures if not.
+A scheduled backup that runs for more than 4 hours is stopped and marked failed.
 
 ## Taking one
 
@@ -78,7 +108,9 @@ schedule.
 
 Windlass uses path-style requests (`endpoint/bucket/key`), so anything speaking the S3 API
 works, including AWS S3, Cloudflare R2 and MinIO, which is what the wire tests run
-against. Until a bucket is set, S3 backups fail with a message saying so.
+against. Until a bucket is set, S3 backups fail with a message saying so. An archive over
+5 GiB, which volumes make likely, is uploaded in parts of at least 64 MiB; if a part fails,
+the upload is cancelled so the bucket keeps no stray parts.
 
 Backups on a server are a hedge against a mistake. Backups off the server are a hedge
 against losing the server. If the data matters, use the second kind.
@@ -114,6 +146,22 @@ the project, which the panel log names.
 
 Deleting a project removes container-owned files through Docker the same way. A mount
 inside the project stops the delete before anything is removed.
+
+### Restoring volumes
+
+A restore leaves volumes as they are unless you choose them. The restore dialog lists the
+volumes the backup copied whole, none ticked; through the API, send
+`{"volumes": ["uploads"]}` with the compose keys. A chosen volume's contents are replaced with
+the copy in the backup, and files added since are removed. A volume that no longer exists is
+created again with its Docker name, driver, options and labels.
+
+Stop every service that uses a chosen volume first. The restore refuses before changing
+anything while any container mounts it and is not stopped, in this project or another, and
+names the container. It also refuses when Docker's disk has no room for the volume's copy,
+since the old contents stay inside the volume, in a `.windlass-replaced-` directory, until
+the restore is done. If any step fails, each volume gets its old contents back, and a volume
+the restore created is removed. As with project files, setuid and setgid bits are dropped.
+Deploy afterwards to start the services again.
 
 Restore does not redeploy. The running containers carry on as they were until you deploy,
 which is when the restored compose file and `.env` take effect. A Git project fetches its

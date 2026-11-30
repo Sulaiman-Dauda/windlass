@@ -514,7 +514,9 @@ type FSAgent interface {
 	// node's user cannot read, such as a database directory a container
 	// owns, are copied through Docker with their owners and modes kept, and
 	// named in ArchiveInfo.Owned; where Docker cannot do that they are left
-	// out and named in ArchiveInfo.Skipped.
+	// out and named in ArchiveInfo.Skipped. The named volumes in
+	// req.Volumes are copied through Docker into the archive under
+	// VolumesArchiveDir, one directory per volume key.
 	ArchiveProject(ctx context.Context, project string, req ArchiveReq) (ArchiveInfo, error)
 	// SpoolFile copies r into a new private file in the backups dir and
 	// returns its path and size. The caller removes it with RemoveArchive.
@@ -525,7 +527,13 @@ type FSAgent interface {
 	// skipped are kept from the project as it is. An error matching
 	// ErrRestoreLeftover means the restore is in place but the old files
 	// could not all be removed.
-	RestoreProject(ctx context.Context, project, archivePath string) error
+	//
+	// volumes are the keys of the archived volumes to put back as well;
+	// none are touched unless named. Each must have been copied whole, and
+	// no running container may mount it. A volume's old contents are kept
+	// until the project directory is in place, so a failure leaves both as
+	// they were.
+	RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error
 	// BackupsDir returns the node's backups directory, creating it if
 	// needed. Remote-destination restores download into it.
 	BackupsDir(ctx context.Context) (string, error)
@@ -547,6 +555,12 @@ type FSAgent interface {
 // backup's database dump into. ArchiveProject never archives it.
 const BackupStagingDir = ".windlass/backup"
 
+// VolumesArchiveDir is the archive directory that holds a backup's named
+// volumes, one directory per compose volume key. The project walk never
+// archives a project directory of that name, and a restore never writes it
+// into the project.
+const VolumesArchiveDir = ".windlass/volumes"
+
 // ErrRestoreLeftover is a restore that put the archive in place but could
 // not remove every file it replaced, such as one a container owns. The
 // error names the hidden directory those files were moved to.
@@ -563,7 +577,38 @@ type ArchiveReq struct {
 	// such as a database's files when its dump is in the archive. Copying a
 	// running database's files is not a backup of it.
 	Skip map[string]string
+	// Volumes are the named volumes to copy into the archive.
+	Volumes []ArchiveVolume
 }
+
+// ArchiveVolume is a named volume to back up: its compose key, which names
+// its directory in the archive, and its Docker name.
+type ArchiveVolume struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+// VolumeResult is what a backup did with one of the project's named volumes.
+type VolumeResult struct {
+	Key  string `json:"key"`
+	Name string `json:"name,omitempty"`
+	// Status is VolumeIncluded, VolumeSkipped or VolumeFailed.
+	Status string `json:"status"`
+	// Reason says why a volume was skipped or failed.
+	Reason string `json:"reason,omitempty"`
+	// Note qualifies an included volume, such as one a container wrote to
+	// while it was copied.
+	Note string `json:"note,omitempty"`
+	// Size is the bytes of file data copied.
+	Size int64 `json:"size,omitempty"`
+}
+
+// Values of VolumeResult.Status.
+const (
+	VolumeIncluded = "included"
+	VolumeSkipped  = "skipped"
+	VolumeFailed   = "failed"
+)
 
 type ArchiveInfo struct {
 	Path string `json:"path"`
@@ -573,6 +618,10 @@ type ArchiveInfo struct {
 	Owned []string `json:"owned,omitempty"`
 	// Skipped are the paths left out, each with why.
 	Skipped []SkippedPath `json:"skipped,omitempty"`
+	// Volumes says what happened to each volume ArchiveReq named: included,
+	// skipped when Docker has no such volume, or failed part way, in which
+	// case the archive's copy of it is never restored.
+	Volumes []VolumeResult `json:"volumes,omitempty"`
 }
 
 // SkippedPath is a project path a backup left out.

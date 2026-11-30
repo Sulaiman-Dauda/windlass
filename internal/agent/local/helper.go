@@ -43,9 +43,9 @@ var errNoHelper = errors.New("the Docker file helper is not available")
 // rootless Docker or user-namespace remapping a container's root is not the
 // host's, so ids in an archive would come back shifted.
 func (l *Local) helperUsable(ctx context.Context) error {
-	cli, err := l.docker()
+	cli, err := l.helperReady(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errNoHelper, err)
+		return err
 	}
 	info, err := cli.Info(ctx, client.InfoOptions{})
 	if err != nil {
@@ -56,10 +56,21 @@ func (l *Local) helperUsable(ctx context.Context) error {
 			return fmt.Errorf("%w: Docker runs rootless or with user namespaces, which change file owners", errNoHelper)
 		}
 	}
-	if err := ensureHelperImage(ctx, cli); err != nil {
-		return fmt.Errorf("%w: %w", errNoHelper, err)
-	}
 	return nil
+}
+
+// helperReady returns the Docker client once the helper image is on the
+// host. A volume helper needs no more: its files never leave Docker, so the
+// ids it copies out are the ids it copies back, rootless or not.
+func (l *Local) helperReady(ctx context.Context) (*client.Client, error) {
+	cli, err := l.docker()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errNoHelper, err)
+	}
+	if err := ensureHelperImage(ctx, cli); err != nil {
+		return nil, fmt.Errorf("%w: %w", errNoHelper, err)
+	}
+	return cli, nil
 }
 
 // ensureHelperImage pulls the pinned helper image when the host lacks it.
@@ -113,7 +124,12 @@ func (l *Local) newFileHelper(ctx context.Context, hostDir string, readOnly bool
 	if err != nil {
 		return nil, err
 	}
-	id, err := createHelper(ctx, cli, hostDir, readOnly, cmd)
+	id, err := createHelper(ctx, cli, mount.Mount{
+		Type: mount.TypeBind, Source: hostDir, Target: helperMount, ReadOnly: readOnly,
+		// A mount under the directory is not followed into, so nothing
+		// outside hostDir is reachable through it.
+		BindOptions: &mount.BindOptions{NonRecursive: true},
+	}, cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +141,9 @@ func (l *Local) newFileHelper(ctx context.Context, hostDir string, readOnly bool
 	return h, nil
 }
 
-func createHelper(ctx context.Context, cli *client.Client, hostDir string, readOnly bool, cmd []string) (string, error) {
+// createHelper creates a helper container with m, whose Target is
+// helperMount, as its one mount.
+func createHelper(ctx context.Context, cli *client.Client, m mount.Mount, cmd []string) (string, error) {
 	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
 			Image:  copyHelperImage,
@@ -135,12 +153,7 @@ func createHelper(ctx context.Context, cli *client.Client, hostDir string, readO
 		},
 		HostConfig: &container.HostConfig{
 			NetworkMode: "none",
-			Mounts: []mount.Mount{{
-				Type: mount.TypeBind, Source: hostDir, Target: helperMount, ReadOnly: readOnly,
-				// A mount under the directory is not followed into, so
-				// nothing outside hostDir is reachable through it.
-				BindOptions: &mount.BindOptions{NonRecursive: true},
-			}},
+			Mounts:      []mount.Mount{m},
 		},
 	})
 	if err != nil {

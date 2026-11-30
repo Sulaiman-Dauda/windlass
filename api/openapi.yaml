@@ -212,6 +212,26 @@ components:
               path: { type: string, example: data/postgres }
               kind: { type: string, enum: [requested, unreadable] }
               reason: { type: string }
+        volumes:
+          type: array
+          description: |
+            The project's named volumes and what the backup did with each.
+            included means the archive holds it whole; skipped means it was
+            left out on purpose (external, opted out, or a database the dump
+            covers); failed means the copy broke, and that volume cannot be
+            restored from this backup. note warns of a copy that may not be
+            consistent, such as one taken while a service ran. Absent for
+            backups taken before v0.64, which held no volumes.
+          items:
+            type: object
+            required: [key, status]
+            properties:
+              key: { type: string, example: uploads, description: "The compose file's volume key; empty when the compose file could not be read" }
+              name: { type: string, example: shop_uploads, description: Docker volume name }
+              status: { type: string, enum: [included, skipped, failed] }
+              reason: { type: string }
+              note: { type: string, example: "copied while app ran, so files being written may not match" }
+              size: { type: integer, description: Bytes of file data copied }
         created_at: { type: string }
 
 paths:
@@ -1535,14 +1555,30 @@ paths:
 
   /projects/{name}/backups/{id}/restore:
     post:
-      summary: Restore a backup's files over the project directory (member)
+      summary: Restore a backup's files over the project directory, and any volumes named (member)
       operationId: restoreBackup
       security: [{ session: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                volumes:
+                  type: array
+                  items: { type: string }
+                  description: |
+                    Keys of the backup's included volumes to put back as well.
+                    None by default. Every container that mounts one must be
+                    stopped; each volume's old contents are kept until the
+                    restore is in place.
       responses:
         "204": { description: Restored; deploy to apply }
+        "400": { description: The body is not valid JSON, or names a volume the backup does not hold whole }
         "404": { description: No such backup for this project }
         "409": { description: "conflict: a backup or restore of this project is already running" }
-        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, or a file in it could not be written" }
+        "502": { description: "restore_failed: the backup is incomplete, its archive could not be read, a file in it could not be written, or a volume is in use or would not fit" }
 
   /projects/{name}/backups/schedule:
     get:
@@ -1550,11 +1586,26 @@ paths:
       operationId: getBackupSchedule
       security: [{ session: [] }, { bearerAuth: [] }]
       responses:
-        "200": { description: "{interval, destination, retention_count, enabled}" }
+        "200": { description: "{interval, destination, retention_count, enabled, skip_volumes}" }
     put:
       summary: Set the backup schedule (member; hourly|daily|weekly)
       operationId: setBackupSchedule
       security: [{ session: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                interval: { type: string, enum: [hourly, daily, weekly] }
+                destination: { type: string, enum: [local, s3] }
+                retention_count: { type: integer }
+                enabled: { type: boolean }
+                skip_volumes:
+                  type: array
+                  items: { type: string }
+                  description: Volume keys every backup leaves out, manual ones included. Absent leaves the list as it is.
       responses:
         "204": { description: Saved }
 

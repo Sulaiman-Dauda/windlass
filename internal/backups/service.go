@@ -30,6 +30,8 @@ import (
 var (
 	ErrNotFound         = errors.New("backup not found")
 	ErrBackupInProgress = errors.New("a backup or restore is already running for this project")
+	// ErrBadRestore is a restore request the backup cannot meet.
+	ErrBadRestore = errors.New("invalid restore")
 )
 
 const s3SettingKey = "backups.s3"
@@ -126,20 +128,23 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 		return db.Backup{}, err
 	}
 
-	path, size, dump, skipped, err := s.execute(ctx, p, destination)
+	res, err := s.execute(ctx, p, destination)
 	status, errMsg := "done", ""
 	if err != nil {
 		status, errMsg = "failed", err.Error()
 		s.logger.Error("backup failed", "project", projectName, "error", err)
 	}
+	path, size, dump := res.path, res.size, res.dump
 	dbDump := sql.NullString{String: dump.status, Valid: dump.status != ""}
 	dbDumpErr := sql.NullString{String: dump.reason, Valid: dump.reason != ""}
-	skippedJSON := encodeSkipped(skipped)
+	skippedJSON := encodeSkipped(res.skipped)
+	volumesJSON := encodeVolumes(res.volumes)
 	if ferr := s.q.FinishBackup(context.WithoutCancel(ctx), db.FinishBackupParams{
 		Status: status, Path: path, Size: size,
 		Error:  sql.NullString{String: errMsg, Valid: errMsg != ""},
 		DbDump: dbDump, DbDumpError: dbDumpErr, SkippedPaths: skippedJSON,
-		ID: rec.ID,
+		Volumes: volumesJSON,
+		ID:      rec.ID,
 	}); ferr != nil {
 		return db.Backup{}, ferr
 	}
@@ -151,6 +156,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	rec.DbDump = dbDump
 	rec.DbDumpError = dbDumpErr
 	rec.SkippedPaths = skippedJSON
+	rec.Volumes = volumesJSON
 	if err != nil {
 		return rec, err
 	}
@@ -173,7 +179,16 @@ func (s *Service) done(project string) {
 	s.runningMu.Unlock()
 }
 
-func (s *Service) execute(ctx context.Context, p db.Project, destination string) (string, int64, dumpResult, []agent.SkippedPath, error) {
+// runResult is what one backup run made, for its row.
+type runResult struct {
+	path    string
+	size    int64
+	dump    dumpResult
+	skipped []agent.SkippedPath
+	volumes []agent.VolumeResult
+}
+
+func (s *Service) execute(ctx context.Context, p db.Project, destination string) (runResult, error) {
 	// The dump is spooled to the backups dir and injected into the archive
 	// without touching the live project. The archive walk skips the
 	// project's own .windlass/backup, where a restore leaves the dump it
@@ -191,27 +206,39 @@ func (s *Service) execute(ctx context.Context, p db.Project, destination string)
 		// running database's files is not a backup of it.
 		req.Skip = s.databaseBinds(ctx, p.Name, dump.service)
 	}
+	res := runResult{dump: dump}
+	var left []agent.VolumeResult
+	req.Volumes, left = s.chooseVolumes(ctx, p, dump)
+	if err := s.checkRoom(ctx, p.Name, req); err != nil {
+		res.volumes = left
+		return res, err
+	}
 
 	info, err := s.agent.FS().ArchiveProject(ctx, p.Name, req)
 	if err != nil {
-		return "", 0, dump, nil, fmt.Errorf("archive: %w", err)
+		res.volumes = left
+		return res, fmt.Errorf("archive: %w", err)
 	}
+	res.skipped = info.Skipped
+	res.volumes = mergeVolumes(info.Volumes, left)
 
 	if destination == "s3" {
 		cfg, err := s.s3Config(ctx)
 		if err != nil {
-			return "", 0, dump, info.Skipped, err
+			return res, err
 		}
 		if !cfg.Configured() {
-			return "", 0, dump, info.Skipped, errors.New("S3 is not configured: an admin sets it in Settings, Backups")
+			return res, errors.New("S3 is not configured: an admin sets it in Settings, Backups")
 		}
 		key := p.Name + "/" + filepath.Base(info.Path)
 		if err := newS3(cfg).PutFile(ctx, key, info.Path); err != nil {
-			return "", 0, dump, info.Skipped, err
+			return res, err
 		}
-		return key, info.Size, dump, info.Skipped, nil
+		res.path, res.size = key, info.Size
+		return res, nil
 	}
-	return info.Path, info.Size, dump, info.Skipped, nil
+	res.path, res.size = info.Path, info.Size
+	return res, nil
 }
 
 // databaseDataDirs are where the database images Windlass dumps keep their
@@ -303,7 +330,11 @@ func DecodeSkipped(raw string) []agent.SkippedPath {
 
 // Restore replaces the project directory with a backup's contents and
 // redeploys nothing, the user chooses when to deploy the restored state.
-func (s *Service) Restore(ctx context.Context, projectName string, backupID int64) error {
+//
+// volumes are the keys of the backup's volumes to put back as well. None
+// are touched unless named, and each needs the services that use it
+// stopped.
+func (s *Service) Restore(ctx context.Context, projectName string, backupID int64, volumes []string) error {
 	b, err := s.q.GetBackup(ctx, db.GetBackupParams{Name: projectName, ID: backupID})
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -313,6 +344,12 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 	}
 	if b.Status != "done" {
 		return errors.New("cannot restore an incomplete backup")
+	}
+	for _, key := range volumes {
+		i := slices.IndexFunc(DecodeVolumes(b.Volumes), func(v agent.VolumeResult) bool { return v.Key == key })
+		if i < 0 || DecodeVolumes(b.Volumes)[i].Status != agent.VolumeIncluded {
+			return fmt.Errorf("%w: this backup does not hold volume %q whole", ErrBadRestore, key)
+		}
 	}
 	// A backup walking the directory while a restore swaps it out would
 	// archive half of each, so the two share the per-project lock.
@@ -342,7 +379,7 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		}()
 	}
 
-	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath)
+	err = s.agent.FS().RestoreProject(ctx, projectName, archivePath, volumes)
 	if errors.Is(err, agent.ErrRestoreLeftover) {
 		s.logger.Warn("restore left replaced files behind", "project", projectName, "error", err)
 	} else if err != nil {
@@ -555,6 +592,11 @@ func (s *Service) GetSchedule(ctx context.Context, projectName string) (db.Backu
 	return sched, err
 }
 
+// runTimeout ends a scheduled backup that has not finished, so one stuck
+// copy cannot hold the project's lock for good. It is under the age at which
+// the agent deletes a backup's temp files as a crash's leftovers.
+const runTimeout = 4 * time.Hour
+
 // RunScheduler checks due schedules once a minute until ctx ends.
 func (s *Service) RunScheduler(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
@@ -589,13 +631,16 @@ func (s *Service) tick(ctx context.Context) {
 			s.logger.Error("record schedule run", "project", sched.ProjectName, "error", err)
 			continue
 		}
-		if _, err := s.Run(ctx, sched.ProjectName, "scheduled", sched.Destination); err != nil {
-			// A failed backup is logged by Run; a held lock is not.
-			if errors.Is(err, ErrBackupInProgress) {
-				s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
-			}
+		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination)
+		cancel()
+		// A failed backup is logged by Run; a held lock is not.
+		if errors.Is(err, ErrBackupInProgress) {
+			s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
 			continue
 		}
+		// Prune counts only finished backups, so a failed run deletes
+		// nothing good; it still runs, as a full disk is a common cause.
 		s.prune(ctx, sched.ProjectID, sched.Destination, sched.RetentionCount)
 	}
 }
