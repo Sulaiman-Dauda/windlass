@@ -13,8 +13,10 @@ package attention
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -283,9 +285,20 @@ var stepWords = map[string]string{
 	"verifying": "health checks",
 }
 
+// failedVolumes returns the volumes a backup's volumes column records as
+// failed.
+func failedVolumes(raw string) []agent.VolumeResult {
+	var vols []agent.VolumeResult
+	if raw == "" || json.Unmarshal([]byte(raw), &vols) != nil {
+		return nil
+	}
+	return slices.DeleteFunc(vols, func(v agent.VolumeResult) bool { return v.Status != agent.VolumeFailed })
+}
+
 // backupFailedItem says a project's latest backup failed, or finished
-// without the database dump it should hold. The second matters as much: the
-// row says "done" while the data somebody would restore is missing.
+// without the database dump or a volume it should hold. The others matter
+// as much: the row says "done" while the data somebody would restore is
+// missing.
 func backupFailedItem(b db.ListLatestBackupProblemsRow) Item {
 	what := "manual"
 	if b.Kind == "scheduled" {
@@ -293,9 +306,17 @@ func backupFailedItem(b db.ListLatestBackupProblemsRow) Item {
 	}
 	title := fmt.Sprintf("%s: the latest %s backup failed", b.ProjectName, what)
 	reason := firstLine(b.Error.String)
-	if b.Status == "done" {
+	switch failed := failedVolumes(b.Volumes); {
+	case b.Status != "done":
+	case b.DbDump.String == "failed":
 		title = fmt.Sprintf("%s: the latest %s backup has no database dump", b.ProjectName, what)
 		reason = firstLine(b.DbDumpError.String)
+	case len(failed) == 1 && failed[0].Key != "":
+		title = fmt.Sprintf("%s: the latest %s backup could not copy volume %s", b.ProjectName, what, failed[0].Key)
+		reason = firstLine(failed[0].Reason)
+	case len(failed) > 0:
+		title = fmt.Sprintf("%s: the latest %s backup could not copy every volume", b.ProjectName, what)
+		reason = firstLine(failed[0].Reason)
 	}
 	detail := "The backups tab has the details."
 	if reason != "" {

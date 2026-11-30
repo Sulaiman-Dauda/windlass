@@ -481,3 +481,36 @@ func TestLatestBackupProblemOnly(t *testing.T) {
 		t.Errorf("shop = %+v", shopItem)
 	}
 }
+
+// A backup that finished but could not copy a volume whole is a problem; a
+// volume left out on purpose is not.
+func TestBackupWithFailedVolume(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	for name, vols := range map[string]string{
+		"shop": `[{"key":"uploads","name":"shop_uploads","status":"failed","reason":"a.jpg changed while it was copied"}]`,
+		"blog": `[{"key":"a","status":"failed","reason":"x"},{"key":"b","status":"failed","reason":"y"}]`,
+		"wiki": `[{"key":"cache","status":"skipped","reason":"left out in this project's backup settings"}]`,
+	} {
+		p := e.project(t, name)
+		b, err := e.q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: "scheduled", Destination: "local"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.q.FinishBackup(ctx, db.FinishBackupParams{Status: "done", Volumes: vols,
+			DbDump: sql.NullString{String: "none", Valid: true}, ID: b.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items := e.list(t)
+	if got := kinds(items); got != "backup_failed:blog backup_failed:shop" {
+		t.Fatalf("items = %s", got)
+	}
+	if items[0].Title != "blog: the latest scheduled backup could not copy every volume" {
+		t.Errorf("blog = %+v", items[0])
+	}
+	if items[1].Title != "shop: the latest scheduled backup could not copy volume uploads" ||
+		items[1].Detail != "a.jpg changed while it was copied." {
+		t.Errorf("shop = %+v", items[1])
+	}
+}

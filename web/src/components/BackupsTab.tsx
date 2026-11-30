@@ -8,7 +8,7 @@ import { Card, CardHeader, CardFooter } from "../ui/Card";
 import { Field, Input, Select, Switch } from "../ui/Field";
 import { StatusPill } from "../ui/Badge";
 import { Skeleton } from "../ui/Skeleton";
-import { useConfirm } from "../ui/Modal";
+import { Modal, useConfirm } from "../ui/Modal";
 import { useToast, errorText } from "../ui/Toast";
 import { formatBytes, formatDateTime, timeAgo } from "../ui/format";
 
@@ -24,7 +24,19 @@ interface Backup {
   db_dump_error?: string;
   /** Paths the archive left out; a restore keeps them as they are. */
   skipped_paths?: { path: string; kind: "requested" | "unreadable"; reason: string }[];
+  /** The project's named volumes; absent for backups taken before v0.64. */
+  volumes?: BackupVolume[];
   created_at: string;
+}
+
+interface BackupVolume {
+  /** The compose file's key; empty when the compose file could not be read. */
+  key: string;
+  name?: string;
+  status: "included" | "skipped" | "failed";
+  reason?: string;
+  note?: string;
+  size?: number;
 }
 
 // What the archive holds besides the project files.
@@ -42,6 +54,7 @@ interface Schedule {
   destination: string;
   retention_count: number;
   enabled: boolean;
+  skip_volumes: string[];
 }
 
 export default function BackupsTab({ project }: { project: string }) {
@@ -60,28 +73,41 @@ export default function BackupsTab({ project }: { project: string }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: key }),
   });
   const restore = useMutation({
-    mutationFn: (id: number) => api(`/projects/${project}/backups/${id}/restore`, { method: "POST" }),
+    mutationFn: ({ id, volumes }: { id: number; volumes: string[] }) =>
+      api(`/projects/${project}/backups/${id}/restore`, { method: "POST", body: JSON.stringify({ volumes }) }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["projects", project] }),
   });
+  // The backup whose restore dialog is open, when it holds volumes.
+  const [restoring, setRestoring] = useState<Backup | null>(null);
+
+  const runRestore = (b: Backup, volumes: string[]) =>
+    restore.mutate(
+      { id: b.id, volumes },
+      {
+        onSuccess: () => {
+          setRestoring(null);
+          toast.ok(
+            `Restored backup #${b.id}`,
+            volumes.length
+              ? "Deploy the project to apply the restored files and start the services again."
+              : "Deploy the project to apply the restored files.",
+          );
+        },
+        onError: (e) => toast.err("Restore failed", errorText(e)),
+      },
+    );
 
   const doRestore = async (b: Backup) => {
+    if (restorable(b).length > 0) {
+      setRestoring(b);
+      return;
+    }
     const ok = await confirm({
       title: `Restore backup #${b.id}?`,
-      body:
-        `The project directory is replaced with the copy taken ${timeAgo(b.created_at)}. Running containers are not touched until you deploy.` +
-        (b.skipped_paths?.length
-          ? ` ${b.skipped_paths.map((s) => s.path).join(", ")} ${b.skipped_paths.length === 1 ? "is" : "are"} not in this backup and stay as they are now.`
-          : "") +
-        (b.db_dump === "failed" || !b.db_dump
-          ? " This backup has no database dump. If the project keeps a database directory, it is replaced with the copy in the backup while the database runs, so stop the database first."
-          : ""),
+      body: restoreText(b),
       confirmLabel: "Restore files",
     });
-    if (!ok) return;
-    restore.mutate(b.id, {
-      onSuccess: () => toast.ok(`Restored backup #${b.id}`, "Deploy the project to apply the restored files."),
-      onError: (e) => toast.err("Restore failed", errorText(e)),
-    });
+    if (ok) runRestore(b, []);
   };
 
   return (
@@ -89,7 +115,7 @@ export default function BackupsTab({ project }: { project: string }) {
       <Card className="overflow-hidden">
         <CardHeader
           title="Backups"
-          description="Each backup archives the project directory (Compose files, .env, configs) plus a database dump for template databases."
+          description="Each backup archives the project directory (Compose files, .env, configs), its named volumes, and a database dump for template databases."
           actions={
             can("member") && (
               <Button
@@ -148,6 +174,7 @@ export default function BackupsTab({ project }: { project: string }) {
                             Left out <code className="font-mono text-fg2">{s.path}</code>: {s.reason}
                           </div>
                         ))}
+                      {b.volumes?.map((v) => <VolumeLine key={v.key} v={v} />)}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-fg2">{b.destination === "s3" ? "S3" : "This server"}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-fg2">{formatBytes(b.size)}</td>
@@ -159,6 +186,8 @@ export default function BackupsTab({ project }: { project: string }) {
                             <div className="mt-1 max-w-56 text-xs text-fg3">{b.db_dump_error}</div>
                           )}
                         </>
+                      ) : b.status === "done" && b.volumes?.some((v) => v.status === "failed") ? (
+                        <StatusPill tone="warn">Volume not copied whole</StatusPill>
                       ) : b.status === "done" && b.skipped_paths?.some((s) => s.kind === "unreadable") ? (
                         <StatusPill tone="warn">Some files left out</StatusPill>
                       ) : b.status === "done" ? (
@@ -191,12 +220,111 @@ export default function BackupsTab({ project }: { project: string }) {
         )}
       </Card>
 
-      <ScheduleEditor project={project} />
+      <ScheduleEditor project={project} latest={backups.data?.find((b) => b.volumes?.length)} />
+      {restoring && (
+        <RestoreDialog
+          backup={restoring}
+          pending={restore.isPending}
+          onClose={() => setRestoring(null)}
+          onRestore={(volumes) => runRestore(restoring, volumes)}
+        />
+      )}
     </div>
   );
 }
 
-function ScheduleEditor({ project }: { project: string }) {
+// restorable lists the volumes a restore can put back from b.
+function restorable(b: Backup): BackupVolume[] {
+  return (b.volumes ?? []).filter((v) => v.status === "included" && v.key);
+}
+
+// restoreText says what restoring b does to the project's files.
+function restoreText(b: Backup): string {
+  return (
+    `The project directory is replaced with the copy taken ${timeAgo(b.created_at)}. Running containers are not touched until you deploy.` +
+    (b.skipped_paths?.length
+      ? ` ${b.skipped_paths.map((s) => s.path).join(", ")} ${b.skipped_paths.length === 1 ? "is" : "are"} not in this backup and stay as they are now.`
+      : "") +
+    (b.db_dump === "failed" || !b.db_dump
+      ? " This backup has no database dump. If the project keeps a database directory, it is replaced with the copy in the backup while the database runs, so stop the database first."
+      : "")
+  );
+}
+
+function VolumeLine({ v }: { v: BackupVolume }) {
+  const name = v.key ? <code className="font-mono text-fg2">{v.key}</code> : "Volumes";
+  if (v.status === "included") {
+    return (
+      <div className="mt-1 max-w-72 text-xs text-fg3">
+        Volume {name} ({formatBytes(v.size ?? 0)}){v.note ? `: ${v.note}` : ""}
+      </div>
+    );
+  }
+  return (
+    <div className="mt-1 max-w-72 text-xs text-fg3">
+      {v.status === "failed" ? <span className="text-warn">Not copied whole: </span> : "Left out "}
+      {v.key ? "volume " : ""}
+      {name}
+      {v.reason ? `: ${v.reason}` : ""}
+    </div>
+  );
+}
+
+// RestoreDialog confirms a restore of a backup that holds volumes and asks
+// which to put back. None are chosen at first: putting a volume back
+// replaces live data, and needs the services that use it stopped.
+function RestoreDialog({
+  backup,
+  pending,
+  onClose,
+  onRestore,
+}: {
+  backup: Backup;
+  pending: boolean;
+  onClose: () => void;
+  onRestore: (volumes: string[]) => void;
+}) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const vols = restorable(backup);
+  return (
+    <Modal
+      onClose={onClose}
+      title={`Restore backup #${backup.id}?`}
+      description={restoreText(backup)}
+      width={480}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button data-autofocus variant="dangerSolid" loading={pending} onClick={() => onRestore(chosen)}>
+            {chosen.length === 0
+              ? "Restore files"
+              : `Restore files and ${chosen.length} ${chosen.length === 1 ? "volume" : "volumes"}`}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-sm text-fg2">
+        Volumes are left as they are unless you choose them. A chosen volume&apos;s contents are replaced with the
+        copy in this backup, so stop every service that uses it first; the restore refuses while one runs.
+      </p>
+      <div className="mt-3 space-y-3">
+        {vols.map((v) => (
+          <Switch
+            key={v.key}
+            checked={chosen.includes(v.key)}
+            onChange={(on) => setChosen(on ? [...chosen, v.key] : chosen.filter((k) => k !== v.key))}
+            label={`Put back volume ${v.key}`}
+            description={`${formatBytes(v.size ?? 0)}${v.note ? `; ${v.note}` : ""}`}
+          />
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
+function ScheduleEditor({ project, latest }: { project: string; latest?: Backup }) {
   const qc = useQueryClient();
   const can = useCan();
   const toast = useToast();
@@ -226,6 +354,16 @@ function ScheduleEditor({ project }: { project: string }) {
   if (!current) return null;
 
   const update = (patch: Partial<Schedule>) => setDraft({ ...current, ...patch });
+  // The volumes the newest backup found, and any left out already, so a
+  // volume stays listed while it is left out.
+  const volumeKeys = [
+    ...new Set([
+      ...(latest?.volumes ?? [])
+        .filter((v) => v.key && !(v.status === "skipped" && !current.skip_volumes.includes(v.key)))
+        .map((v) => v.key),
+      ...current.skip_volumes,
+    ]),
+  ].sort();
 
   return (
     <Card>
@@ -281,6 +419,26 @@ function ScheduleEditor({ project }: { project: string }) {
             )}
             . Until it is set, these backups fail.
           </p>
+        )}
+        {volumeKeys.length > 0 && (
+          <div className="space-y-3 border-t border-hairline pt-4">
+            <p className="text-sm text-fg3">
+              Volumes every backup copies, manual ones included. Turn one off to leave it out, such as a cache.
+            </p>
+            {volumeKeys.map((k) => (
+              <Switch
+                key={k}
+                checked={!current.skip_volumes.includes(k)}
+                onChange={(on) =>
+                  update({
+                    skip_volumes: on ? current.skip_volumes.filter((s) => s !== k) : [...current.skip_volumes, k],
+                  })
+                }
+                disabled={!editable}
+                label={`Back up volume ${k}`}
+              />
+            ))}
+          </div>
         )}
       </div>
       {editable && (

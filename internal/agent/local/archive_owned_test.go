@@ -121,7 +121,7 @@ func TestRestoreKeepsSkippedPaths(t *testing.T) {
 	write("data/pg/PG_VERSION", "17")
 	write("data/pg/base/1", "rows")
 
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	for name, want := range map[string]string{
@@ -250,7 +250,7 @@ func TestExtractOwnedEntries(t *testing.T) {
 	}
 	for name, entries := range refused {
 		dst := t.TempDir()
-		if _, err := extractArchive(context.Background(), ownedArchive(t, f, entries), dst, io.Discard); err == nil {
+		if _, err := extractArchive(context.Background(), ownedArchive(t, f, entries), dst, io.Discard, volumeSpool{w: io.Discard}); err == nil {
 			t.Errorf("%s: extracted", name)
 		}
 	}
@@ -260,7 +260,7 @@ func TestExtractOwnedEntries(t *testing.T) {
 	has, err := extractArchive(context.Background(), ownedArchive(t, f, []*tar.Header{
 		{Typeflag: tar.TypeDir, Name: "pg", Mode: 0o700, Uid: 999, Gid: 999},
 		reg("pg/bin", 0o4755),
-	}), dst, &spool)
+	}), dst, &spool, volumeSpool{w: io.Discard})
 	if err != nil || !has {
 		t.Fatalf("extract = %v, %v", has, err)
 	}
@@ -298,7 +298,7 @@ func TestRestoreOwnedWithoutHelperChangesNothing(t *testing.T) {
 		{Typeflag: tar.TypeReg, Name: "compose.yaml", Mode: 0o644, Size: 1, PAXRecords: map[string]string{"x.y": "1"}},
 		{Typeflag: tar.TypeDir, Name: "pg", Mode: 0o700, Uid: 999, Gid: 999},
 	})
-	if err := f.RestoreProject(ctx, "app", p); err == nil || !strings.Contains(err.Error(), "Docker") {
+	if err := f.RestoreProject(ctx, "app", p, nil); err == nil || !strings.Contains(err.Error(), "Docker") {
 		t.Fatalf("restore = %v, want a refusal naming Docker", err)
 	}
 	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
@@ -413,7 +413,7 @@ func TestRestoreFailureAfterCarryPutsSkippedPathsBack(t *testing.T) {
 		rawEntry{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644}, "old"},
 		rawEntry{tar.Header{Name: "secrets", Typeflag: tar.TypeDir, Mode: 0o700, Uid: 999, PAXRecords: owned}, ""},
 	)
-	err := f.RestoreProject(context.Background(), "app", src)
+	err := f.RestoreProject(context.Background(), "app", src, nil)
 	if err == nil || !strings.Contains(err.Error(), "Docker") {
 		t.Fatalf("RestoreProject = %v, want the owned-files refusal", err)
 	}
@@ -434,7 +434,7 @@ func TestRestoreCarryFailurePutsEarlierPathsBack(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { shiftFault = nil })
-	if err := f.RestoreProject(context.Background(), "app", src); err == nil || !strings.Contains(err.Error(), "injected") {
+	if err := f.RestoreProject(context.Background(), "app", src, nil); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("RestoreProject = %v, want the injected failure", err)
 	}
 	assertLive(t, f, dir)
@@ -478,7 +478,7 @@ func TestRestoreRefusesBadSkippedPaths(t *testing.T) {
 				tt.live(t, dir)
 			}
 			src := rawArchive(t, f, tt.skipped, tt.entries...)
-			if err := f.RestoreProject(context.Background(), "app", src); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if err := f.RestoreProject(context.Background(), "app", src, nil); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("RestoreProject = %v, want an error naming %q", err, tt.want)
 			}
 			assertLive(t, f, dir)
@@ -506,7 +506,7 @@ func TestRestoreRefusesLeftoverCarryDir(t *testing.T) {
 	if err := f.WriteFile(context.Background(), "app", ".windlass-carry-1/x/PG_VERSION", []byte("17"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := f.RestoreProject(context.Background(), "app", src)
+	err := f.RestoreProject(context.Background(), "app", src, nil)
 	if err == nil || !strings.Contains(err.Error(), "left by a restore") {
 		t.Fatalf("RestoreProject = %v, want the leftover refusal", err)
 	}
@@ -532,7 +532,7 @@ func TestRestoreStrandedShiftKeepsStaging(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { shiftFault = nil })
-	if err := f.RestoreProject(context.Background(), "app", src); !errors.Is(err, errStranded) {
+	if err := f.RestoreProject(context.Background(), "app", src, nil); !errors.Is(err, errStranded) {
 		t.Fatalf("RestoreProject = %v, want the stranded error", err)
 	}
 	kept, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), ".windlass-restore-*"))
@@ -558,7 +558,7 @@ func TestRestoreSkipsKeptPathThatIsGone(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { shiftFault = nil })
-	if err := f.RestoreProject(context.Background(), "app", src); err != nil {
+	if err := f.RestoreProject(context.Background(), "app", src, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	for name, want := range map[string]string{"compose.yaml": "old", "data/pg/PG_VERSION": "17"} {

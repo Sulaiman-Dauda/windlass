@@ -100,7 +100,7 @@ func TestOwnedFilesRoundTripRealDocker(t *testing.T) {
 		"echo 18 > "+helperMount+"/app/data/pg/PG_VERSION && rm "+helperMount+"/app/data/pg/base/1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	if got, _ := f.ReadFile(ctx, "app", "compose.yaml"); string(got) != "old" {
@@ -169,7 +169,7 @@ func TestRestoreKeepsOwnedSkippedPathRealDocker(t *testing.T) {
 		"echo live > "+helperMount+"/app/data/pg/PG_VERSION"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	if uid := ownerOf(t, filepath.Join(dir, "data", "pg")); uid != 999 {
@@ -229,7 +229,7 @@ func TestSkipInsideOwnedDirRealDocker(t *testing.T) {
 		"echo live > "+data+"/pg/PG_VERSION && rm "+data+"/extra.conf"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	if uid := ownerOf(t, filepath.Join(dir, "data")); uid != 999 {

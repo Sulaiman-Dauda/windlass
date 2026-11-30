@@ -82,8 +82,20 @@ type Fake struct {
 	UpGate chan struct{}
 	// CopiedVolumes records Docker().CopyVolume calls as "from>to".
 	CopiedVolumes []string
-	// Volumes is what Docker().VolumeSizes reports.
+	// Volumes is what Docker().VolumeSizes reports. A volume exists when it
+	// is listed here.
 	Volumes map[string]int64
+	// VolumeFiles holds each volume's files, by Docker volume name, for
+	// backups to copy and restores to put back.
+	VolumeFiles map[string]map[string][]byte
+	// VolumeBroken makes a backup's copy of the named volume fail with the
+	// reason given, as a file changing under the copy does.
+	VolumeBroken map[string]string
+	// VolumeUsers makes a restore of the named volume refuse, as a running
+	// container that mounts it does.
+	VolumeUsers map[string]string
+	// RestoredVolumes records the Docker names each restore put back.
+	RestoredVolumes []string
 	// DockerFree and ProjectsFree are the free bytes reported for Docker's
 	// root directory and the projects volume.
 	DockerFree   uint64
@@ -157,6 +169,9 @@ func New() *Fake {
 		History:        map[string][]agent.GitCommit{},
 		RemoteHeads:    map[string]string{},
 		Volumes:        map[string]int64{},
+		VolumeFiles:    map[string]map[string][]byte{},
+		VolumeBroken:   map[string]string{},
+		VolumeUsers:    map[string]string{},
 		ExecScripts:    map[string]ExecScript{},
 		ExecInput:      map[string][]byte{},
 		ExecCmds:       map[string][]string{},
@@ -720,6 +735,35 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 		snapshot[name] = append([]byte(nil), data...)
 		size += int64(len(data))
 	}
+	var results []agent.VolumeResult
+	var archived []fakeVolume
+	for _, v := range req.Volumes {
+		res := agent.VolumeResult{Key: v.Key, Name: v.Name, Status: agent.VolumeIncluded}
+		if _, ok := s.f.Volumes[v.Name]; !ok {
+			res.Status, res.Reason = agent.VolumeSkipped, "Docker has no volume "+v.Name+" yet"
+			results = append(results, res)
+			continue
+		}
+		fv := fakeVolume{Key: v.Key, Name: v.Name, Status: agent.VolumeIncluded}
+		if reason, ok := s.f.VolumeBroken[v.Name]; ok {
+			res.Status, res.Reason = agent.VolumeFailed, reason
+			fv.Status = agent.VolumeFailed
+		}
+		for name, data := range s.f.VolumeFiles[v.Name] {
+			snapshot[agent.VolumesArchiveDir+"/"+v.Key+"/"+name] = append([]byte(nil), data...)
+			res.Size += int64(len(data))
+			size += int64(len(data))
+		}
+		results = append(results, res)
+		archived = append(archived, fv)
+	}
+	if len(archived) > 0 {
+		raw, err := json.Marshal(archived)
+		if err != nil {
+			return agent.ArchiveInfo{}, err
+		}
+		snapshot[VolumesManifestPath] = raw
+	}
 	path := fmt.Sprintf("/fake/backups/%s-%d.tar.gz", project, len(s.f.Archives))
 	s.f.Archives[path] = snapshot
 	if len(skipped) > 0 {
@@ -730,12 +774,20 @@ func (s fsFake) ArchiveProject(ctx context.Context, project string, req agent.Ar
 		}
 		snapshot[ManifestPath] = manifest
 	}
-	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped}, nil
+	return agent.ArchiveInfo{Path: path, Size: size, Skipped: skipped, Volumes: results}, nil
 }
 
 // ManifestPath is where a fake archive snapshot keeps the paths it left
-// out, as JSON.
-const ManifestPath = ".windlass/backup/manifest.json"
+// out, as JSON, and VolumesManifestPath the volumes it copied.
+const (
+	ManifestPath        = ".windlass/backup/manifest.json"
+	VolumesManifestPath = ".windlass/backup/volumes.json"
+)
+
+// fakeVolume is a volume as a fake archive snapshot records it.
+type fakeVolume struct {
+	Key, Name, Status string
+}
 
 func skipMap(skipped []agent.SkippedPath) map[string]string {
 	m := make(map[string]string, len(skipped))
@@ -771,7 +823,7 @@ func (s fsFake) RemoveArchive(ctx context.Context, archivePath string) error {
 	return nil
 }
 
-func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string) error {
+func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string, volumes []string) error {
 	if err := s.f.record(fmt.Sprintf("fs.restore(%s)", project), nil); err != nil {
 		return err
 	}
@@ -781,6 +833,40 @@ func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string)
 	if !ok {
 		return fs.ErrNotExist
 	}
+	var archived []fakeVolume
+	if raw, ok := snapshot[VolumesManifestPath]; ok {
+		if err := json.Unmarshal(raw, &archived); err != nil {
+			return err
+		}
+	}
+	var putBack []fakeVolume
+	for _, key := range volumes {
+		i := slices.IndexFunc(archived, func(v fakeVolume) bool { return v.Key == key })
+		if i < 0 {
+			return fmt.Errorf("stopped before changing anything: this backup does not hold volume %s", key)
+		}
+		if archived[i].Status != agent.VolumeIncluded {
+			return fmt.Errorf("stopped before changing anything: this backup's copy of volume %s is incomplete", key)
+		}
+		if user, ok := s.f.VolumeUsers[archived[i].Name]; ok {
+			return fmt.Errorf("stopped before changing anything: container %s uses volume %s", user, archived[i].Name)
+		}
+		putBack = append(putBack, archived[i])
+	}
+	for _, v := range putBack {
+		prefix := agent.VolumesArchiveDir + "/" + v.Key + "/"
+		files := map[string][]byte{}
+		var size int64
+		for name, data := range snapshot {
+			if rest, ok := strings.CutPrefix(name, prefix); ok {
+				files[rest] = append([]byte(nil), data...)
+				size += int64(len(data))
+			}
+		}
+		s.f.VolumeFiles[v.Name] = files
+		s.f.Volumes[v.Name] = size
+		s.f.RestoredVolumes = append(s.f.RestoredVolumes, v.Name)
+	}
 	var skipped []agent.SkippedPath
 	if raw, ok := snapshot[ManifestPath]; ok {
 		if err := json.Unmarshal(raw, &skipped); err != nil {
@@ -789,7 +875,7 @@ func (s fsFake) RestoreProject(ctx context.Context, project, archivePath string)
 	}
 	restored := map[string][]byte{}
 	for name, data := range snapshot {
-		if name == ManifestPath {
+		if name == ManifestPath || name == VolumesManifestPath || strings.HasPrefix(name, agent.VolumesArchiveDir+"/") {
 			continue
 		}
 		if under, _ := skippedBy(skipMap(skipped), name); under != "" {

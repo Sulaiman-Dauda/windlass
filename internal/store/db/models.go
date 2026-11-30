@@ -61,6 +61,7 @@ type Backup struct {
 	DbDump       sql.NullString
 	DbDumpError  sql.NullString
 	SkippedPaths string
+	Volumes      string
 }
 
 type BackupSchedule struct {
@@ -71,6 +72,7 @@ type BackupSchedule struct {
 	RetentionCount int64
 	Enabled        int64
 	LastRunAt      sql.NullString
+	SkipVolumes    string
 }
 
 type Deployment struct {

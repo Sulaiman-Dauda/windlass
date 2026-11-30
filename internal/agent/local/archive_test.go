@@ -59,7 +59,7 @@ func TestArchiveRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 
@@ -96,7 +96,7 @@ func TestArchiveSkipsTheDumpARestoreLeft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil {
@@ -205,7 +205,7 @@ func TestRestoreRejectsOutsideArchive(t *testing.T) {
 	if _, err := f.EnsureProject(ctx, "app"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", root+"/evil.tar.gz"); err == nil {
+	if err := f.RestoreProject(ctx, "app", root+"/evil.tar.gz", nil); err == nil {
 		t.Error("archive outside backups dir accepted")
 	}
 }
@@ -283,7 +283,7 @@ func TestRestoreKeepsSymlinks(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "current")); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	for name, want := range links {
@@ -364,7 +364,7 @@ func TestRestoreOfAShortFileFailsAndKeepsTheProject(t *testing.T) {
 		{tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o644, Size: 8}, "restored"},
 		{tar.Header{Name: "data.bin", Typeflag: tar.TypeReg, Mode: 0o644, Size: 100}, "only ten b"},
 	})
-	if err := f.RestoreProject(ctx, "app", path); err == nil {
+	if err := f.RestoreProject(ctx, "app", path, nil); err == nil {
 		t.Fatal("restore of a short file succeeded")
 	}
 	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
@@ -391,7 +391,7 @@ func TestRestoreNeverWritesThroughALink(t *testing.T) {
 		{tar.Header{Name: "out", Typeflag: tar.TypeSymlink, Linkname: outside}, ""},
 		{tar.Header{Name: "out/pwned", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2}, "hi"},
 	})
-	if err := f.RestoreProject(ctx, "app", path); err == nil {
+	if err := f.RestoreProject(ctx, "app", path, nil); err == nil {
 		t.Fatal("restore of a file under a link entry succeeded")
 	}
 	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
@@ -420,7 +420,7 @@ func TestArchiveSkipsSockets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup of a project holding a socket: %v", err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil {
@@ -464,7 +464,7 @@ func TestRestoreRefusesUndeletableFilesBeforeChangingAnything(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) }) // #nosec G302 -- a directory
 
-	err = f.RestoreProject(ctx, "app", info.Path)
+	err = f.RestoreProject(ctx, "app", info.Path, nil)
 	if err == nil || !strings.Contains(err.Error(), "pgdata") {
 		t.Fatalf("restore = %v, want a refusal naming pgdata", err)
 	}
@@ -507,7 +507,7 @@ func TestRestoreRefusesLinksInsideLinks(t *testing.T) {
 			if err := f.WriteFile(ctx, "app", "compose.yaml", []byte("live"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.RestoreProject(ctx, "app", writeArchive(t, f, entries)); err == nil {
+			if err := f.RestoreProject(ctx, "app", writeArchive(t, f, entries), nil); err == nil {
 				t.Fatal("restore succeeded")
 			}
 			if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "live" {
@@ -533,7 +533,7 @@ func TestRestoreSkipsEmptyLinksPipesAndDevices(t *testing.T) {
 		{tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0o666, Devmajor: 1, Devminor: 3}, ""},
 		{tar.Header{Name: "disk", Typeflag: tar.TypeBlock, Mode: 0o660, Devmajor: 8}, ""},
 	})
-	if err := f.RestoreProject(ctx, "app", path); err != nil {
+	if err := f.RestoreProject(ctx, "app", path, nil); err != nil {
 		t.Fatalf("RestoreProject: %v", err)
 	}
 	if got, err := f.ReadFile(ctx, "app", "compose.yaml"); err != nil || string(got) != "restored" {
@@ -561,7 +561,7 @@ func TestArchiveSkipsPipes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup of a project holding a pipe: %v", err)
 	}
-	if err := f.RestoreProject(ctx, "app", info.Path); err != nil {
+	if err := f.RestoreProject(ctx, "app", info.Path, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "pipe")); !os.IsNotExist(err) {
@@ -588,7 +588,7 @@ func TestRestoreStopsOnCancel(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := f.RestoreProject(cancelled, "app", info.Path); !errors.Is(err, context.Canceled) {
+	if err := f.RestoreProject(cancelled, "app", info.Path, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("restore = %v, want context.Canceled", err)
 	}
 	if got, _ := f.ReadFile(ctx, "app", "compose.yaml"); string(got) != "live" {

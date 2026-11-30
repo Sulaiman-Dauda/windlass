@@ -12,7 +12,7 @@ import (
 
 const createBackup = `-- name: CreateBackup :one
 INSERT INTO backups (project_id, kind, destination) VALUES (?, ?, ?)
-RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths
+RETURNING id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes
 `
 
 type CreateBackupParams struct {
@@ -38,6 +38,7 @@ func (q *Queries) CreateBackup(ctx context.Context, arg CreateBackupParams) (Bac
 		&i.DbDump,
 		&i.DbDumpError,
 		&i.SkippedPaths,
+		&i.Volumes,
 	)
 	return i, err
 }
@@ -53,7 +54,7 @@ func (q *Queries) DeleteBackup(ctx context.Context, id int64) error {
 
 const finishBackup = `-- name: FinishBackup :exec
 UPDATE backups
-SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?,
+SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?
 `
@@ -66,6 +67,7 @@ type FinishBackupParams struct {
 	DbDump       sql.NullString
 	DbDumpError  sql.NullString
 	SkippedPaths string
+	Volumes      string
 	ID           int64
 }
 
@@ -78,13 +80,14 @@ func (q *Queries) FinishBackup(ctx context.Context, arg FinishBackupParams) erro
 		arg.DbDump,
 		arg.DbDumpError,
 		arg.SkippedPaths,
+		arg.Volumes,
 		arg.ID,
 	)
 	return err
 }
 
 const getBackup = `-- name: GetBackup :one
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ? AND b.id = ?
 `
@@ -111,12 +114,13 @@ func (q *Queries) GetBackup(ctx context.Context, arg GetBackupParams) (Backup, e
 		&i.DbDump,
 		&i.DbDumpError,
 		&i.SkippedPaths,
+		&i.Volumes,
 	)
 	return i, err
 }
 
 const getBackupSchedule = `-- name: GetBackupSchedule :one
-SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at FROM backup_schedules WHERE project_id = ?
+SELECT id, project_id, interval, destination, retention_count, enabled, last_run_at, skip_volumes FROM backup_schedules WHERE project_id = ?
 `
 
 func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (BackupSchedule, error) {
@@ -130,12 +134,13 @@ func (q *Queries) GetBackupSchedule(ctx context.Context, projectID int64) (Backu
 		&i.RetentionCount,
 		&i.Enabled,
 		&i.LastRunAt,
+		&i.SkipVolumes,
 	)
 	return i, err
 }
 
 const listBackupsForPrune = `-- name: ListBackupsForPrune :many
-SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths FROM backups
+SELECT id, project_id, kind, destination, path, size, status, error, created_at, finished_at, db_dump, db_dump_error, skipped_paths, volumes FROM backups
 WHERE project_id = ? AND status = 'done' AND destination = ?
 ORDER BY id DESC
 `
@@ -168,6 +173,7 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 			&i.DbDump,
 			&i.DbDumpError,
 			&i.SkippedPaths,
+			&i.Volumes,
 		); err != nil {
 			return nil, err
 		}
@@ -183,7 +189,7 @@ func (q *Queries) ListBackupsForPrune(ctx context.Context, arg ListBackupsForPru
 }
 
 const listDueSchedules = `-- name: ListDueSchedules :many
-SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, p.name AS project_name
+SELECT s.id, s.project_id, s.interval, s.destination, s.retention_count, s.enabled, s.last_run_at, s.skip_volumes, p.name AS project_name
 FROM backup_schedules s
 JOIN projects p ON p.id = s.project_id
 WHERE s.enabled = 1
@@ -197,6 +203,7 @@ type ListDueSchedulesRow struct {
 	RetentionCount int64
 	Enabled        int64
 	LastRunAt      sql.NullString
+	SkipVolumes    string
 	ProjectName    string
 }
 
@@ -217,6 +224,7 @@ func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, 
 			&i.RetentionCount,
 			&i.Enabled,
 			&i.LastRunAt,
+			&i.SkipVolumes,
 			&i.ProjectName,
 		); err != nil {
 			return nil, err
@@ -234,14 +242,14 @@ func (q *Queries) ListDueSchedules(ctx context.Context) ([]ListDueSchedulesRow, 
 
 const listLatestBackupProblems = `-- name: ListLatestBackupProblems :many
 SELECT p.name AS project_name, b.id, b.kind, b.status, b.error, b.db_dump, b.db_dump_error,
-    b.finished_at
+    b.volumes, b.finished_at
 FROM projects p
 JOIN backups b ON b.id = (
     SELECT l.id FROM backups l
     WHERE l.project_id = p.id AND l.status IN ('done', 'failed')
     ORDER BY l.id DESC LIMIT 1
 )
-WHERE b.status = 'failed' OR b.db_dump = 'failed'
+WHERE b.status = 'failed' OR b.db_dump = 'failed' OR b.volumes LIKE '%"status":"failed"%'
 ORDER BY p.name
 `
 
@@ -253,11 +261,12 @@ type ListLatestBackupProblemsRow struct {
 	Error       sql.NullString
 	DbDump      sql.NullString
 	DbDumpError sql.NullString
+	Volumes     string
 	FinishedAt  sql.NullString
 }
 
-// Projects whose most recent finished backup failed, or finished without
-// the database dump it should hold. A backup still running does not count,
+// Projects whose most recent finished backup failed, finished without the
+// database dump it should hold, or could not copy a volume whole. A backup still running does not count,
 // so the row stays until a later one finishes well.
 func (q *Queries) ListLatestBackupProblems(ctx context.Context) ([]ListLatestBackupProblemsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listLatestBackupProblems)
@@ -276,6 +285,7 @@ func (q *Queries) ListLatestBackupProblems(ctx context.Context) ([]ListLatestBac
 			&i.Error,
 			&i.DbDump,
 			&i.DbDumpError,
+			&i.Volumes,
 			&i.FinishedAt,
 		); err != nil {
 			return nil, err
@@ -292,7 +302,7 @@ func (q *Queries) ListLatestBackupProblems(ctx context.Context) ([]ListLatestBac
 }
 
 const listProjectBackups = `-- name: ListProjectBackups :many
-SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths FROM backups b
+SELECT b.id, b.project_id, b.kind, b.destination, b.path, b.size, b.status, b.error, b.created_at, b.finished_at, b.db_dump, b.db_dump_error, b.skipped_paths, b.volumes FROM backups b
 JOIN projects p ON p.id = b.project_id
 WHERE p.name = ?
 ORDER BY b.id DESC
@@ -322,6 +332,7 @@ func (q *Queries) ListProjectBackups(ctx context.Context, name string) ([]Backup
 			&i.DbDump,
 			&i.DbDumpError,
 			&i.SkippedPaths,
+			&i.Volumes,
 		); err != nil {
 			return nil, err
 		}
@@ -334,6 +345,24 @@ func (q *Queries) ListProjectBackups(ctx context.Context, name string) ([]Backup
 		return nil, err
 	}
 	return items, nil
+}
+
+const setBackupScheduleSkipVolumes = `-- name: SetBackupScheduleSkipVolumes :exec
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
+VALUES (?, 'daily', 'local', 7, 0, ?)
+ON CONFLICT(project_id) DO UPDATE SET skip_volumes = excluded.skip_volumes
+`
+
+type SetBackupScheduleSkipVolumesParams struct {
+	ProjectID   int64
+	SkipVolumes string
+}
+
+// The schedule row is made with the defaults when there is none, so a
+// project can leave volumes out before it has a schedule.
+func (q *Queries) SetBackupScheduleSkipVolumes(ctx context.Context, arg SetBackupScheduleSkipVolumesParams) error {
+	_, err := q.db.ExecContext(ctx, setBackupScheduleSkipVolumes, arg.ProjectID, arg.SkipVolumes)
+	return err
 }
 
 const touchScheduleRun = `-- name: TouchScheduleRun :exec
@@ -372,6 +401,40 @@ func (q *Queries) UpsertBackupSchedule(ctx context.Context, arg UpsertBackupSche
 		arg.Destination,
 		arg.RetentionCount,
 		arg.Enabled,
+	)
+	return err
+}
+
+const upsertBackupScheduleWithSkipVolumes = `-- name: UpsertBackupScheduleWithSkipVolumes :exec
+INSERT INTO backup_schedules (project_id, interval, destination, retention_count, enabled, skip_volumes)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(project_id) DO UPDATE SET
+    interval = excluded.interval,
+    destination = excluded.destination,
+    retention_count = excluded.retention_count,
+    enabled = excluded.enabled,
+    skip_volumes = excluded.skip_volumes
+`
+
+type UpsertBackupScheduleWithSkipVolumesParams struct {
+	ProjectID      int64
+	Interval       string
+	Destination    string
+	RetentionCount int64
+	Enabled        int64
+	SkipVolumes    string
+}
+
+// One write, so a schedule and its volume opt-outs change together or not
+// at all.
+func (q *Queries) UpsertBackupScheduleWithSkipVolumes(ctx context.Context, arg UpsertBackupScheduleWithSkipVolumesParams) error {
+	_, err := q.db.ExecContext(ctx, upsertBackupScheduleWithSkipVolumes,
+		arg.ProjectID,
+		arg.Interval,
+		arg.Destination,
+		arg.RetentionCount,
+		arg.Enabled,
+		arg.SkipVolumes,
 	)
 	return err
 }
