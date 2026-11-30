@@ -17,6 +17,14 @@ Update those by hand with `install.sh --binary` after verifying the release, and
 `WINDLASS_NO_SELF_UPDATE=1` to take the button out of the panel. Building from source needs
 Go 1.27.
 
+Restore a backup taken on v0.64 only with v0.64 or later. Backups now copy the project's
+named volumes, can be encrypted, and leave a database's own files out when there is a dump.
+A Windlass older than v0.64, such as `windlass.previous` after a rollback, does not know
+this: it writes the copied volumes into the project as plain files under
+`.windlass/volumes`, drops symbolic links, replaces the whole project directory, database
+files included, and cannot open an encrypted backup at all. Backups taken before v0.64
+restore on v0.64 as before.
+
 ## v0.62
 
 Docker storage clean-up is on by default. After the first successful deployment on v0.62,
