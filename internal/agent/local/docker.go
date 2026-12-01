@@ -648,6 +648,8 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 	if strings.HasPrefix(host, "-") {
 		return fmt.Errorf("invalid registry host")
 	}
+	// #nosec G204 -- host is passed as one argv (no shell), and option-like
+	// hosts are rejected above.
 	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, "logout", host)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
