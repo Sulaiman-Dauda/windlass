@@ -19,8 +19,8 @@ A Compose control plane that does not own your containers.
   what Windlass will and will not touch
 - [Staging](./staging.md), a copy of a project that pushes reach first, promotion, and what
   a staging copy does and does not keep away from live
-- [Backups and restore](./backups-and-restore.md), archives, database dumps, S3 and what a
-  restore does not do
+- [Backups and restore](./backups-and-restore.md), archives, named volumes, database dumps and
+  the check that a dump restores, encryption with age, S3, and what a restore does not do
 - [Alerts](./alerts.md), webhook, ntfy, Discord, Slack and email channels, retries, and the
   addresses Windlass will not send to
 - [Users and access](./users-and-access.md), roles, TOTP, OAuth sign-in and the privilege
