@@ -36,8 +36,10 @@ func testService(t *testing.T) *Service {
 // recordingDocker stands in for the host, so a test never needs a real daemon
 // or a real token.
 type recordingDocker struct {
-	logins []login
-	fail   error
+	logins     []login
+	logouts    []string
+	fail       error
+	logoutFail error
 }
 
 type login struct{ host, username, secret string }
@@ -47,6 +49,14 @@ func (r *recordingDocker) RegistryLogin(_ context.Context, host, username, secre
 		return r.fail
 	}
 	r.logins = append(r.logins, login{host, username, secret})
+	return nil
+}
+
+func (r *recordingDocker) RegistryLogout(_ context.Context, host string) error {
+	if r.logoutFail != nil {
+		return r.logoutFail
+	}
+	r.logouts = append(r.logouts, host)
 	return nil
 }
 
@@ -201,6 +211,28 @@ func TestApplyDoesNothingWhenNothingIsConfigured(t *testing.T) {
 	}
 	if len(docker.logins) != 0 {
 		t.Errorf("logged in %d times with nothing configured", len(docker.logins))
+	}
+}
+
+func TestRemoveKeepsCredentialWhenLogoutFails(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	docker := &recordingDocker{logoutFail: errors.New("credential helper could not erase credentials")}
+	if err := s.Remove(ctx, credential.ID, docker); err == nil {
+		t.Fatal("remove succeeded even though logout failed")
+	}
+
+	creds, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(creds) != 1 || creds[0].ID != credential.ID {
+		t.Fatalf("credential was deleted despite logout failure: %+v", creds)
 	}
 }
 
