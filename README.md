@@ -115,7 +115,8 @@ accounts require a platform backup.
 - Raw file editing plus individual or bulk-paste environment variable editing
 - Compose-native CPU/memory limit visibility and application readiness checks
 - Container logs, browser terminal, host/container metrics, and image cleanup
-- Local and S3-compatible backups with optional schedules
+- Local and S3-compatible backups of the project folder, its named volumes and a database
+  dump, with optional schedules, age encryption and a check that the dump restores
 - Local users, roles, TOTP, and optional GitHub or Google sign-in
 - Personal API tokens for scripts and CI: read only, deploy only, deploy and edit, or admin
 - An [MCP server](docs/mcp.md) for AI agents: Claude Code, Cursor, VS Code or Codex can read

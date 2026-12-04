@@ -119,14 +119,14 @@ is sent back to the panel with a five-minute ticket and finishes at
 
 ## Shape of it
 
-Eighty-eight paths in the OpenAPI spec, grouped roughly as:
+A hundred and six paths in the OpenAPI spec, grouped roughly as:
 
 | Group | Examples |
 | --- | --- |
 | Projects | `GET/POST /projects`, `GET/PUT /projects/{name}/files/{path}`, `GET/PUT /projects/{name}/env` |
 | Deployments | `GET/POST /projects/{name}/deployments`, `POST /projects/{name}/deployments/{number}/rollback` |
 | Domains | `GET/POST /projects/{name}/domains`, `GET /projects/{name}/domains/check`, `DELETE /projects/{name}/domains/{hostname}` |
-| Backups | `GET/POST /projects/{name}/backups`, `POST /projects/{name}/backups/{id}/restore`, `GET/PUT /projects/{name}/backups/schedule` |
+| Backups | `GET/POST /projects/{name}/backups`, `POST /projects/{name}/backups/{id}/restore`, `GET/PUT /projects/{name}/backups/schedule`, `GET/PUT/DELETE /system/backups/encryption`, `POST /system/backups/encryption/check`, `GET/PUT /system/backups/settings` |
 | Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/drift`, `GET /projects/{name}/terminal` |
 | Platform | `GET /system/metrics`, `GET /system/attention`, `GET/PUT /system/docker/cleanup`, `GET /system/preflight`, `GET/POST /system/update`, `GET /proxy/status`, `GET /events` |
 | Access | `GET/POST /users`, `PUT /users/{id}/role`, `POST /auth/totp/setup`, `GET/POST /auth/tokens` |
