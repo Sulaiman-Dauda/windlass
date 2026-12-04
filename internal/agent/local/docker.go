@@ -656,6 +656,10 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 		return fmt.Errorf("docker logout %s: %w: %s",
 			host, err, strings.TrimSpace(string(output)))
 	}
+	if strings.Contains(string(output), "WARNING: could not erase credentials") {
+		return fmt.Errorf("docker logout %s: credentials could not be erased: %s",
+			host, strings.TrimSpace(string(output)))
+	}
 	return nil
 }
 

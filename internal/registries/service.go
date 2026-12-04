@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/windlass-dev/windlass/internal/secrets"
 	"github.com/windlass-dev/windlass/internal/store/db"
@@ -30,6 +31,7 @@ type Service struct {
 	q      *db.Queries
 	box    *secrets.Box
 	logger *slog.Logger
+	mu     sync.Mutex
 }
 
 func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
@@ -113,6 +115,9 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 // the admin can retry. The reverse order would leave a row whose host is logged
 // in with nothing saying so, and the retry would find no row to log out.
 func (s *Service) Remove(ctx context.Context, id int64, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	rows, err := s.q.ListRegistryCredentials(ctx)
 	if err != nil {
 		return err
@@ -138,6 +143,9 @@ func (s *Service) Remove(ctx context.Context, id int64, docker Registrar) error 
 // token has expired should still leave the other working, and the deployment
 // that needs the broken one will say so in its own words when the pull fails.
 func (s *Service) Apply(ctx context.Context, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	rows, err := s.q.ListRegistryCredentials(ctx)
 	if err != nil {
 		return err
@@ -182,6 +190,9 @@ func (s *Service) Apply(ctx context.Context, docker Registrar) error {
 // screen shows "never signed in" against it, which is a visible thing somebody
 // can fix, where storing nothing looks like the feature never ran.
 func (s *Service) FillFrom(ctx context.Context, host, username, secret string, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	host = NormaliseHost(host)
 	existing, err := s.q.GetRegistryCredential(ctx, host)
 	if err == nil && existing.VerifiedAt.Valid {

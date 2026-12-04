@@ -214,6 +214,28 @@ func TestApplyDoesNothingWhenNothingIsConfigured(t *testing.T) {
 	}
 }
 
+func TestRemoveKeepsCredentialWhenLogoutFails(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	docker := &recordingDocker{logoutFail: errors.New("credential helper could not erase credentials")}
+	if err := s.Remove(ctx, credential.ID, docker); err == nil {
+		t.Fatal("remove succeeded even though logout failed")
+	}
+
+	creds, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(creds) != 1 || creds[0].ID != credential.ID {
+		t.Fatalf("credential was deleted despite logout failure: %+v", creds)
+	}
+}
+
 func TestMissingNamesOnlyRegistriesThatNeedOne(t *testing.T) {
 	s := testService(t)
 	ctx := context.Background()
