@@ -121,3 +121,61 @@ func TestMissingDirectoryDoesNotDeletePlatformHistory(t *testing.T) {
 		t.Fatalf("deployment history was destroyed: %+v, %v", deployments, err)
 	}
 }
+
+// A crash can leave a manifest renamed into place with no bytes in it (#198).
+// It holds nothing to lose, so startup rebuilds it from the index, the same as
+// a missing one, instead of refusing to start.
+func TestReconcileRebuildsAnEmptyManifest(t *testing.T) {
+	ctx := context.Background()
+	ag := fake.New()
+	ag.Files["app"] = map[string][]byte{
+		"compose.yaml": []byte("services:\n  web:\n    image: nginx:alpine\n"),
+		manifestFile:   []byte(`{"version":1,"source":"git","git_repo":"https://example.com/acme/app.git","git_branch":"main","domains":[]}`),
+	}
+	service, queries := testService(t, ag)
+	if err := service.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ag.Files["app"][manifestFile] = []byte{}
+	if err := service.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile with an empty manifest: %v", err)
+	}
+	m, err := service.readManifest(ctx, "app")
+	if err != nil {
+		t.Fatalf("manifest not rebuilt: %v", err)
+	}
+	if m.Source != "git" || m.GitRepo != "https://example.com/acme/app.git" {
+		t.Fatalf("rebuilt manifest = %+v", m)
+	}
+	if _, err := queries.GetProjectByName(ctx, "app"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// One project whose manifest cannot be read must not stop the panel or the
+// other projects. The file is left as it is: it may be a hand edit with a typo,
+// and the filesystem, not the index, is authoritative.
+func TestReconcileSkipsAnUnreadableManifest(t *testing.T) {
+	ctx := context.Background()
+	ag := fake.New()
+	broken := []byte(`{"version":1,"source":`)
+	ag.Files["broken"] = map[string][]byte{
+		"compose.yaml": []byte("services:\n  web:\n    image: nginx:alpine\n"),
+		manifestFile:   broken,
+	}
+	ag.Files["fine"] = map[string][]byte{
+		"compose.yaml": []byte("services:\n  web:\n    image: nginx:alpine\n"),
+		manifestFile:   []byte(`{"version":1,"source":"manual","domains":[]}`),
+	}
+	service, queries := testService(t, ag)
+	if err := service.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if _, err := queries.GetProjectByName(ctx, "fine"); err != nil {
+		t.Fatalf("other project not indexed: %v", err)
+	}
+	if got := string(ag.Files["broken"][manifestFile]); got != string(broken) {
+		t.Fatalf("unreadable manifest was rewritten to %q", got)
+	}
+}

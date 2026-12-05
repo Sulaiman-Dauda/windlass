@@ -35,7 +35,10 @@ The project directory is authoritative:
   branch, auto-deploy choice, and domain mappings.
 
 `projects.Service.Reconcile` scans directories containing a Compose file, creates a manifest
-for installations that predate it, and upserts the project/domain index. Missing directories
+for installations that predate it, and upserts the project/domain index. An empty manifest,
+which a crash can leave behind, is rebuilt from the index like a missing one. A manifest that
+cannot be read is logged and skipped, never rewritten, so one bad file cannot stop the panel
+starting. Missing directories
 are hidden rather than cascade-deleted so temporary mount failures do not erase platform
 history. An explicitly requested project deletion removes both the directory and its platform
 records.
