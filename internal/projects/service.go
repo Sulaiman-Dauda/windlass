@@ -4,6 +4,7 @@
 package projects
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -191,7 +192,13 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	}
 	for _, name := range names {
 		manifest, err := s.readManifest(ctx, name)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, errEmptyManifest) {
+			// A crash can leave a manifest renamed into place with no bytes
+			// in it (#198). It holds nothing to lose, so rebuild it like a
+			// missing one rather than refuse to start.
+			s.logger.Warn("project manifest was empty, rebuilt from the index", "project", name)
+		}
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errEmptyManifest) {
 			manifest = Manifest{Version: 1, Source: "manual", Domains: []DomainConfig{}}
 			if existing, getErr := s.q.GetProjectByName(ctx, name); getErr == nil {
 				manifest.Source = existing.Source
@@ -210,7 +217,12 @@ func (s *Service) Reconcile(ctx context.Context) error {
 				return err
 			}
 		} else if err != nil {
-			return fmt.Errorf("read %s/%s: %w", name, manifestFile, err)
+			// One unreadable manifest must not stop the panel and every other
+			// project with it. Leave the file alone: it may be a hand edit
+			// with a typo, and the file, not the index, is authoritative.
+			s.logger.Warn("project skipped: its manifest cannot be read. Fix or delete it and rescan",
+				"project", name, "file", manifestFile, "error", err)
+			continue
 		}
 		if manifest.Source == "" {
 			manifest.Source = "manual"
@@ -309,10 +321,17 @@ func boolInt(value bool) int64 {
 	return 0
 }
 
+// errEmptyManifest is a manifest file with nothing in it, which is what a
+// crash between a rename and the next disk flush can leave behind.
+var errEmptyManifest = errors.New("manifest file is empty")
+
 func (s *Service) readManifest(ctx context.Context, project string) (Manifest, error) {
 	data, err := s.agent.FS().ReadFile(ctx, project, manifestFile)
 	if err != nil {
 		return Manifest{}, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return Manifest{}, errEmptyManifest
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
