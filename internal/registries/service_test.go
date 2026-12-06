@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/windlass-dev/windlass/migrations"
 
@@ -40,6 +41,28 @@ type recordingDocker struct {
 	logouts    []string
 	fail       error
 	logoutFail error
+}
+
+type blockingLoginDocker struct {
+	loginStarted chan struct{}
+	releaseLogin chan struct{}
+	loginDone    chan struct{}
+}
+
+func (d *blockingLoginDocker) RegistryLogin(context.Context, string, string, string) error {
+	close(d.loginStarted)
+	<-d.releaseLogin
+	close(d.loginDone)
+	return nil
+}
+
+func (d *blockingLoginDocker) RegistryLogout(context.Context, string) error {
+	select {
+	case <-d.loginDone:
+		return nil
+	default:
+		return errors.New("logout raced with registry login")
+	}
 }
 
 type login struct{ host, username, secret string }
@@ -233,6 +256,69 @@ func TestRemoveKeepsCredentialWhenLogoutFails(t *testing.T) {
 	}
 	if len(creds) != 1 || creds[0].ID != credential.ID {
 		t.Fatalf("credential was deleted despite logout failure: %+v", creds)
+	}
+}
+
+func TestRemoveWaitsForConcurrentApply(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	docker := &blockingLoginDocker{
+		loginStarted: make(chan struct{}),
+		releaseLogin: make(chan struct{}),
+		loginDone:    make(chan struct{}),
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(docker.releaseLogin)
+		}
+	}()
+	applyDone := make(chan error, 1)
+	go func() { applyDone <- s.Apply(ctx, docker) }()
+	<-docker.loginStarted
+
+	removeStarted := make(chan struct{})
+	removeDone := make(chan error, 1)
+	go func() {
+		close(removeStarted)
+		removeDone <- s.Remove(ctx, credential.ID, docker)
+	}()
+	<-removeStarted
+
+	removeFinishedEarly := false
+	var removeErr error
+	select {
+	case removeErr = <-removeDone:
+		removeFinishedEarly = true
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(docker.releaseLogin)
+	released = true
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !removeFinishedEarly {
+		removeErr = <-removeDone
+	}
+	if removeFinishedEarly {
+		t.Fatalf("Remove ran while Apply was logging in: %v", removeErr)
+	}
+	if removeErr != nil {
+		t.Fatalf("remove: %v", removeErr)
+	}
+
+	creds, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(creds) != 0 {
+		t.Fatalf("credential remained after logout: %+v", creds)
 	}
 }
 
