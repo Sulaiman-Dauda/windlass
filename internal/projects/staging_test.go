@@ -333,3 +333,37 @@ func TestHealthURLsOnHosts(t *testing.T) {
 		t.Errorf("issues = %+v", issues)
 	}
 }
+
+// A staging's password lives only in its manifest. If a crash empties that
+// file, rebuilding it from the index would drop the password and the staging
+// link and serve a copy of live data in the open, so it is left for an
+// operator and its routes fail closed (#198).
+func TestReconcileLeavesAnEmptyStagingManifest(t *testing.T) {
+	ctx := context.Background()
+	s, ag := newStagingFixture(t)
+	if _, err := s.CreateStagingCopy(ctx, CopyReq{Live: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	protect, err := NewStagingProtect("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetStagingProtect(ctx, "app-staging", protect); err != nil {
+		t.Fatal(err)
+	}
+
+	ag.Files["app-staging"][manifestFile] = []byte{}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if got := ag.Files["app-staging"][manifestFile]; len(got) != 0 {
+		t.Fatalf("empty staging manifest was rewritten to %s", got)
+	}
+	p, err := s.q.GetProjectByName(ctx, "app-staging")
+	if err != nil || p.StagingOf.String != "app" {
+		t.Fatalf("staging link = %q, %v", p.StagingOf.String, err)
+	}
+	if auth, err := s.StagingProtection(ctx, "app-staging"); err == nil {
+		t.Fatalf("staging protection = %+v with no error, want an error so routes fail closed", auth)
+	}
+}
