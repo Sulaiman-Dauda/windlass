@@ -167,6 +167,12 @@ func (f fsLocal) WriteFile(ctx context.Context, project, rel string, data []byte
 		tmp.Close()
 		return err
 	}
+	// Flush the bytes before the rename. Without it a crash can leave the
+	// new name pointing at an empty file (#198).
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -175,7 +181,24 @@ func (f fsLocal) WriteFile(ctx context.Context, project, rel string, data []byte
 			return err
 		}
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// syncDir flushes a directory so a rename into it survives a crash. It is
+// best effort: the rename has already happened and the file's bytes are on
+// disk, and some filesystems (and Windows) refuse to sync a directory.
+func syncDir(dir string) {
+	// dir is the parent of a path resolve() has already confined to the project.
+	d, err := os.Open(filepath.Clean(dir))
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func (f fsLocal) List(ctx context.Context, project, rel string) ([]agent.FileInfo, error) {
