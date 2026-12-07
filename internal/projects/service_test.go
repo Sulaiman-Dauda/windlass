@@ -14,6 +14,7 @@ import (
 	"github.com/windlass-dev/windlass/internal/store"
 	"github.com/windlass-dev/windlass/internal/store/db"
 	"github.com/windlass-dev/windlass/migrations"
+	"strings"
 )
 
 func testService(t *testing.T, ag *fake.Fake) (*Service, *db.Queries) {
@@ -169,8 +170,16 @@ func TestReconcileSkipsAnUnreadableManifest(t *testing.T) {
 		manifestFile:   []byte(`{"version":1,"source":"manual","domains":[]}`),
 	}
 	service, queries := testService(t, ag)
-	if err := service.Reconcile(ctx); err != nil {
-		t.Fatalf("reconcile: %v", err)
+	var logs bytes.Buffer
+	service.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	// List runs Reconcile on every page load, so the warning must not repeat.
+	for range 3 {
+		if err := service.Reconcile(ctx); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	if n := strings.Count(logs.String(), "project skipped"); n != 1 {
+		t.Fatalf("skip warning logged %d times, want 1:\n%s", n, logs.String())
 	}
 	if _, err := queries.GetProjectByName(ctx, "fine"); err != nil {
 		t.Fatalf("other project not indexed: %v", err)

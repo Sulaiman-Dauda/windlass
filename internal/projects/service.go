@@ -64,6 +64,10 @@ type Service struct {
 	bus         *events.Bus
 	logger      *slog.Logger
 	reconcileMu sync.Mutex
+	// skipped holds the last warning per project Reconcile passed over, so
+	// List, which reconciles on every page load, does not repeat it.
+	// Guarded by reconcileMu.
+	skipped map[string]string
 }
 
 func New(q *db.Queries, ag agent.Agent, box *secrets.Box, bus *events.Bus, logger *slog.Logger) *Service {
@@ -191,16 +195,17 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("scan projects directory: %w", err)
 	}
 	for _, name := range names {
-		manifest, err := s.readManifest(ctx, name)
-		if errors.Is(err, errEmptyManifest) {
-			// A crash can leave a manifest renamed into place with no bytes
-			// in it (#198). It holds nothing to lose, so rebuild it like a
-			// missing one rather than refuse to start.
-			s.logger.Warn("project manifest was empty, rebuilt from the index", "project", name)
-		}
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errEmptyManifest) {
+		manifest, readErr := s.readManifest(ctx, name)
+		if errors.Is(readErr, fs.ErrNotExist) || errors.Is(readErr, errEmptyManifest) {
 			manifest = Manifest{Version: 1, Source: "manual", Domains: []DomainConfig{}}
 			if existing, getErr := s.q.GetProjectByName(ctx, name); getErr == nil {
+				if existing.StagingOf.Valid {
+					// A staging's password lives only in its manifest, so a
+					// rebuild would serve a copy of live data in the open.
+					// Leave it: its routes fail closed until it is restored.
+					s.warnSkipped(name, "project skipped: a staging's manifest is missing or empty and its password cannot be rebuilt. Restore the file or recreate the staging", readErr)
+					continue
+				}
 				manifest.Source = existing.Source
 				manifest.GitRepo = existing.GitRepo.String
 				manifest.GitBranch = existing.GitBranch.String
@@ -214,16 +219,22 @@ func (s *Service) Reconcile(ctx context.Context) error {
 				}
 			}
 			if err := s.writeManifest(ctx, name, manifest); err != nil {
-				return err
+				s.warnSkipped(name, "project skipped: its manifest is missing or empty and could not be rewritten", err)
+				continue
 			}
-		} else if err != nil {
+			if errors.Is(readErr, errEmptyManifest) {
+				// A crash can leave a manifest renamed into place with no
+				// bytes in it (#198). It held nothing to lose.
+				s.logger.Warn("project manifest was empty, rebuilt from the index", "project", name)
+			}
+		} else if readErr != nil {
 			// One unreadable manifest must not stop the panel and every other
 			// project with it. Leave the file alone: it may be a hand edit
 			// with a typo, and the file, not the index, is authoritative.
-			s.logger.Warn("project skipped: its manifest cannot be read. Fix or delete it and rescan",
-				"project", name, "file", manifestFile, "error", err)
+			s.warnSkipped(name, "project skipped: its manifest cannot be read. Fix or delete it and rescan", readErr)
 			continue
 		}
+		delete(s.skipped, name)
 		if manifest.Source == "" {
 			manifest.Source = "manual"
 		}
@@ -319,6 +330,20 @@ func boolInt(value bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// warnSkipped logs a project Reconcile passed over, once until its state
+// changes. The caller holds reconcileMu.
+func (s *Service) warnSkipped(name, msg string, err error) {
+	key := msg + ": " + err.Error()
+	if s.skipped[name] == key {
+		return
+	}
+	if s.skipped == nil {
+		s.skipped = map[string]string{}
+	}
+	s.skipped[name] = key
+	s.logger.Warn(msg, "project", name, "file", manifestFile, "error", err)
 }
 
 // errEmptyManifest is a manifest file with nothing in it, which is what a
