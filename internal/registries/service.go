@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/windlass-dev/windlass/internal/secrets"
 	"github.com/windlass-dev/windlass/internal/store/db"
@@ -43,6 +44,10 @@ func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
 // Narrower than agent.DockerAgent on purpose: a credential store has no
 // business being handed container logs and image pruning, and a test should not
 // have to implement eleven methods to check that a login happened.
+// registryLoginTimeout bounds one docker login. Apply holds the lock across every
+// login, so this is also the longest a deploy can hold up a save or a delete per host.
+const registryLoginTimeout = 60 * time.Second
+
 type Registrar interface {
 	RegistryLogin(ctx context.Context, host, username, secret string) error
 	RegistryLogout(ctx context.Context, host string) error
@@ -71,7 +76,16 @@ func NormaliseHost(raw string) string {
 	return host
 }
 
+// Upsert stores a credential. It takes the lock, so a save cannot land between
+// Remove's list and its delete and be removed with the row it just updated.
 func (s *Service) Upsert(ctx context.Context, host, username, secret string) (Credential, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.upsert(ctx, host, username, secret)
+}
+
+// upsert is Upsert without the lock, for callers that already hold s.mu.
+func (s *Service) upsert(ctx context.Context, host, username, secret string) (Credential, error) {
 	host = NormaliseHost(host)
 	username = strings.TrimSpace(username)
 	if host == "" || username == "" || secret == "" {
@@ -158,7 +172,12 @@ func (s *Service) Apply(ctx context.Context, docker Registrar) error {
 			failures = append(failures, fmt.Sprintf("%s: could not decrypt the stored token", row.Host))
 			continue
 		}
-		if err := docker.RegistryLogin(ctx, row.Host, row.Username, string(secret)); err != nil {
+		// One slow registry must not hold the lock, and so every save and delete, for
+		// longer than a bounded login.
+		loginCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+		err = docker.RegistryLogin(loginCtx, row.Host, row.Username, string(secret))
+		cancel()
+		if err != nil {
 			s.logger.Warn("registry login failed", "host", row.Host, "error", err)
 			failures = append(failures, fmt.Sprintf("%s: %v", row.Host, err))
 			continue
@@ -199,7 +218,7 @@ func (s *Service) FillFrom(ctx context.Context, host, username, secret string, d
 		return nil
 	}
 
-	if _, err := s.Upsert(ctx, host, username, secret); err != nil {
+	if _, err := s.upsert(ctx, host, username, secret); err != nil {
 		return err
 	}
 	// Reported, not returned: connecting a repository must not fail because the

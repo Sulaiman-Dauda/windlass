@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -648,9 +651,15 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 	if strings.HasPrefix(host, "-") {
 		return fmt.Errorf("invalid registry host")
 	}
+	// Docker Hub's login is stored under its index URL, which `docker logout docker.io`
+	// does not reach on current Docker; a bare `docker logout` does.
+	args := []string{"logout", host}
+	if isDockerHub(host) {
+		args = []string{"logout"}
+	}
 	// #nosec G204 -- host is passed as one argv (no shell), and option-like
 	// hosts are rejected above.
-	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, "logout", host)
+	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("docker logout %s: %w: %s",
@@ -660,7 +669,71 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 		return fmt.Errorf("docker logout %s: credentials could not be erased: %s",
 			host, strings.TrimSpace(string(output)))
 	}
+	// Docker can exit 0 with the token still stored (a credential helper that
+	// failed to erase), so the config is the proof, not the exit code.
+	if still, err := storedLogin(host); err != nil {
+		return fmt.Errorf("docker logout %s: could not read the Docker config to check: %w", host, err)
+	} else if still {
+		return fmt.Errorf("docker logout %s: the login is still stored in the Docker config", host)
+	}
 	return nil
+}
+
+// isDockerHub is true for the hosts whose login Docker keys under its index URL.
+func isDockerHub(host string) bool {
+	switch normaliseAuthKey(host) {
+	case "docker.io", "index.docker.io", "registry-1.docker.io":
+		return true
+	}
+	return false
+}
+
+// normaliseAuthKey reduces a host or an auths key to its bare host name, so
+// "https://index.docker.io/v1/" and "docker.io" compare equal after this.
+func normaliseAuthKey(key string) string {
+	key = strings.TrimSpace(key)
+	key = strings.TrimPrefix(strings.TrimPrefix(key, "https://"), "http://")
+	if i := strings.IndexByte(key, '/'); i >= 0 {
+		key = key[:i]
+	}
+	key = strings.ToLower(key)
+	if key == "index.docker.io" {
+		return "docker.io"
+	}
+	return key
+}
+
+// storedLogin reports whether the Docker config still holds a login for host.
+// The config is $DOCKER_CONFIG/config.json, or ~/.docker/config.json.
+func storedLogin(host string) (bool, error) {
+	dir := os.Getenv("DOCKER_CONFIG")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false, err
+		}
+		dir = filepath.Join(home, ".docker")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var cfg struct {
+		Auths map[string]json.RawMessage `json:"auths"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false, err
+	}
+	want := normaliseAuthKey(host)
+	for key := range cfg.Auths {
+		if normaliseAuthKey(key) == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // copyHelperImage runs CopyVolume. It is pinned by digest so the copy is the

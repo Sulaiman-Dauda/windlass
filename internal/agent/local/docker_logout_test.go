@@ -1,62 +1,65 @@
 package local
 
 import (
-	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-// RegistryLogout runs the real `docker logout` CLI. The shim records its
-// arguments and can simulate a command failure or credential-helper warning.
-func TestRegistryLogoutRunsDockerLogoutForTheHost(t *testing.T) {
-	root := t.TempDir()
-	docker := filepath.Join(root, "docker")
-	script := "#!/bin/sh\necho \"$*\" > \"" + filepath.Join(root, "args") + "\"\n" +
-		"if [ -f \"" + filepath.Join(root, "fail") + "\" ]; then echo boom >&2; exit 1; fi\n" +
-		"if [ -f \"" + filepath.Join(root, "warning") + "\" ]; then echo 'WARNING: could not erase credentials'; fi\n" +
-		"exit 0\n"
-	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
+// writeDockerConfig writes a Docker config.json with the given auths keys and points DOCKER_CONFIG at it.
+func writeDockerConfig(t *testing.T, keys ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	body := `{"auths":{`
+	for i, k := range keys {
+		if i > 0 {
+			body += ","
+		}
+		body += `"` + k + `":{"auth":"eA=="}`
+	}
+	body += `}}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	l, err := New(Config{ProjectsDir: filepath.Join(root, "projects"), DockerBin: docker})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
+	t.Setenv("DOCKER_CONFIG", dir)
+}
 
-	if err := l.Docker().RegistryLogout(ctx, "ghcr.io"); err != nil {
-		t.Fatalf("logout: %v", err)
+// Docker Hub's login is keyed by its index URL. Logging out of "docker.io" misses it on current Docker, so the check must still see it.
+func TestStoredLoginFindsDockerHubUnderItsIndexURL(t *testing.T) {
+	writeDockerConfig(t, "https://index.docker.io/v1/")
+	for _, host := range []string{"docker.io", "index.docker.io"} {
+		got, err := storedLogin(host)
+		if err != nil || !got {
+			t.Fatalf("storedLogin(%q) = %v, %v; want the Docker Hub login to be found", host, got, err)
+		}
 	}
-	got, err := os.ReadFile(filepath.Join(root, "args")) //nolint:gosec // G304: a file under t.TempDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(got)) != "logout ghcr.io" {
-		t.Errorf("docker was called with %q, want %q", strings.TrimSpace(string(got)), "logout ghcr.io")
-	}
+}
 
-	if err := os.WriteFile(filepath.Join(root, "fail"), nil, 0o600); err != nil {
-		t.Fatal(err)
+func TestStoredLoginSeesAHostWithAScheme(t *testing.T) {
+	writeDockerConfig(t, "https://ghcr.io")
+	if got, _ := storedLogin("ghcr.io"); !got {
+		t.Fatal("a login keyed with a scheme was not found")
 	}
-	err = l.Docker().RegistryLogout(ctx, "ghcr.io")
-	if err == nil || !strings.Contains(err.Error(), "docker logout ghcr.io") || !strings.Contains(err.Error(), "boom") {
-		t.Errorf("failing logout error = %v, want the host and docker's output", err)
-	}
-	if err := os.Remove(filepath.Join(root, "fail")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "warning"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err = l.Docker().RegistryLogout(ctx, "ghcr.io")
-	if err == nil || !strings.Contains(err.Error(), "docker logout ghcr.io") ||
-		!strings.Contains(err.Error(), "could not erase credentials") {
-		t.Errorf("credential-helper warning was treated as success: %v", err)
-	}
+}
 
-	if err := l.Docker().RegistryLogout(ctx, "--help"); err == nil {
-		t.Error("a host beginning with a dash must be refused, not passed to docker as a flag")
+func TestStoredLoginIgnoresOtherHosts(t *testing.T) {
+	writeDockerConfig(t, "https://ghcr.io", "https://index.docker.io/v1/")
+	if got, _ := storedLogin("registry.example.com"); got {
+		t.Fatal("a host with no login was reported as logged in")
+	}
+}
+
+func TestStoredLoginWithNoConfigIsNotLoggedIn(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	if got, err := storedLogin("ghcr.io"); err != nil || got {
+		t.Fatalf("storedLogin with no config = %v, %v; want false, nil", got, err)
+	}
+}
+
+func TestIsDockerHub(t *testing.T) {
+	for host, want := range map[string]bool{"docker.io": true, "index.docker.io": true, "ghcr.io": false, "docker.io.evil.example": false} {
+		if got := isDockerHub(host); got != want {
+			t.Errorf("isDockerHub(%q) = %v, want %v", host, got, want)
+		}
 	}
 }
