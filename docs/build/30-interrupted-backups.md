@@ -3,6 +3,14 @@
 Status: built 09/12/2026 on `fix/v065-pending`, step 3 of #191 only, approved by Pablo on
 09/12/2026. Not part of the MCP scaffold.
 
+## Touches
+
+- `cmd/windlass/main.go`
+- `internal/backups/service.go`
+- `internal/backups/service_test.go`
+- `internal/store/queries/backups.sql`
+- `internal/store/db/backups.sql.go`
+
 ## Fills
 
 - `internal/store/queries/backups.sql`: `FailInterruptedBackups` sets every `pending` backup
