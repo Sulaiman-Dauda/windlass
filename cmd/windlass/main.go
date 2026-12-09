@@ -140,6 +140,11 @@ func run() error {
 
 	backupSvc := backups.New(queries, ag, projectSvc, box, bus, logger)
 	backupSvc.SetDeployHold(deploySvc)
+	// Before the scheduler and the API, so only a backup a previous run
+	// left pending is marked failed.
+	if err := backupSvc.FailInterrupted(ctx); err != nil {
+		logger.Warn("could not mark interrupted backups failed", "error", err)
+	}
 	go backupSvc.RunScheduler(ctx)
 
 	update.Repo = cfg.UpdateRepo
