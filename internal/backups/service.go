@@ -790,9 +790,14 @@ func (s *Service) tick(ctx context.Context) {
 		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, verifyDue(sched.Verify, sched.VerifyAttemptedAt, tickNow().UTC()))
 		cancel()
-		// A failed backup is logged by Run; a held lock is not.
+		// A failed backup is logged by Run; a held lock is not. The run never
+		// started, so the schedule's last run goes back to what it was and
+		// the next tick tries again, rather than losing the interval.
 		if errors.Is(err, ErrBackupInProgress) {
 			s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
+			if err := s.q.SetScheduleRun(ctx, db.SetScheduleRunParams{ID: sched.ID, LastRunAt: sched.LastRunAt}); err != nil {
+				s.logger.Error("restore schedule run", "project", sched.ProjectName, "error", err)
+			}
 			continue
 		}
 		// Prune counts only finished backups, and keeps the last whole copy
