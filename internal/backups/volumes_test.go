@@ -313,3 +313,24 @@ func TestPruneableKeepsLastWholeVolume(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatBytesMatchesTheUI(t *testing.T) {
+	for b, want := range map[uint64]string{
+		0:               "0 B",
+		512:             "512 B",
+		1536:            "1.5 KiB",
+		512 << 20:       "512 MiB",
+		3 << 29:         "1.5 GiB",
+		17 << 29:        "8.5 GiB",
+		150 << 30:       "150 GiB",
+		2057 << 30 / 10: "206 GiB",
+		1280:            "1.3 KiB",
+		201 << 29:       "101 GiB",
+		2 << 40:         "2.0 TiB",
+		2048 << 40:      "2048 TiB",
+	} {
+		if got := formatBytes(b); got != want {
+			t.Errorf("formatBytes(%d) = %q, want %q", b, got, want)
+		}
+	}
+}
