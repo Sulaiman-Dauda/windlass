@@ -127,6 +127,23 @@ func (s *Service) s3Config(ctx context.Context) (S3Config, error) {
 // ---------------------------------------------------------------------------
 // Backup / restore
 
+// FailInterrupted marks failed every backup row still pending, which at
+// startup can only be one the panel stopped in the middle of, so it counts
+// as failed instead of staying pending for good, and raises backup_failed
+// when it is the project's latest backup. It changes rows only;
+// any partial archive is left where it is. Call it before RunScheduler and
+// before the API serves, so no backup of this run is caught.
+func (s *Service) FailInterrupted(ctx context.Context) error {
+	n, err := s.q.FailInterruptedBackups(ctx)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		s.logger.Warn("marked interrupted backups failed", "count", n)
+	}
+	return nil
+}
+
 // Run performs a backup synchronously and records it. verify loads the
 // database dump into a throwaway copy of the database and counts it.
 func (s *Service) Run(ctx context.Context, projectName, kind, destination string, verify bool) (db.Backup, error) {
