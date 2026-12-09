@@ -83,6 +83,13 @@ UPDATE backup_schedules
 SET last_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 
+-- name: SetScheduleRun :exec
+-- Puts a schedule's last run back, NULL when it had none, after a run that
+-- never started, so the next tick tries again.
+UPDATE backup_schedules
+SET last_run_at = sqlc.narg(last_run_at)
+WHERE id = sqlc.arg(id);
+
 -- name: ListLatestBackupProblems :many
 -- Projects whose most recent finished backup failed, finished without the
 -- database dump it should hold, or could not copy a volume whole. A backup still running does not count,

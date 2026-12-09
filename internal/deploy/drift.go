@@ -62,6 +62,9 @@ func (s *Service) Drift(ctx context.Context, project string) (Drift, error) {
 	}
 	unmatched, err := s.agent.Compose().UnmatchedHashes(ctx, project, extra)
 	if err != nil {
+		// Without the list every env_file service would read as drifted,
+		// so the check fails instead, and says why here.
+		s.logger.Warn("drift: env files unreadable", "project", project, "error", err)
 		return Drift{}, err
 	}
 	cfg, err := s.agent.Compose().Config(ctx, project)

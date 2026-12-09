@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/windlass-dev/windlass/internal/agent"
+	"github.com/windlass-dev/windlass/internal/attention"
 	"github.com/windlass-dev/windlass/internal/auth"
 	"github.com/windlass-dev/windlass/internal/version"
 )
@@ -89,7 +90,7 @@ func (a *API) preflight(r *http.Request) []preflightCheck {
 
 	if m, err := a.Agent.Host().Metrics(ctx); err == nil && m.DiskTotal > 0 {
 		free := m.DiskTotal - min(m.DiskUsed, m.DiskTotal)
-		c := preflightCheck{ID: "disk", Status: "ok", Title: fmt.Sprintf("%s free of %s", gib(free), gib(m.DiskTotal))}
+		c := preflightCheck{ID: "disk", Status: "ok", Title: fmt.Sprintf("%s free of %s", attention.FormatBytes(free), attention.FormatBytes(m.DiskTotal))}
 		if free < preflightMinFreeBytes {
 			c.Status = "warn"
 			c.Detail = "Images and build cache need room. Under 5 GiB free, the first deploys may fail."
@@ -137,5 +138,3 @@ func isLoopback(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
-
-func gib(b uint64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

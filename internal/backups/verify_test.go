@@ -1,8 +1,11 @@
 package backups
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -402,5 +405,60 @@ func TestTickVerifiesByTheTimeTheBackupStarts(t *testing.T) {
 	}
 	if list[0].VerifyStatus != verifyOK {
 		t.Fatalf("verify = %s %q, want it checked", list[0].VerifyStatus, list[0].VerifyDetail)
+	}
+}
+
+// A scheduled run skipped because the project's lock is held puts the
+// schedule's last run back, so the next tick runs it instead of waiting a
+// whole interval.
+func TestTickRetriesASkippedSchedule(t *testing.T) {
+	ctx := context.Background()
+	for name, last := range map[string]sql.NullString{
+		"never run":  {},
+		"run before": {String: time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339), Valid: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, q := newRunEnv(t)
+			p, err := q.GetProjectByName(ctx, "shop")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.UpsertBackupSchedule(ctx, db.UpsertBackupScheduleParams{ProjectID: p.ID, Interval: "daily",
+				Destination: "local", RetentionCount: 5, Enabled: 1, Verify: VerifyOff}); err != nil {
+				t.Fatal(err)
+			}
+			due, err := q.ListDueSchedules(ctx)
+			if err != nil || len(due) != 1 {
+				t.Fatalf("schedules = %d, %v", len(due), err)
+			}
+			if err := q.SetScheduleRun(ctx, db.SetScheduleRunParams{ID: due[0].ID, LastRunAt: last}); err != nil {
+				t.Fatal(err)
+			}
+
+			var logs bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			s.start("shop") // a manual backup or a restore holds the lock
+			s.tick(ctx)
+			s.tick(ctx) // the lock is held for longer than a minute
+			if n := strings.Count(logs.String(), "put off"); n != 1 {
+				t.Errorf("logged the skip %d times over two ticks, want once", n)
+			}
+			if list, err := q.ListProjectBackups(ctx, "shop"); err != nil || len(list) != 0 {
+				t.Fatalf("backups while locked = %d, %v", len(list), err)
+			}
+			due, err = q.ListDueSchedules(ctx)
+			if err != nil || len(due) != 1 {
+				t.Fatalf("schedules = %d, %v", len(due), err)
+			}
+			if due[0].LastRunAt != last {
+				t.Fatalf("last run after the skip = %+v, want %+v", due[0].LastRunAt, last)
+			}
+
+			s.done("shop")
+			s.tick(ctx)
+			if list, err := q.ListProjectBackups(ctx, "shop"); err != nil || len(list) != 1 {
+				t.Fatalf("backups on the next tick = %d, %v", len(list), err)
+			}
+		})
 	}
 }

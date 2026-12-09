@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -504,14 +505,30 @@ func diskItem(m agent.HostMetrics, percent int) (Item, bool) {
 	}
 	return Item{Kind: KindDisk, Tone: ToneWarn,
 		Title:  fmt.Sprintf("Disk is %d%% full", used),
-		Detail: fmt.Sprintf("%s free of %s on the projects volume.", gib(m.DiskTotal-m.DiskUsed), gib(m.DiskTotal)),
+		Detail: fmt.Sprintf("%s free of %s on the projects volume.", FormatBytes(m.DiskTotal-min(m.DiskUsed, m.DiskTotal)), FormatBytes(m.DiskTotal)),
 		Link:   "/settings/system", Action: "Disk use"}, true
 }
 
-// gib prints binary gigabytes, the unit the dashboard's disk tile and the
-// install checks use, so the same free space reads the same everywhere.
-func gib(b uint64) string {
-	return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30))
+// FormatBytes prints a size in binary units the way the web UI's formatBytes
+// does (web/src/ui/format.ts), so the same free space reads the same in Needs
+// you, the install checks and the dashboard's disk tile: whole bytes, then one
+// decimal, and no decimal from 100 up.
+func FormatBytes(b uint64) string {
+	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB"}
+	v, i := float64(b), 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	switch {
+	case i == 0:
+		return fmt.Sprintf("%d B", b)
+	case v >= 100:
+		// toFixed rounds a half up and %f to even, so round first.
+		return fmt.Sprintf("%.0f %s", math.Round(v), units[i])
+	default:
+		return fmt.Sprintf("%.1f %s", math.Round(v*10)/10, units[i])
+	}
 }
 
 // backupItems names each project, staging copies aside, that has containers

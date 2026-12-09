@@ -41,7 +41,9 @@ func Middleware(s *Service) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
-			if c, err := r.Cookie(SessionCookie); err == nil {
+			// Go strips the quotes from a quoted value; the browser never sends
+			// one, so a quoted session cookie is not a session.
+			if c, err := r.Cookie(SessionCookie); err == nil && !c.Quoted {
 				if user, claims, err := s.Authenticate(r.Context(), c.Value); err == nil {
 					ctx := context.WithValue(r.Context(), userKey, user)
 					ctx = context.WithValue(ctx, claimsKey, claims)

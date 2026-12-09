@@ -60,7 +60,10 @@ type condition struct {
 const stoppedGrace = time.Minute
 
 // clearAfter is how many sweeps in a row a condition must be missing before
-// its recovery is sent, so one failed reading does not end an incident.
+// its recovery is sent, so one failed reading does not end an incident. The
+// first miss must also be half a sweep interval old, because a finished
+// deploy or backup sweeps at once, and two sweeps seconds apart are not two
+// readings.
 const clearAfter = 2
 
 const timeLayout = "2006-01-02T15:04:05.000Z"
@@ -80,7 +83,7 @@ type Service struct {
 	now        func() time.Time
 
 	mu       sync.Mutex
-	missed   map[string]int
+	missed   map[string]missing
 	dies     map[string][]time.Time // crash times by project|service
 	stopping map[string]time.Time   // container ID -> kill or stop
 	// watchSince is when the Docker event stream last attached; zero while
@@ -92,6 +95,13 @@ type Service struct {
 	sweepNow chan struct{}
 }
 
+// missing is how many sweeps in a row have not seen an open incident, and
+// when the first of them ran.
+type missing struct {
+	count int
+	since time.Time
+}
+
 type certSeen struct {
 	project  string
 	notAfter time.Time
@@ -100,7 +110,7 @@ type certSeen struct {
 func New(q *db.Queries, a agent.Agent, att Attention, n Notifier, bus *events.Bus, logger *slog.Logger) *Service {
 	return &Service{q: q, agent: a, att: att, notify: n, bus: bus, logger: logger,
 		SweepEvery: time.Minute, CertEvery: 24 * time.Hour, now: time.Now,
-		missed: map[string]int{}, dies: map[string][]time.Time{},
+		missed: map[string]missing{}, dies: map[string][]time.Time{},
 		stopping: map[string]time.Time{}, certs: map[string]certSeen{},
 		sweepNow: make(chan struct{}, 1)}
 }
@@ -133,8 +143,15 @@ func (s *Service) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
-			if e.Type == "backup.key_changed" {
+			switch e.Type {
+			case "backup.key_changed":
 				s.keyChanged(ctx)
+			case "backup.failed", "backup.done":
+				// A finished backup can raise or clear backup_failed, which
+				// also covers a done backup missing its dump or a volume, so
+				// it is swept now rather than at the next tick.
+				s.att.Invalidate()
+				s.requestSweep()
 			}
 		case <-s.sweepNow:
 			s.Sweep(ctx)
@@ -447,8 +464,13 @@ func (s *Service) Sweep(ctx context.Context) {
 			s.drop(ctx, inc.Key)
 			continue
 		}
-		s.missed[inc.Key]++
-		if s.missed[inc.Key] < clearAfter {
+		m := s.missed[inc.Key]
+		if m.count == 0 {
+			m.since = now
+		}
+		m.count++
+		s.missed[inc.Key] = m
+		if m.count < clearAfter || now.Sub(m.since) < s.SweepEvery/2 {
 			continue
 		}
 		s.send(ctx, notify.Event{Kind: inc.Kind, Project: inc.Project, Recovered: true,

@@ -71,6 +71,8 @@ func TestRealCrashLoopIsOneAlertAndOneRecovery(t *testing.T) {
 
 	sent := &sink{}
 	svc := New(q, ag, &attStub{}, sent, events.NewBus(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// The test sweeps every 2 s, and a recovery waits half an interval.
+	svc.SweepEvery = 2 * time.Second
 	go svc.watchDocker(ctx)
 	time.Sleep(time.Second) // let the event stream attach
 

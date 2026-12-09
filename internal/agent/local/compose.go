@@ -103,7 +103,8 @@ func (c composeLocal) ConfigHashes(ctx context.Context, project string, extraFil
 
 func (c composeLocal) UnmatchedHashes(ctx context.Context, project string, extraFiles []string) (map[string]bool, error) {
 	out, err := exec.CommandContext(ctx, c.l.cfg.DockerBin, "compose", "version", "--short").Output() //nolint:gosec // G204: the docker binary comes from the panel config and the arguments are fixed
-	if err != nil || !envFileHashBug(strings.TrimSpace(string(out))) {
+	version := strings.TrimSpace(string(out))
+	if err != nil || !envFileHashBug(version) {
 		return nil, nil
 	}
 	args, err := c.fileArgs(project, extraFiles)
@@ -114,11 +115,23 @@ func (c composeLocal) UnmatchedHashes(ctx context.Context, project string, extra
 	if err != nil {
 		return nil, err
 	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.Output()
 	if err != nil {
 		// Before v2.35.0 there is no --no-env-resolution, and the resolved
 		// config no longer names its env files. Report none, as before.
-		return nil, nil
+		if !hasNoEnvResolution(version) {
+			return nil, nil
+		}
+		// From v2.35.0 the flag exists, so a failure is real (an unreadable
+		// env file, a timeout). Reporting none would show every env_file
+		// service as drifted, so the caller gets the error instead.
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("read env files: %s", msg)
 	}
 	var cfg struct {
 		Services map[string]struct {
@@ -141,24 +154,38 @@ func (c composeLocal) UnmatchedHashes(ctx context.Context, project string, extra
 // the range where `config --hash` leaves env_file out: v2.22.0 up to, not
 // including, v5.5.0. A version it cannot read is not.
 func envFileHashBug(version string) bool {
+	before, ok := composeVersion(version)
+	return ok && !before(2, 22) && before(5, 5)
+}
+
+// hasNoEnvResolution reports whether a `compose version --short` value has
+// `config --no-env-resolution`, which came in v2.35.0. A version it cannot
+// read has not.
+func hasNoEnvResolution(version string) bool {
+	before, ok := composeVersion(version)
+	return ok && !before(2, 35)
+}
+
+// composeVersion reads the major and minor of a `compose version --short`
+// value and returns a test for "older than major.minor".
+func composeVersion(version string) (before func(major, minor int) bool, ok bool) {
 	version = strings.TrimPrefix(version, "v")
 	if i := strings.IndexAny(version, "-+"); i >= 0 {
 		version = version[:i]
 	}
 	parts := strings.Split(version, ".")
 	if len(parts) < 2 {
-		return false
+		return nil, false
 	}
-	var major, minor int
-	var err error
-	if major, err = strconv.Atoi(parts[0]); err != nil {
-		return false
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return nil, false
 	}
-	if minor, err = strconv.Atoi(parts[1]); err != nil {
-		return false
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return nil, false
 	}
-	before := func(m, n int) bool { return major < m || major == m && minor < n }
-	return !before(2, 22) && before(5, 5)
+	return func(m, n int) bool { return major < m || major == m && minor < n }, true
 }
 
 // parseConfigHashes reads `compose config --hash` output: one line per
