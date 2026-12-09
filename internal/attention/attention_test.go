@@ -165,7 +165,7 @@ func TestDiskThresholdAndSetting(t *testing.T) {
 	e.agent.Metrics.DiskUsed = 85 << 30
 	items := e.list(t)
 	if len(items) != 1 || items[0].Kind != KindDisk || items[0].Title != "Disk is 85% full" ||
-		items[0].Detail != "15.0 GiB free of 100.0 GiB on the projects volume." {
+		items[0].Detail != "15.0 GiB free of 100 GiB on the projects volume." {
 		t.Fatalf("items = %+v", items)
 	}
 
@@ -628,5 +628,25 @@ func TestBackupKeyChanged(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The cases match web/src/ui/format.test.ts, so the panel and the UI agree.
+func TestFormatBytesMatchesTheUI(t *testing.T) {
+	for b, want := range map[uint64]string{
+		0:               "0 B",
+		512:             "512 B",
+		1536:            "1.5 KiB",
+		512 << 20:       "512 MiB",
+		3 << 29:         "1.5 GiB",
+		17 << 29:        "8.5 GiB",
+		150 << 30:       "150 GiB",
+		2057 << 30 / 10: "206 GiB",
+		2 << 40:         "2.0 TiB",
+		2048 << 40:      "2048 TiB",
+	} {
+		if got := FormatBytes(b); got != want {
+			t.Errorf("FormatBytes(%d) = %q, want %q", b, got, want)
+		}
 	}
 }
