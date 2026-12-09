@@ -3,6 +3,21 @@
 Status: built 09/12/2026 on `fix/v065-small`, five items of #193, approved by Pablo on
 09/12/2026. Not part of the MCP scaffold. One commit per item.
 
+## Touches
+
+- `internal/attention/`
+- `internal/api/preflight.go`
+- `internal/agent/local/compose.go`
+- `internal/agent/local/compose_test.go`
+- `internal/deploy/drift.go`
+- `internal/auth/middleware.go`
+- `internal/auth/middleware_test.go`
+- `internal/backups/service.go`
+- `internal/backups/verify_test.go`
+- `internal/store/queries/backups.sql`
+- `internal/store/db/backups.sql.go`
+- `internal/alerts/`
+
 ## Fills
 
 1. Sizes (#166): `attention.FormatBytes` follows `web/src/ui/format.ts`; Needs you's disk row
