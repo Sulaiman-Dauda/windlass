@@ -51,6 +51,9 @@ type Service struct {
 	keyCheck *keyCheck
 	// usedMu makes noteKeys read and write its setting one at a time.
 	usedMu sync.Mutex
+	// skipped holds the schedules whose run a held lock put off, so the
+	// retry every minute logs once. Only the scheduler goroutine uses it.
+	skipped map[int64]bool
 }
 
 // DeployHold keeps a project's deployments, and starts and restarts of its
@@ -123,6 +126,23 @@ func (s *Service) s3Config(ctx context.Context) (S3Config, error) {
 
 // ---------------------------------------------------------------------------
 // Backup / restore
+
+// FailInterrupted marks failed every backup row still pending, which at
+// startup can only be one the panel stopped in the middle of, so it counts
+// as failed instead of staying pending for good, and raises backup_failed
+// when it is the project's latest backup. It changes rows only;
+// any partial archive is left where it is. Call it before RunScheduler and
+// before the API serves, so no backup of this run is caught.
+func (s *Service) FailInterrupted(ctx context.Context) error {
+	n, err := s.q.FailInterruptedBackups(ctx)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		s.logger.Warn("marked interrupted backups failed", "count", n)
+	}
+	return nil
+}
 
 // Run performs a backup synchronously and records it. verify loads the
 // database dump into a throwaway copy of the database and counts it.
@@ -790,11 +810,23 @@ func (s *Service) tick(ctx context.Context) {
 		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 		_, err := s.Run(runCtx, sched.ProjectName, "scheduled", sched.Destination, verifyDue(sched.Verify, sched.VerifyAttemptedAt, tickNow().UTC()))
 		cancel()
-		// A failed backup is logged by Run; a held lock is not.
+		// A failed backup is logged by Run; a held lock is not. The run never
+		// started, so the schedule's last run goes back to what it was and
+		// the next tick tries again, rather than losing the interval.
 		if errors.Is(err, ErrBackupInProgress) {
-			s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
+			if !s.skipped[sched.ID] {
+				s.logger.Warn("scheduled backup put off until the lock is free", "project", sched.ProjectName, "error", err)
+				if s.skipped == nil {
+					s.skipped = map[int64]bool{}
+				}
+				s.skipped[sched.ID] = true
+			}
+			if err := s.q.SetScheduleRun(ctx, db.SetScheduleRunParams{ID: sched.ID, LastRunAt: sched.LastRunAt}); err != nil {
+				s.logger.Error("restore schedule run", "project", sched.ProjectName, "error", err)
+			}
 			continue
 		}
+		delete(s.skipped, sched.ID)
 		// Prune counts only finished backups, and keeps the last whole copy
 		// of a volume that keeps failing, so a failed run deletes nothing
 		// good; it still runs, as a full disk is a common cause.

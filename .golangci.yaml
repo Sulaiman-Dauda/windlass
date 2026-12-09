@@ -12,6 +12,20 @@ linters:
     # file that was written is checked by hand, because it can lose data.
     presets:
       - std-error-handling
+    rules:
+      # age 1.4 deprecates X25519 keys in favour of post-quantum ones. Backup
+      # keys people already use are X25519 (age1...), and ParseRecipients
+      # takes both those and post-quantum keys (age1pq1...), where
+      # ParsePostQuantumRecipients would refuse every existing key.
+      - linters:
+          - staticcheck
+        text: "SA1019: filippo.io/age.ParseRecipients is deprecated"
+      # Tests generate X25519 identities to prove those keys keep working.
+      # Outside tests, generating a new X25519 key should still fail lint.
+      - path: _test\.go
+        linters:
+          - staticcheck
+        text: "SA1019: filippo.io/age.GenerateX25519Identity is deprecated"
   settings:
     errcheck:
       exclude-functions:

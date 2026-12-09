@@ -58,6 +58,24 @@ func (q *Queries) DeleteBackup(ctx context.Context, id int64) error {
 	return err
 }
 
+const failInterruptedBackups = `-- name: FailInterruptedBackups :execrows
+UPDATE backups
+SET status = 'failed', error = 'the panel stopped during the backup',
+    finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE status = 'pending'
+`
+
+// At startup, before any backup can run, a row still pending is one the
+// panel stopped in the middle of. Marked failed, it raises backup_failed
+// when it is the project's latest backup.
+func (q *Queries) FailInterruptedBackups(ctx context.Context) (int64, error) {
+	result, err := q.db.ExecContext(ctx, failInterruptedBackups)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const finishBackup = `-- name: FinishBackup :exec
 UPDATE backups
 SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, skipped_paths = ?, volumes = ?,
@@ -469,6 +487,24 @@ type SetBackupScheduleSkipVolumesParams struct {
 // project can leave volumes out before it has a schedule.
 func (q *Queries) SetBackupScheduleSkipVolumes(ctx context.Context, arg SetBackupScheduleSkipVolumesParams) error {
 	_, err := q.db.ExecContext(ctx, setBackupScheduleSkipVolumes, arg.ProjectID, arg.SkipVolumes)
+	return err
+}
+
+const setScheduleRun = `-- name: SetScheduleRun :exec
+UPDATE backup_schedules
+SET last_run_at = ?1
+WHERE id = ?2
+`
+
+type SetScheduleRunParams struct {
+	LastRunAt sql.NullString
+	ID        int64
+}
+
+// Puts a schedule's last run back, NULL when it had none, after a run that
+// never started, so the next tick tries again.
+func (q *Queries) SetScheduleRun(ctx context.Context, arg SetScheduleRunParams) error {
+	_, err := q.db.ExecContext(ctx, setScheduleRun, arg.LastRunAt, arg.ID)
 	return err
 }
 

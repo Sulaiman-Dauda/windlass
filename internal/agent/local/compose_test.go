@@ -193,19 +193,36 @@ func TestEnvFileHashBugRange(t *testing.T) {
 	}
 }
 
+func TestHasNoEnvResolutionFrom2_35(t *testing.T) {
+	for version, want := range map[string]bool{
+		"2.34.9": false, "2.35.0": true, "v2.40.3": true, "5.1.3": true, "": false, "dev": false,
+	} {
+		if got := hasNoEnvResolution(version); got != want {
+			t.Errorf("hasNoEnvResolution(%q) = %v, want %v", version, got, want)
+		}
+	}
+}
+
 // On an affected Compose, the services that name an env file are the ones
 // whose hash cannot match. On a fixed one, or one without
 // --no-env-resolution, there are none.
+//
+// From v2.35.0, where the flag exists, a failed read is an error rather than
+// none, which would show every env_file service as drifted.
 func TestUnmatchedHashesListsEnvFileServices(t *testing.T) {
 	config := `{"services":{"app":{"env_file":[{"path":"/p/.env"}]},"plain":{}}}`
 	for _, tc := range []struct {
 		version string
 		noFlag  bool
 		want    map[string]bool
+		wantErr bool
 	}{
-		{"5.1.3", false, map[string]bool{"app": true}},
-		{"5.5.0", false, nil},
-		{"2.30.0", true, nil},
+		{"5.1.3", false, map[string]bool{"app": true}, false},
+		{"5.5.0", false, nil, false},
+		{"2.30.0", true, nil, false},
+		{"2.34.9", true, nil, false},
+		{"2.35.0", true, nil, true},
+		{"5.1.3", true, nil, true},
 	} {
 		root := t.TempDir()
 		docker := filepath.Join(root, "docker")
@@ -229,6 +246,12 @@ func TestUnmatchedHashesListsEnvFileServices(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := l.Compose().UnmatchedHashes(context.Background(), "app", nil)
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "--no-env-resolution") {
+				t.Errorf("%s with a failing read: got %v, %v, want the error", tc.version, got, err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("%s: %v", tc.version, err)
 		}
