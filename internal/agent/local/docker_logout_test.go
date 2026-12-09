@@ -80,6 +80,7 @@ func TestIsDockerHubDefault(t *testing.T) {
 // so a login stored under either name is cleared. The shim records each call and
 // empties the config the way a successful logout does, so the post-logout check passes.
 func TestRegistryLogoutRunsBothFormsForDockerHub(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	logPath := filepath.Join(root, "calls.log")
 	shim := filepath.Join(root, "docker")
@@ -107,6 +108,7 @@ func TestRegistryLogoutRunsBothFormsForDockerHub(t *testing.T) {
 // Only docker.io gets the bare logout. For another Hub name it would erase a
 // separate docker.io credential's login.
 func TestRegistryLogoutOfAnotherHubNameLeavesDockerIoAlone(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	logPath := filepath.Join(root, "calls.log")
 	shim := filepath.Join(root, "docker")
@@ -135,6 +137,7 @@ func TestRegistryLogoutOfAnotherHubNameLeavesDockerIoAlone(t *testing.T) {
 // script, against a config holding keys.
 func logoutWithShim(t *testing.T, host, script string, keys ...string) error {
 	t.Helper()
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	shim := filepath.Join(root, "docker")
 	if err := os.WriteFile(shim, []byte("#!/bin/sh\n"+script), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable

@@ -18,6 +18,7 @@ import (
 // from a real git http-backend that demands the token, through a git shim
 // that records every command line git is started with.
 func TestGitSyncTokenStaysOutOfArgv(t *testing.T) {
+	requirePOSIXShell(t)
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git not installed")

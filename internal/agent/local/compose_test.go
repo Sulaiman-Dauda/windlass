@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -14,7 +15,17 @@ import (
 // A rollback layers compose.rollback.yaml over the project's own file,
 // which may be compose.yml. Naming compose.yaml regardless failed every
 // rollback of such a project.
+// requirePOSIXShell skips a test whose fake docker or git is a #!/bin/sh
+// script: Windows cannot run one, so the shim fails before the test's subject.
+func requirePOSIXShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake docker/git in this test is a #!/bin/sh script, which Windows cannot run")
+	}
+}
+
 func TestUpNamesTheProjectsOwnComposeFile(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	docker := filepath.Join(root, "docker")
 	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho \"$*\" > args\n"), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
@@ -68,6 +79,7 @@ func TestUpNamesTheProjectsOwnComposeFile(t *testing.T) {
 // ignores it once any -f is given, so a rollback has to name those files
 // itself or it runs without them, and --remove-orphans removes their services.
 func TestUpKeepsComposeFileFromEnv(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	docker := filepath.Join(root, "docker")
 	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho \"$*\" > args\n"), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
