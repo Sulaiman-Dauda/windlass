@@ -32,7 +32,7 @@ not send an old secret to a new server.
 | Event | When it is sent |
 | --- | --- |
 | `deploy_failed` | A project's latest deploy failed. Sent at once. |
-| `backup_failed` | A project's latest backup failed, or finished without the database dump it should hold. Sent at once, and the recovery goes out when a later backup finishes well. |
+| `backup_failed` | A project's latest backup failed, or finished without the database dump it should hold. A backup the panel was stopped in the middle of, for example by a restart, counts as failed from the next start. Sent at once, and the recovery goes out when a later backup finishes well. |
 | `backup_unverified` | The latest restore check of a project's database dump failed, or could not run (too little free memory, or the throwaway database did not start). Sent at once; the recovery goes out when a later check passes. |
 | `backup_key_changed` | A finished backup, of any project, was encrypted to other keys than the finished backup before it, or encryption was turned on or off. Sent once, as that backup finishes, so a key swapped by someone else is seen; it goes to every channel not limited to one project, since the keys are one setting for all of them. Needs you shows it for 7 days. There is no recovery message. |
 | `deploy_succeeded` | A deploy finished. Only to channels that pick it. |
@@ -42,12 +42,14 @@ not send an old secret to a new server.
 | `cert_expiring` | A domain's certificate expires in under 14 days, or has expired. Windlass dials each domain once a day. Caddy renews at 30 days left, so this means renewal is failing. |
 | `disk`, `no_backup`, `proxy`, `update`, `drift`, `dns`, `caddy_resume`, `binary_owner` | The matching row appears under Needs you on the overview. |
 
-Windlass checks once a minute. Each problem is one incident:
+Windlass checks once a minute, and again at once when a deploy or a backup finishes. Each
+problem is one incident:
 
 - It alerts once the problem has lasted 2 minutes, so a blip sends nothing. A failed deploy
   and an available update alert at once.
 - It sends one message saying it cleared, once the problem has been gone for two checks in a
-  row.
+  row at least half a minute apart, so a check straight after a deploy or backup does not
+  count as the second.
 - An error or warning that stays open is sent again once a day. An available update or
   changed files are sent once.
 - A crash loop is one `restart_loop` alert, not one per crash and not a `container_died` as
