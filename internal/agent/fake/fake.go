@@ -1371,3 +1371,15 @@ func (d dockerFake) RegistryLogin(ctx context.Context, host, username, secret st
 	d.f.RegistryLogins[host] = username
 	return nil
 }
+
+// RegistryLogout forgets the login, so a test can assert a deleted credential
+// no longer leaves its host signed in.
+func (d dockerFake) RegistryLogout(ctx context.Context, host string) error {
+	if err := d.f.record("docker.registry_logout", nil); err != nil {
+		return err
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	delete(d.f.RegistryLogins, host)
+	return nil
+}

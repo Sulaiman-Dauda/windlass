@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -637,6 +641,134 @@ func (d dockerLocal) RegistryLogin(ctx context.Context, host, username, secret s
 			host, err, strings.TrimSpace(string(output)))
 	}
 	return nil
+}
+
+// RegistryLogout removes the host's login from the host's Docker config, so a
+// deleted credential stops being used by a plain `docker compose pull`.
+func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("registry host is required")
+	}
+	if strings.HasPrefix(host, "-") {
+		return fmt.Errorf("invalid registry host")
+	}
+	// `docker login docker.io` stores the login under Docker Hub's index URL,
+	// which `docker logout docker.io` does not reach; a bare `docker logout` does.
+	// Other Hub names (index.docker.io, registry-1.docker.io) are stored under
+	// the name itself, so only docker.io needs the bare form, and running it for
+	// the others would sign out a separate docker.io credential.
+	argSets := [][]string{{"logout", host}}
+	if isDockerHubDefault(host) {
+		argSets = [][]string{{"logout"}, {"logout", host}}
+	}
+	for _, args := range argSets {
+		if err := d.runDockerLogout(ctx, host, args); err != nil {
+			return err
+		}
+	}
+	// Docker can exit 0 with the token still stored (a credential helper that
+	// failed to erase), so the config is the proof, not the exit code. Only the
+	// keys the logout above targets are checked: a key Docker cannot erase for
+	// this host, such as one an operator saved by hand with a path, would
+	// otherwise refuse the delete on every retry.
+	if still, err := storedLogin(host); err != nil {
+		return fmt.Errorf("docker logout %s: could not read the Docker config to check: %w", host, err)
+	} else if still {
+		return fmt.Errorf("docker logout %s: the login is still stored in the Docker config", host)
+	}
+	return nil
+}
+
+// runDockerLogout runs one `docker logout` with args and fails on a non-zero exit
+// or on Docker reporting that it could not erase the stored credentials.
+func (d dockerLocal) runDockerLogout(ctx context.Context, host string, args []string) error {
+	// #nosec G204 -- host is passed as one argv (no shell), and option-like
+	// hosts are rejected by RegistryLogout before this is called.
+	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker logout %s: %w: %s",
+			host, err, strings.TrimSpace(string(output)))
+	}
+	if strings.Contains(string(output), "WARNING: could not erase credentials") {
+		return fmt.Errorf("docker logout %s: credentials could not be erased: %s",
+			host, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// dockerHubIndex is the key `docker login` uses for Docker Hub.
+const dockerHubIndex = "https://index.docker.io/v1/"
+
+// isDockerHubDefault is true for docker.io, the Hub name `docker login` stores
+// under its index URL.
+func isDockerHubDefault(host string) bool {
+	return strings.EqualFold(strings.TrimSpace(host), "docker.io")
+}
+
+// logoutKeys are the Docker config keys `docker logout host` erases: the host
+// as given and its bare name with and without a scheme, plus the index URL
+// for docker.io, which the bare logout erases.
+func logoutKeys(host string) []string {
+	name := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+	if i := strings.IndexByte(name, '/'); i >= 0 {
+		name = name[:i]
+	}
+	keys := []string{host, name, "http://" + name, "https://" + name}
+	if isDockerHubDefault(host) {
+		keys = append(keys, dockerHubIndex)
+	}
+	return keys
+}
+
+// dockerConfigDir is the directory the Docker CLI reads its config from:
+// $DOCKER_CONFIG, or .docker in the home directory, which falls back to the
+// account's passwd entry when HOME is unset, as the CLI's does.
+func dockerConfigDir() (string, error) {
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		return dir, nil
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		u, err := user.Current()
+		if err != nil {
+			return "", err
+		}
+		home = u.HomeDir
+	}
+	return filepath.Join(home, ".docker"), nil
+}
+
+// storedLogin reports whether the Docker config still holds a login for host
+// under a key `docker logout host` erases. The config is
+// $DOCKER_CONFIG/config.json, or ~/.docker/config.json, with the home
+// directory found the way the Docker CLI finds it.
+func storedLogin(host string) (bool, error) {
+	dir, err := dockerConfigDir()
+	if err != nil {
+		return false, err
+	}
+	// #nosec G304 G703 -- the path is $DOCKER_CONFIG or ~/.docker plus a fixed config.json name,
+	// set by the agent's own environment; no network or request input reaches it.
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var cfg struct {
+		Auths map[string]json.RawMessage `json:"auths"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false, err
+	}
+	for _, key := range logoutKeys(host) {
+		if _, ok := cfg.Auths[key]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // copyHelperImage runs CopyVolume. It is pinned by digest so the copy is the

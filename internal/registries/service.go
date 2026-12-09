@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/windlass-dev/windlass/internal/secrets"
 	"github.com/windlass-dev/windlass/internal/store/db"
@@ -30,11 +32,17 @@ type Service struct {
 	q      *db.Queries
 	box    *secrets.Box
 	logger *slog.Logger
+	mu     sync.Mutex
 }
 
 func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
 	return &Service{q: q, box: box, logger: logger}
 }
+
+// registryLoginTimeout bounds one docker login or logout. Each runs under the
+// lock, so this is also the longest one host can hold up a deploy, a save or
+// a delete.
+const registryLoginTimeout = 60 * time.Second
 
 // Registrar is the one thing this package needs from the host.
 //
@@ -43,6 +51,7 @@ func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
 // have to implement eleven methods to check that a login happened.
 type Registrar interface {
 	RegistryLogin(ctx context.Context, host, username, secret string) error
+	RegistryLogout(ctx context.Context, host string) error
 }
 
 // Credential is the safe shape: never carries the secret.
@@ -68,7 +77,16 @@ func NormaliseHost(raw string) string {
 	return host
 }
 
+// Upsert stores a credential. It takes the lock, so a save cannot land between
+// Remove's list and its delete and be removed with the row it just updated.
 func (s *Service) Upsert(ctx context.Context, host, username, secret string) (Credential, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.upsert(ctx, host, username, secret)
+}
+
+// upsert is Upsert without the lock, for callers that already hold s.mu.
+func (s *Service) upsert(ctx context.Context, host, username, secret string) (Credential, error) {
 	host = NormaliseHost(host)
 	username = strings.TrimSpace(username)
 	if host == "" || username == "" || secret == "" {
@@ -104,6 +122,41 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	return s.q.DeleteRegistryCredential(ctx, id)
 }
 
+// Remove deletes a credential and logs its host out of the Docker config, so a
+// revoked or leaked token stops being used by a plain `docker compose pull`.
+//
+// Logout runs first, and a failure leaves the row in place. The panel then
+// still lists a credential the host is logged in with, which is true and which
+// the admin can retry. The reverse order would leave a row whose host is logged
+// in with nothing saying so, and the retry would find no row to log out.
+func (s *Service) Remove(ctx context.Context, id int64, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.q.ListRegistryCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.ID != id {
+			continue
+		}
+		// A credential that never signed in left no login of ours on the
+		// host. Any login there is someone else's, such as an operator's own
+		// `docker login`, so it is left alone.
+		if row.VerifiedAt.Valid {
+			logoutCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+			err := docker.RegistryLogout(logoutCtx, row.Host)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("could not log out of %s, so the credential was kept: %w", row.Host, err)
+			}
+		}
+		return s.Delete(ctx, id)
+	}
+	return nil
+}
+
 // Apply logs the host in to every configured registry.
 //
 // Called before a pull and again after a credential is saved, so the host is
@@ -113,6 +166,9 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 // token has expired should still leave the other working, and the deployment
 // that needs the broken one will say so in its own words when the pull fails.
 func (s *Service) Apply(ctx context.Context, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	rows, err := s.q.ListRegistryCredentials(ctx)
 	if err != nil {
 		return err
@@ -125,12 +181,19 @@ func (s *Service) Apply(ctx context.Context, docker Registrar) error {
 			failures = append(failures, fmt.Sprintf("%s: could not decrypt the stored token", row.Host))
 			continue
 		}
-		if err := docker.RegistryLogin(ctx, row.Host, row.Username, string(secret)); err != nil {
+		// One slow registry must not hold the lock, and so every save and delete, for
+		// longer than a bounded login.
+		loginCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+		err = docker.RegistryLogin(loginCtx, row.Host, row.Username, string(secret))
+		cancel()
+		if err != nil {
 			s.logger.Warn("registry login failed", "host", row.Host, "error", err)
 			failures = append(failures, fmt.Sprintf("%s: %v", row.Host, err))
 			continue
 		}
-		if err := s.q.MarkRegistryVerified(ctx, row.Host); err != nil {
+		// Not cancelled with the request: the login is on the host now, and
+		// Remove logs out only a credential marked as signed in.
+		if err := s.q.MarkRegistryVerified(context.WithoutCancel(ctx), row.Host); err != nil {
 			s.logger.Warn("could not record a registry login", "host", row.Host, "error", err)
 		}
 	}
@@ -157,23 +220,30 @@ func (s *Service) Apply(ctx context.Context, docker Registrar) error {
 // screen shows "never signed in" against it, which is a visible thing somebody
 // can fix, where storing nothing looks like the feature never ran.
 func (s *Service) FillFrom(ctx context.Context, host, username, secret string, docker Registrar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	host = NormaliseHost(host)
 	existing, err := s.q.GetRegistryCredential(ctx, host)
 	if err == nil && existing.VerifiedAt.Valid {
 		return nil
 	}
 
-	if _, err := s.Upsert(ctx, host, username, secret); err != nil {
+	if _, err := s.upsert(ctx, host, username, secret); err != nil {
 		return err
 	}
 	// Reported, not returned: connecting a repository must not fail because the
 	// token happens not to carry read:packages.
-	if err := docker.RegistryLogin(ctx, host, username, secret); err != nil {
+	loginCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+	err = docker.RegistryLogin(loginCtx, host, username, secret)
+	cancel()
+	if err != nil {
 		s.logger.Info("derived registry credential cannot sign in yet",
 			"host", host, "error", err)
 		return nil
 	}
-	return s.q.MarkRegistryVerified(ctx, host)
+	// As in Apply, the mark outlives the request once the login has happened.
+	return s.q.MarkRegistryVerified(context.WithoutCancel(ctx), host)
 }
 
 // Missing reports registries an image list needs that have no credential.

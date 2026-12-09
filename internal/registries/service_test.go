@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/windlass-dev/windlass/migrations"
 
@@ -36,8 +37,32 @@ func testService(t *testing.T) *Service {
 // recordingDocker stands in for the host, so a test never needs a real daemon
 // or a real token.
 type recordingDocker struct {
-	logins []login
-	fail   error
+	logins     []login
+	logouts    []string
+	fail       error
+	logoutFail error
+}
+
+type blockingLoginDocker struct {
+	loginStarted chan struct{}
+	releaseLogin chan struct{}
+	loginDone    chan struct{}
+}
+
+func (d *blockingLoginDocker) RegistryLogin(context.Context, string, string, string) error {
+	close(d.loginStarted)
+	<-d.releaseLogin
+	close(d.loginDone)
+	return nil
+}
+
+func (d *blockingLoginDocker) RegistryLogout(context.Context, string) error {
+	select {
+	case <-d.loginDone:
+		return nil
+	default:
+		return errors.New("logout raced with registry login")
+	}
 }
 
 type login struct{ host, username, secret string }
@@ -47,6 +72,14 @@ func (r *recordingDocker) RegistryLogin(_ context.Context, host, username, secre
 		return r.fail
 	}
 	r.logins = append(r.logins, login{host, username, secret})
+	return nil
+}
+
+func (r *recordingDocker) RegistryLogout(_ context.Context, host string) error {
+	if r.logoutFail != nil {
+		return r.logoutFail
+	}
+	r.logouts = append(r.logouts, host)
 	return nil
 }
 
@@ -204,6 +237,94 @@ func TestApplyDoesNothingWhenNothingIsConfigured(t *testing.T) {
 	}
 }
 
+func TestRemoveKeepsCredentialWhenLogoutFails(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := s.q.MarkRegistryVerified(ctx, "ghcr.io"); err != nil {
+		t.Fatal(err)
+	}
+
+	docker := &recordingDocker{logoutFail: errors.New("credential helper could not erase credentials")}
+	if err := s.Remove(ctx, credential.ID, docker); err == nil {
+		t.Fatal("remove succeeded even though logout failed")
+	}
+
+	creds, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(creds) != 1 || creds[0].ID != credential.ID {
+		t.Fatalf("credential was deleted despite logout failure: %+v", creds)
+	}
+}
+
+func TestRemoveWaitsForConcurrentApply(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	docker := &blockingLoginDocker{
+		loginStarted: make(chan struct{}),
+		releaseLogin: make(chan struct{}),
+		loginDone:    make(chan struct{}),
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(docker.releaseLogin)
+		}
+	}()
+	applyDone := make(chan error, 1)
+	go func() { applyDone <- s.Apply(ctx, docker) }()
+	<-docker.loginStarted
+
+	removeStarted := make(chan struct{})
+	removeDone := make(chan error, 1)
+	go func() {
+		close(removeStarted)
+		removeDone <- s.Remove(ctx, credential.ID, docker)
+	}()
+	<-removeStarted
+
+	removeFinishedEarly := false
+	var removeErr error
+	select {
+	case removeErr = <-removeDone:
+		removeFinishedEarly = true
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(docker.releaseLogin)
+	released = true
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !removeFinishedEarly {
+		removeErr = <-removeDone
+	}
+	if removeFinishedEarly {
+		t.Fatalf("Remove ran while Apply was logging in: %v", removeErr)
+	}
+	if removeErr != nil {
+		t.Fatalf("remove: %v", removeErr)
+	}
+
+	creds, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(creds) != 0 {
+		t.Fatalf("credential remained after logout: %+v", creds)
+	}
+}
+
 func TestMissingNamesOnlyRegistriesThatNeedOne(t *testing.T) {
 	s := testService(t)
 	ctx := context.Background()
@@ -319,5 +440,55 @@ func TestFillFromReplacesACredentialThatNeverWorked(t *testing.T) {
 	creds, _ := s.List(ctx)
 	if creds[0].Username != "fresh" {
 		t.Errorf("username = %q, want fresh", creds[0].Username)
+	}
+}
+
+// A credential that never signed in left no login of Windlass's on the host,
+// so deleting it must not log out whatever login is there, such as an
+// operator's own.
+func TestRemoveOfANeverVerifiedCredentialLeavesTheHostLogin(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	docker := &recordingDocker{}
+	if err := s.Remove(ctx, credential.ID, docker); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if len(docker.logouts) != 0 {
+		t.Fatalf("logged out %v for a credential that never signed in", docker.logouts)
+	}
+	if creds, err := s.List(ctx); err != nil || len(creds) != 0 {
+		t.Fatalf("credentials after remove = %+v, %v; want none", creds, err)
+	}
+}
+
+// cancellingDocker signs in, then cancels the request, as a client that
+// disconnects just after the login returns.
+type cancellingDocker struct {
+	recordingDocker
+	cancel context.CancelFunc
+}
+
+func (c *cancellingDocker) RegistryLogin(ctx context.Context, host, username, secret string) error {
+	c.cancel()
+	return nil
+}
+
+// A login that happened is recorded even when the request is cancelled right
+// after it. Otherwise the row reads as never signed in, and Remove would
+// delete it without logging the host out.
+func TestApplyRecordsALoginAfterTheRequestIsCancelled(t *testing.T) {
+	s := testService(t)
+	if _, err := s.Upsert(context.Background(), "ghcr.io", "deploy-bot", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = s.Apply(ctx, &cancellingDocker{cancel: cancel})
+	creds, err := s.List(context.Background())
+	if err != nil || len(creds) != 1 || creds[0].VerifiedAt == "" {
+		t.Fatalf("credentials = %+v, %v; want the login recorded", creds, err)
 	}
 }
