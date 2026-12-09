@@ -39,8 +39,9 @@ func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
 	return &Service{q: q, box: box, logger: logger}
 }
 
-// registryLoginTimeout bounds one docker login. Apply holds the lock across every
-// login, so this is also the longest a deploy can hold up a save or a delete per host.
+// registryLoginTimeout bounds one docker login or logout. Each runs under the
+// lock, so this is also the longest one host can hold up a deploy, a save or
+// a delete.
 const registryLoginTimeout = 60 * time.Second
 
 // Registrar is the one thing this package needs from the host.
@@ -140,8 +141,16 @@ func (s *Service) Remove(ctx context.Context, id int64, docker Registrar) error 
 		if row.ID != id {
 			continue
 		}
-		if err := docker.RegistryLogout(ctx, row.Host); err != nil {
-			return fmt.Errorf("could not log out of %s, so the credential was kept: %w", row.Host, err)
+		// A credential that never signed in left no login of ours on the
+		// host. Any login there is someone else's, such as an operator's own
+		// `docker login`, so it is left alone.
+		if row.VerifiedAt.Valid {
+			logoutCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+			err := docker.RegistryLogout(logoutCtx, row.Host)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("could not log out of %s, so the credential was kept: %w", row.Host, err)
+			}
 		}
 		return s.Delete(ctx, id)
 	}
@@ -223,7 +232,10 @@ func (s *Service) FillFrom(ctx context.Context, host, username, secret string, d
 	}
 	// Reported, not returned: connecting a repository must not fail because the
 	// token happens not to carry read:packages.
-	if err := docker.RegistryLogin(ctx, host, username, secret); err != nil {
+	loginCtx, cancel := context.WithTimeout(ctx, registryLoginTimeout)
+	err = docker.RegistryLogin(loginCtx, host, username, secret)
+	cancel()
+	if err != nil {
 		s.logger.Info("derived registry credential cannot sign in yet",
 			"host", host, "error", err)
 		return nil

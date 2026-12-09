@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -651,11 +652,13 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 	if strings.HasPrefix(host, "-") {
 		return fmt.Errorf("invalid registry host")
 	}
-	// Docker Hub's login is stored under its index URL, which `docker logout docker.io`
-	// does not reach on current Docker; a bare `docker logout` does. Run both forms
-	// so a login stored under either name is cleared.
+	// `docker login docker.io` stores the login under Docker Hub's index URL,
+	// which `docker logout docker.io` does not reach; a bare `docker logout` does.
+	// Other Hub names (index.docker.io, registry-1.docker.io) are stored under
+	// the name itself, so only docker.io needs the bare form, and running it for
+	// the others would sign out a separate docker.io credential.
 	argSets := [][]string{{"logout", host}}
-	if isDockerHub(host) {
+	if isDockerHubDefault(host) {
 		argSets = [][]string{{"logout"}, {"logout", host}}
 	}
 	for _, args := range argSets {
@@ -664,7 +667,10 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 		}
 	}
 	// Docker can exit 0 with the token still stored (a credential helper that
-	// failed to erase), so the config is the proof, not the exit code.
+	// failed to erase), so the config is the proof, not the exit code. Only the
+	// keys the logout above targets are checked: a key Docker cannot erase for
+	// this host, such as one an operator saved by hand with a path, would
+	// otherwise refuse the delete on every retry.
 	if still, err := storedLogin(host); err != nil {
 		return fmt.Errorf("docker logout %s: could not read the Docker config to check: %w", host, err)
 	} else if still {
@@ -691,42 +697,48 @@ func (d dockerLocal) runDockerLogout(ctx context.Context, host string, args []st
 	return nil
 }
 
-// isDockerHub is true for the hosts whose login Docker keys under its index URL.
-func isDockerHub(host string) bool {
-	switch normaliseAuthKey(host) {
-	case "docker.io", "index.docker.io", "registry-1.docker.io":
-		return true
-	}
-	return false
+// dockerHubIndex is the key `docker login` uses for Docker Hub.
+const dockerHubIndex = "https://index.docker.io/v1/"
+
+// isDockerHubDefault is true for docker.io, the Hub name `docker login` stores
+// under its index URL.
+func isDockerHubDefault(host string) bool {
+	return strings.EqualFold(strings.TrimSpace(host), "docker.io")
 }
 
-// normaliseAuthKey reduces a host or an auths key to its bare host name, so
-// "https://index.docker.io/v1/" and "docker.io" compare equal after this.
-func normaliseAuthKey(key string) string {
-	key = strings.TrimSpace(key)
-	key = strings.TrimPrefix(strings.TrimPrefix(key, "https://"), "http://")
-	if i := strings.IndexByte(key, '/'); i >= 0 {
-		key = key[:i]
+// logoutKeys are the Docker config keys `docker logout host` erases: the host
+// as given and its bare name with and without a scheme, plus the index URL
+// for docker.io, which the bare logout erases.
+func logoutKeys(host string) []string {
+	name := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+	if i := strings.IndexByte(name, '/'); i >= 0 {
+		name = name[:i]
 	}
-	key = strings.ToLower(key)
-	if key == "index.docker.io" {
-		return "docker.io"
+	keys := []string{host, name, "http://" + name, "https://" + name}
+	if isDockerHubDefault(host) {
+		keys = append(keys, dockerHubIndex)
 	}
-	return key
+	return keys
 }
 
-// storedLogin reports whether the Docker config still holds a login for host.
-// The config is $DOCKER_CONFIG/config.json, or ~/.docker/config.json.
+// storedLogin reports whether the Docker config still holds a login for host
+// under a key `docker logout host` erases. The config is
+// $DOCKER_CONFIG/config.json, or ~/.docker/config.json, with the home
+// directory found the way the Docker CLI finds it.
 func storedLogin(host string) (bool, error) {
 	dir := os.Getenv("DOCKER_CONFIG")
 	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false, err
+		home, _ := os.UserHomeDir()
+		if home == "" {
+			u, err := user.Current()
+			if err != nil {
+				return false, err
+			}
+			home = u.HomeDir
 		}
 		dir = filepath.Join(home, ".docker")
 	}
-	// #nosec G304 -- the path is $DOCKER_CONFIG or ~/.docker plus a fixed config.json name,
+	// #nosec G304 G703 -- the path is $DOCKER_CONFIG or ~/.docker plus a fixed config.json name,
 	// set by the agent's own environment; no network or request input reaches it.
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -741,9 +753,8 @@ func storedLogin(host string) (bool, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return false, err
 	}
-	want := normaliseAuthKey(host)
-	for key := range cfg.Auths {
-		if normaliseAuthKey(key) == want {
+	for _, key := range logoutKeys(host) {
+		if _, ok := cfg.Auths[key]; ok {
 			return true, nil
 		}
 	}

@@ -244,6 +244,9 @@ func TestRemoveKeepsCredentialWhenLogoutFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
+	if err := s.q.MarkRegistryVerified(ctx, "ghcr.io"); err != nil {
+		t.Fatal(err)
+	}
 
 	docker := &recordingDocker{logoutFail: errors.New("credential helper could not erase credentials")}
 	if err := s.Remove(ctx, credential.ID, docker); err == nil {
@@ -437,5 +440,27 @@ func TestFillFromReplacesACredentialThatNeverWorked(t *testing.T) {
 	creds, _ := s.List(ctx)
 	if creds[0].Username != "fresh" {
 		t.Errorf("username = %q, want fresh", creds[0].Username)
+	}
+}
+
+// A credential that never signed in left no login of Windlass's on the host,
+// so deleting it must not log out whatever login is there, such as an
+// operator's own.
+func TestRemoveOfANeverVerifiedCredentialLeavesTheHostLogin(t *testing.T) {
+	s := testService(t)
+	ctx := context.Background()
+	credential, err := s.Upsert(ctx, "ghcr.io", "deploy-bot", "token")
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	docker := &recordingDocker{}
+	if err := s.Remove(ctx, credential.ID, docker); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if len(docker.logouts) != 0 {
+		t.Fatalf("logged out %v for a credential that never signed in", docker.logouts)
+	}
+	if creds, err := s.List(ctx); err != nil || len(creds) != 0 {
+		t.Fatalf("credentials after remove = %+v, %v; want none", creds, err)
 	}
 }
