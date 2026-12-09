@@ -125,8 +125,9 @@ func (s *Service) s3Config(ctx context.Context) (S3Config, error) {
 // Backup / restore
 
 // FailInterrupted marks failed every backup row still pending, which at
-// startup can only be one the panel stopped in the middle of, so it raises
-// backup_failed instead of staying pending for good. It changes rows only;
+// startup can only be one the panel stopped in the middle of, so it counts
+// as failed instead of staying pending for good, and raises backup_failed
+// when it is the project's latest backup. It changes rows only;
 // any partial archive is left where it is. Call it before RunScheduler and
 // before the API serves, so no backup of this run is caught.
 func (s *Service) FailInterrupted(ctx context.Context) error {

@@ -12,7 +12,8 @@ WHERE id = ?;
 
 -- name: FailInterruptedBackups :execrows
 -- At startup, before any backup can run, a row still pending is one the
--- panel stopped in the middle of. Marking it failed lets the alert go out.
+-- panel stopped in the middle of. Marked failed, it raises backup_failed
+-- when it is the project's latest backup.
 UPDATE backups
 SET status = 'failed', error = 'the panel stopped during the backup',
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

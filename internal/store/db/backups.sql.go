@@ -66,7 +66,8 @@ WHERE status = 'pending'
 `
 
 // At startup, before any backup can run, a row still pending is one the
-// panel stopped in the middle of. Marking it failed lets the alert go out.
+// panel stopped in the middle of. Marked failed, it raises backup_failed
+// when it is the project's latest backup.
 func (q *Queries) FailInterruptedBackups(ctx context.Context) (int64, error) {
 	result, err := q.db.ExecContext(ctx, failInterruptedBackups)
 	if err != nil {
