@@ -34,6 +34,9 @@ Status: built 09/12/2026 on `fix/v065-small`, five items of #193, approved by Pa
    `backup.done`; done counts because a done backup missing its dump or a volume raises
    backup_failed too.
 
+6. From review: alert recovery needs the first miss to be half a sweep interval old as well as
+   two missed sweeps, so an event sweep seconds after a ticker sweep cannot clear an incident.
+
 ## Risk
 
 Auth: item 3 only refuses a value browsers never send. Data: item 4 writes one column of one
