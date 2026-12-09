@@ -491,3 +491,18 @@ func TestBackupFailedSweptFromItsEvent(t *testing.T) {
 		t.Error("the attention list was not refreshed before the sweep")
 	}
 }
+
+// A finished deploy or backup sweeps at once, so two sweeps can run seconds
+// apart. Two misses that close together are not two readings: the recovery
+// waits for a sweep at least half an interval after the first miss.
+func TestQuickSweepsDoNotClearAnIncident(t *testing.T) {
+	e := newEnv(t)
+	e.att.items = []attention.Item{disk}
+	want(t, e.sweep(0))
+	want(t, e.sweep(3*time.Minute), notify.KindDisk)
+
+	e.att.items = nil
+	want(t, e.sweep(time.Minute))   // first miss
+	want(t, e.sweep(5*time.Second)) // an event sweep: still open
+	want(t, e.sweep(time.Minute), notify.KindDisk+"+recovered")
+}
