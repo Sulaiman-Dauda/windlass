@@ -464,3 +464,31 @@ func TestRemoveOfANeverVerifiedCredentialLeavesTheHostLogin(t *testing.T) {
 		t.Fatalf("credentials after remove = %+v, %v; want none", creds, err)
 	}
 }
+
+// cancellingDocker signs in, then cancels the request, as a client that
+// disconnects just after the login returns.
+type cancellingDocker struct {
+	recordingDocker
+	cancel context.CancelFunc
+}
+
+func (c *cancellingDocker) RegistryLogin(ctx context.Context, host, username, secret string) error {
+	c.cancel()
+	return nil
+}
+
+// A login that happened is recorded even when the request is cancelled right
+// after it. Otherwise the row reads as never signed in, and Remove would
+// delete it without logging the host out.
+func TestApplyRecordsALoginAfterTheRequestIsCancelled(t *testing.T) {
+	s := testService(t)
+	if _, err := s.Upsert(context.Background(), "ghcr.io", "deploy-bot", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = s.Apply(ctx, &cancellingDocker{cancel: cancel})
+	creds, err := s.List(context.Background())
+	if err != nil || len(creds) != 1 || creds[0].VerifiedAt == "" {
+		t.Fatalf("credentials = %+v, %v; want the login recorded", creds, err)
+	}
+}

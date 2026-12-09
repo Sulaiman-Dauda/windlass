@@ -191,7 +191,9 @@ func (s *Service) Apply(ctx context.Context, docker Registrar) error {
 			failures = append(failures, fmt.Sprintf("%s: %v", row.Host, err))
 			continue
 		}
-		if err := s.q.MarkRegistryVerified(ctx, row.Host); err != nil {
+		// Not cancelled with the request: the login is on the host now, and
+		// Remove logs out only a credential marked as signed in.
+		if err := s.q.MarkRegistryVerified(context.WithoutCancel(ctx), row.Host); err != nil {
 			s.logger.Warn("could not record a registry login", "host", row.Host, "error", err)
 		}
 	}
@@ -240,7 +242,8 @@ func (s *Service) FillFrom(ctx context.Context, host, username, secret string, d
 			"host", host, "error", err)
 		return nil
 	}
-	return s.q.MarkRegistryVerified(ctx, host)
+	// As in Apply, the mark outlives the request once the login has happened.
+	return s.q.MarkRegistryVerified(context.WithoutCancel(ctx), host)
 }
 
 // Missing reports registries an image list needs that have no credential.

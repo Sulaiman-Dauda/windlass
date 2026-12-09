@@ -721,22 +721,32 @@ func logoutKeys(host string) []string {
 	return keys
 }
 
+// dockerConfigDir is the directory the Docker CLI reads its config from:
+// $DOCKER_CONFIG, or .docker in the home directory, which falls back to the
+// account's passwd entry when HOME is unset, as the CLI's does.
+func dockerConfigDir() (string, error) {
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		return dir, nil
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		u, err := user.Current()
+		if err != nil {
+			return "", err
+		}
+		home = u.HomeDir
+	}
+	return filepath.Join(home, ".docker"), nil
+}
+
 // storedLogin reports whether the Docker config still holds a login for host
 // under a key `docker logout host` erases. The config is
 // $DOCKER_CONFIG/config.json, or ~/.docker/config.json, with the home
 // directory found the way the Docker CLI finds it.
 func storedLogin(host string) (bool, error) {
-	dir := os.Getenv("DOCKER_CONFIG")
-	if dir == "" {
-		home, _ := os.UserHomeDir()
-		if home == "" {
-			u, err := user.Current()
-			if err != nil {
-				return false, err
-			}
-			home = u.HomeDir
-		}
-		dir = filepath.Join(home, ".docker")
+	dir, err := dockerConfigDir()
+	if err != nil {
+		return false, err
 	}
 	// #nosec G304 G703 -- the path is $DOCKER_CONFIG or ~/.docker plus a fixed config.json name,
 	// set by the agent's own environment; no network or request input reaches it.

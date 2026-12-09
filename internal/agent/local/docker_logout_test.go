@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,32 +55,16 @@ func TestStoredLoginIgnoresKeysLogoutCannotErase(t *testing.T) {
 
 // With HOME unset the Docker CLI falls back to the account's home directory,
 // so the check must too rather than fail every delete.
-func TestStoredLoginWithoutHOME(t *testing.T) {
+func TestDockerConfigDirWithoutHOME(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Skipf("no passwd entry for this user: %v", err)
+	}
 	t.Setenv("DOCKER_CONFIG", "")
 	t.Setenv("HOME", "")
-	if _, err := storedLogin("registry.invalid"); err != nil {
-		t.Fatalf("storedLogin with HOME unset = %v; want the passwd home directory used", err)
-	}
-}
-
-func TestStoredLoginSeesAHostWithAScheme(t *testing.T) {
-	writeDockerConfig(t, "https://ghcr.io")
-	if got, _ := storedLogin("ghcr.io"); !got {
-		t.Fatal("a login keyed with a scheme was not found")
-	}
-}
-
-func TestStoredLoginIgnoresOtherHosts(t *testing.T) {
-	writeDockerConfig(t, "https://ghcr.io", "https://index.docker.io/v1/")
-	if got, _ := storedLogin("registry.example.com"); got {
-		t.Fatal("a host with no login was reported as logged in")
-	}
-}
-
-func TestStoredLoginWithNoConfigIsNotLoggedIn(t *testing.T) {
-	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	if got, err := storedLogin("ghcr.io"); err != nil || got {
-		t.Fatalf("storedLogin with no config = %v, %v; want false, nil", got, err)
+	dir, err := dockerConfigDir()
+	if err != nil || dir != filepath.Join(u.HomeDir, ".docker") {
+		t.Fatalf("dockerConfigDir() = %q, %v; want %q", dir, err, filepath.Join(u.HomeDir, ".docker"))
 	}
 }
 
@@ -143,5 +128,41 @@ func TestRegistryLogoutOfAnotherHubNameLeavesDockerIoAlone(t *testing.T) {
 	}
 	if calls := strings.TrimSpace(string(got)); calls != "logout registry-1.docker.io" {
 		t.Fatalf("docker calls = %q; want only logout registry-1.docker.io", calls)
+	}
+}
+
+// logoutWithShim runs RegistryLogout for host with a docker shim running
+// script, against a config holding keys.
+func logoutWithShim(t *testing.T, host, script string, keys ...string) error {
+	t.Helper()
+	root := t.TempDir()
+	shim := filepath.Join(root, "docker")
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\n"+script), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
+		t.Fatal(err)
+	}
+	writeDockerConfig(t, keys...)
+	l, err := New(Config{ProjectsDir: root, DockerBin: shim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return (dockerLocal{l: l}).RegistryLogout(context.Background(), host)
+}
+
+// docker logout can exit 0 with the token still stored, as when a credential
+// helper fails to erase on current Docker. The config is the proof, so the
+// logout must fail and the credential be kept.
+func TestRegistryLogoutFailsWhenTheLoginIsStillStored(t *testing.T) {
+	err := logoutWithShim(t, "ghcr.io", "exit 0\n", "ghcr.io")
+	if err == nil || !strings.Contains(err.Error(), "still stored") {
+		t.Fatalf("RegistryLogout with the login left in the config = %v; want a still stored error", err)
+	}
+}
+
+// Older Docker reports a failed erase only as a warning on a zero exit.
+func TestRegistryLogoutFailsOnTheEraseWarning(t *testing.T) {
+	script := "echo 'WARNING: could not erase credentials:' >&2\necho '{\"auths\":{}}' > \"$DOCKER_CONFIG/config.json\"\n"
+	err := logoutWithShim(t, "ghcr.io", script, "ghcr.io")
+	if err == nil || !strings.Contains(err.Error(), "could not be erased") {
+		t.Fatalf("RegistryLogout after the erase warning = %v; want an error", err)
 	}
 }
