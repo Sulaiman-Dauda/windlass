@@ -10,6 +10,14 @@ SET status = ?, path = ?, size = ?, error = ?, db_dump = ?, db_dump_error = ?, s
     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE id = ?;
 
+-- name: FailInterruptedBackups :execrows
+-- At startup, before any backup can run, a row still pending is one the
+-- panel stopped in the middle of. Marking it failed lets the alert go out.
+UPDATE backups
+SET status = 'failed', error = 'the panel stopped during the backup',
+    finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE status = 'pending';
+
 -- name: GetBackup :one
 SELECT b.* FROM backups b
 JOIN projects p ON p.id = b.project_id

@@ -455,3 +455,52 @@ func TestRestoreHoldsDeploys(t *testing.T) {
 		t.Fatalf("released as restored = %v, want false", gotOK)
 	}
 }
+
+// A backup row left pending by a panel that stopped mid-backup is marked
+// failed at startup, so backup_failed goes out. Finished rows and their
+// files are left alone.
+func TestFailInterruptedMarksPendingBackupsFailed(t *testing.T) {
+	ctx := context.Background()
+	s, ag, q := newRunEnv(t)
+	p, err := q.GetProjectByName(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: "manual", Destination: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.FinishBackup(ctx, db.FinishBackupParams{ID: done.ID, Status: "done", Path: "/backups/shop.tar.gz"}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: p.ID, Kind: "scheduled", Destination: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.Calls = nil
+
+	if err := s.FailInterrupted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.GetBackup(ctx, db.GetBackupParams{Name: "shop", ID: pending.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "failed" || got.Error.String != "the panel stopped during the backup" || !got.FinishedAt.Valid {
+		t.Errorf("pending row = %s %q finished %v, want failed with the reason", got.Status, got.Error.String, got.FinishedAt)
+	}
+	kept, err := q.GetBackup(ctx, db.GetBackupParams{Name: "shop", ID: done.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Status != "done" || kept.Error.Valid || kept.Path != "/backups/shop.tar.gz" {
+		t.Errorf("done row = %+v, want it untouched", kept)
+	}
+	if len(ag.Calls) != 0 {
+		t.Errorf("agent calls = %v, want none: only rows change", ag.Calls)
+	}
+	problems, err := q.ListLatestBackupProblems(ctx)
+	if err != nil || len(problems) != 1 || problems[0].ID != pending.ID {
+		t.Errorf("backup problems = %+v, %v, want the interrupted backup", problems, err)
+	}
+}
