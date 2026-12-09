@@ -27,14 +27,29 @@ import (
 )
 
 type attStub struct {
+	mu    sync.Mutex
 	items []attention.Item
 	err   error
+	inval int
 }
 
 func (a *attStub) List(context.Context) (attention.List, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return attention.List{Items: a.items}, a.err
 }
-func (a *attStub) Invalidate() {}
+
+func (a *attStub) Invalidate() {
+	a.mu.Lock()
+	a.inval++
+	a.mu.Unlock()
+}
+
+func (a *attStub) invalidated() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inval
+}
 
 type sink struct {
 	mu   sync.Mutex
@@ -443,5 +458,36 @@ func TestBackupKeyChangedSentFromItsEvent(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("the running service sent nothing for backup.key_changed")
 		}
+	}
+}
+
+// A failed backup is alerted from its event, not at the next sweep, which
+// could be a minute or more away.
+func TestBackupFailedSweptFromItsEvent(t *testing.T) {
+	e := newEnv(t)
+	e.svc.SweepEvery = time.Hour
+	runCtx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.svc.Run(runCtx); close(done) }()
+	defer func() { stop(); <-done }()
+
+	e.att.mu.Lock()
+	e.att.items = []attention.Item{{Kind: attention.KindBackupFailed, Tone: attention.ToneError,
+		Project: "shop", Title: "shop: the latest scheduled backup failed"}}
+	e.att.mu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.bus.Publish(events.Event{Topic: "backup", Type: "backup.failed", Resource: "shop"})
+		time.Sleep(20 * time.Millisecond)
+		if got := e.sink.take(); len(got) > 0 {
+			want(t, got, notify.KindBackupFailed)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backup.failed sent nothing before the next sweep")
+		}
+	}
+	if e.att.invalidated() == 0 {
+		t.Error("the attention list was not refreshed before the sweep")
 	}
 }

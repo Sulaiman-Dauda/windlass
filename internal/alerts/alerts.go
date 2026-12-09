@@ -133,8 +133,15 @@ func (s *Service) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
-			if e.Type == "backup.key_changed" {
+			switch e.Type {
+			case "backup.key_changed":
 				s.keyChanged(ctx)
+			case "backup.failed", "backup.done":
+				// A finished backup can raise or clear backup_failed, which
+				// also covers a done backup missing its dump or a volume, so
+				// it is swept now rather than at the next tick.
+				s.att.Invalidate()
+				s.requestSweep()
 			}
 		case <-s.sweepNow:
 			s.Sweep(ctx)
