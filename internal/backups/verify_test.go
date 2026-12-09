@@ -1,9 +1,11 @@
 package backups
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -433,8 +435,14 @@ func TestTickRetriesASkippedSchedule(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var logs bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			s.start("shop") // a manual backup or a restore holds the lock
 			s.tick(ctx)
+			s.tick(ctx) // the lock is held for longer than a minute
+			if n := strings.Count(logs.String(), "put off"); n != 1 {
+				t.Errorf("logged the skip %d times over two ticks, want once", n)
+			}
 			if list, err := q.ListProjectBackups(ctx, "shop"); err != nil || len(list) != 0 {
 				t.Fatalf("backups while locked = %d, %v", len(list), err)
 			}

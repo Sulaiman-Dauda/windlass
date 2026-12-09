@@ -51,6 +51,9 @@ type Service struct {
 	keyCheck *keyCheck
 	// usedMu makes noteKeys read and write its setting one at a time.
 	usedMu sync.Mutex
+	// skipped holds the schedules whose run a held lock put off, so the
+	// retry every minute logs once. Only the scheduler goroutine uses it.
+	skipped map[int64]bool
 }
 
 // DeployHold keeps a project's deployments, and starts and restarts of its
@@ -794,12 +797,19 @@ func (s *Service) tick(ctx context.Context) {
 		// started, so the schedule's last run goes back to what it was and
 		// the next tick tries again, rather than losing the interval.
 		if errors.Is(err, ErrBackupInProgress) {
-			s.logger.Warn("scheduled backup skipped", "project", sched.ProjectName, "error", err)
+			if !s.skipped[sched.ID] {
+				s.logger.Warn("scheduled backup put off until the lock is free", "project", sched.ProjectName, "error", err)
+				if s.skipped == nil {
+					s.skipped = map[int64]bool{}
+				}
+				s.skipped[sched.ID] = true
+			}
 			if err := s.q.SetScheduleRun(ctx, db.SetScheduleRunParams{ID: sched.ID, LastRunAt: sched.LastRunAt}); err != nil {
 				s.logger.Error("restore schedule run", "project", sched.ProjectName, "error", err)
 			}
 			continue
 		}
+		delete(s.skipped, sched.ID)
 		// Prune counts only finished backups, and keeps the last whole copy
 		// of a volume that keeps failing, so a failed run deletes nothing
 		// good; it still runs, as a full disk is a common cause.

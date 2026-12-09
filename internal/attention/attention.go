@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -504,7 +505,7 @@ func diskItem(m agent.HostMetrics, percent int) (Item, bool) {
 	}
 	return Item{Kind: KindDisk, Tone: ToneWarn,
 		Title:  fmt.Sprintf("Disk is %d%% full", used),
-		Detail: fmt.Sprintf("%s free of %s on the projects volume.", FormatBytes(m.DiskTotal-m.DiskUsed), FormatBytes(m.DiskTotal)),
+		Detail: fmt.Sprintf("%s free of %s on the projects volume.", FormatBytes(m.DiskTotal-min(m.DiskUsed, m.DiskTotal)), FormatBytes(m.DiskTotal)),
 		Link:   "/settings/system", Action: "Disk use"}, true
 }
 
@@ -523,9 +524,10 @@ func FormatBytes(b uint64) string {
 	case i == 0:
 		return fmt.Sprintf("%d B", b)
 	case v >= 100:
-		return fmt.Sprintf("%.0f %s", v, units[i])
+		// toFixed rounds a half up and %f to even, so round first.
+		return fmt.Sprintf("%.0f %s", math.Round(v), units[i])
 	default:
-		return fmt.Sprintf("%.1f %s", v, units[i])
+		return fmt.Sprintf("%.1f %s", math.Round(v*10)/10, units[i])
 	}
 }
 
