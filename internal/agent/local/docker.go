@@ -652,13 +652,32 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 		return fmt.Errorf("invalid registry host")
 	}
 	// Docker Hub's login is stored under its index URL, which `docker logout docker.io`
-	// does not reach on current Docker; a bare `docker logout` does.
-	args := []string{"logout", host}
+	// does not reach on current Docker; a bare `docker logout` does. Run both forms
+	// so a login stored under either name is cleared.
+	argSets := [][]string{{"logout", host}}
 	if isDockerHub(host) {
-		args = []string{"logout"}
+		argSets = [][]string{{"logout"}, {"logout", host}}
 	}
+	for _, args := range argSets {
+		if err := d.runDockerLogout(ctx, host, args); err != nil {
+			return err
+		}
+	}
+	// Docker can exit 0 with the token still stored (a credential helper that
+	// failed to erase), so the config is the proof, not the exit code.
+	if still, err := storedLogin(host); err != nil {
+		return fmt.Errorf("docker logout %s: could not read the Docker config to check: %w", host, err)
+	} else if still {
+		return fmt.Errorf("docker logout %s: the login is still stored in the Docker config", host)
+	}
+	return nil
+}
+
+// runDockerLogout runs one `docker logout` with args and fails on a non-zero exit
+// or on Docker reporting that it could not erase the stored credentials.
+func (d dockerLocal) runDockerLogout(ctx context.Context, host string, args []string) error {
 	// #nosec G204 -- host is passed as one argv (no shell), and option-like
-	// hosts are rejected above.
+	// hosts are rejected by RegistryLogout before this is called.
 	cmd := exec.CommandContext(ctx, d.l.cfg.DockerBin, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -668,13 +687,6 @@ func (d dockerLocal) RegistryLogout(ctx context.Context, host string) error {
 	if strings.Contains(string(output), "WARNING: could not erase credentials") {
 		return fmt.Errorf("docker logout %s: credentials could not be erased: %s",
 			host, strings.TrimSpace(string(output)))
-	}
-	// Docker can exit 0 with the token still stored (a credential helper that
-	// failed to erase), so the config is the proof, not the exit code.
-	if still, err := storedLogin(host); err != nil {
-		return fmt.Errorf("docker logout %s: could not read the Docker config to check: %w", host, err)
-	} else if still {
-		return fmt.Errorf("docker logout %s: the login is still stored in the Docker config", host)
 	}
 	return nil
 }
@@ -714,6 +726,8 @@ func storedLogin(host string) (bool, error) {
 		}
 		dir = filepath.Join(home, ".docker")
 	}
+	// #nosec G304 -- the path is $DOCKER_CONFIG or ~/.docker plus a fixed config.json name,
+	// set by the agent's own environment; no network or request input reaches it.
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil

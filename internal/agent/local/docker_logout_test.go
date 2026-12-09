@@ -1,8 +1,10 @@
 package local
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -61,5 +63,33 @@ func TestIsDockerHub(t *testing.T) {
 		if got := isDockerHub(host); got != want {
 			t.Errorf("isDockerHub(%q) = %v, want %v", host, got, want)
 		}
+	}
+}
+
+// A Docker Hub logout must run both the bare `docker logout` and `docker logout <host>`,
+// so a login stored under either name is cleared. The shim records each call and
+// empties the config the way a successful logout does, so the post-logout check passes.
+func TestRegistryLogoutRunsBothFormsForDockerHub(t *testing.T) {
+	root := t.TempDir()
+	logPath := filepath.Join(root, "calls.log")
+	shim := filepath.Join(root, "docker")
+	script := "#!/bin/sh\necho \"$*\" >> \"" + logPath + "\"\necho '{\"auths\":{}}' > \"$DOCKER_CONFIG/config.json\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
+		t.Fatal(err)
+	}
+	writeDockerConfig(t, "https://index.docker.io/v1/")
+	l, err := New(Config{ProjectsDir: root, DockerBin: shim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (dockerLocal{l: l}).RegistryLogout(context.Background(), "docker.io"); err != nil {
+		t.Fatalf("RegistryLogout(docker.io) = %v; want nil", err)
+	}
+	got, err := os.ReadFile(logPath) //nolint:gosec // G304: a file under t.TempDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := strings.TrimSpace(string(got)); calls != "logout\nlogout docker.io" {
+		t.Fatalf("docker calls = %q; want a bare logout then logout docker.io", calls)
 	}
 }

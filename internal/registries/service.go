@@ -39,15 +39,15 @@ func New(q *db.Queries, box *secrets.Box, logger *slog.Logger) *Service {
 	return &Service{q: q, box: box, logger: logger}
 }
 
+// registryLoginTimeout bounds one docker login. Apply holds the lock across every
+// login, so this is also the longest a deploy can hold up a save or a delete per host.
+const registryLoginTimeout = 60 * time.Second
+
 // Registrar is the one thing this package needs from the host.
 //
 // Narrower than agent.DockerAgent on purpose: a credential store has no
 // business being handed container logs and image pruning, and a test should not
 // have to implement eleven methods to check that a login happened.
-// registryLoginTimeout bounds one docker login. Apply holds the lock across every
-// login, so this is also the longest a deploy can hold up a save or a delete per host.
-const registryLoginTimeout = 60 * time.Second
-
 type Registrar interface {
 	RegistryLogin(ctx context.Context, host, username, secret string) error
 	RegistryLogout(ctx context.Context, host string) error
