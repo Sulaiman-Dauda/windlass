@@ -47,5 +47,19 @@ func (l *Log) Write(ctx context.Context, userID int64, action, resourceType, res
 	})
 	if err != nil {
 		l.logger.Error("audit write failed", "action", action, "error", err)
+		return
 	}
+	attrs := []any{
+		"action", action,
+		"resource_type", resourceType,
+		"resource_id", resourceID,
+		"ip", ip,
+	}
+	if userID != 0 {
+		attrs = append(attrs, "user_id", userID)
+	}
+	if tokenID.Valid {
+		attrs = append(attrs, "token_id", tokenID.Int64)
+	}
+	l.logger.Info("audit", attrs...)
 }
