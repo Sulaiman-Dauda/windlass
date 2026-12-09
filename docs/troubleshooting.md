@@ -101,6 +101,10 @@ while `up` includes it ([docker/compose#14001](https://github.com/docker/compose
 so the hash on such a container never matches the files. On those versions Windlass does
 not report a config change for a service with `env_file`, rather than show drift on every
 one of them. A new image, a missing container and a removed service are still reported.
+On Compose v2.35.0 and later, if Windlass cannot read the project's env files to learn which
+services use them, the drift check for that project fails and shows nothing, rather than
+report false drift. Keeping the other checks in that case is
+[#212](https://github.com/Sulaiman-Dauda/windlass/issues/212).
 On Compose v2.22.0 to v2.34.x it cannot tell which services have an env file, so the false
 drift remains there. Compose v5.5.0 or later detects config changes for every service.
 

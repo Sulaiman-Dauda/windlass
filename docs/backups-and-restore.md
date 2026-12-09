@@ -155,6 +155,14 @@ when every backup kept failed to copy a volume whole, the newest older backup th
 whole is kept as well, so a volume that fails on every run still has one copy. A backup that
 could not read the compose file to find the volumes counts as failing them all.
 
+A scheduled run that finds a backup or restore of the same project already running is put
+off, not skipped: it is tried again each minute until it can run, and the schedule's next
+run counts from then. A backup the panel was stopped in the middle of, for example by a
+restart or a crash, is marked failed when the panel next starts, with the reason "the panel
+stopped during the backup", so it raises `backup_failed` like any other failure. Files the
+interrupted backup left behind are not removed yet
+([#191](https://github.com/Sulaiman-Dauda/windlass/issues/191)).
+
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
 they are secrets at rest wherever they land, unless you encrypt them (below).
 

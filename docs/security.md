@@ -89,7 +89,9 @@ sites and routes you add to Caddy yourself are not touched. See
   `data/secret.key`. The key sits beside the database, so a copy of the data directory
   is a copy of every one of them. Registry credentials are also stored by `docker login`
   itself, unencrypted as Docker always keeps them, in
-  `/var/lib/windlass/.docker/config.json`.
+  `/var/lib/windlass/.docker/config.json`. Deleting a credential that has signed in runs
+  `docker logout`, which removes it from that file, and the delete fails, keeping the
+  credential, if the login is still there afterwards.
 
 - Alert webhooks are never sent to loopback, private or link-local addresses, checked after
   DNS on the address being connected to, so an alert cannot be aimed at the socket proxy or
