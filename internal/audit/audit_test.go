@@ -44,6 +44,9 @@ func TestWriteLogsAuditEntryWithoutDetail(t *testing.T) {
 
 	log.Write(ctx, userID, "project.deploy", "project", "app", "192.0.2.10", map[string]any{"secret": "should-not-be-logged"})
 
+	if strings.Contains(buf.String(), "should-not-be-logged") {
+		t.Fatal("audit detail leaked into log output")
+	}
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 1 || lines[0] == "" {
 		t.Fatalf("expected 1 log line, got %d: %q", len(lines), buf.String())
@@ -80,5 +83,56 @@ func TestWriteLogsAuditEntryWithoutDetail(t *testing.T) {
 	}
 	if _, ok := entry["detail"]; ok {
 		t.Errorf("unexpected detail in log entry: %v", entry["detail"])
+	}
+}
+
+func TestWriteFailedInsertLogsFieldsWithoutAudit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		action         string
+		resourceID     string
+		wantResourceID bool
+	}{
+		{"failed login", "auth.login_failed", "should-not-be-logged", false},
+		{"failed TOTP", "auth.totp_failed", "should-not-be-logged", false},
+		{"ordinary action", "project.deploy", "app", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlDB, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			log := New(db.New(sqlDB), slog.New(slog.NewJSONHandler(&buf, nil)))
+			if err := sqlDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+			log.Write(context.Background(), 0, tc.action, "resource", tc.resourceID, "192.0.2.10", map[string]any{"secret": "should-not-be-logged"})
+			if strings.Contains(buf.String(), "should-not-be-logged") {
+				t.Fatal("sensitive detail leaked into log output")
+			}
+			var entry map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &entry); err != nil {
+				t.Fatalf("unmarshal failure log line: %v", err)
+			}
+			for key, want := range map[string]any{
+				"msg": "audit write failed", "level": "ERROR",
+				"action": tc.action, "resource_type": "resource", "ip": "192.0.2.10",
+			} {
+				if entry[key] != want {
+					t.Errorf("%s = %v, want %v", key, entry[key], want)
+				}
+			}
+			gotID, hasID := entry["resource_id"]
+			if hasID != tc.wantResourceID {
+				t.Errorf("resource_id presence = %t, want %t", hasID, tc.wantResourceID)
+			}
+			if tc.wantResourceID && gotID != tc.resourceID {
+				t.Errorf("resource_id = %v, want %q", gotID, tc.resourceID)
+			}
+			if _, ok := entry["error"]; !ok {
+				t.Error("expected insert error in failure log")
+			}
+		})
 	}
 }

@@ -83,7 +83,7 @@ sites and routes you add to Caddy yourself are not touched. See
 - Sessions last seven days and are rows on the server, so signing out or deleting a user ends
   them at once.
 - Requests that change state are refused when a browser marks them as cross-origin.
-- Audit entries are also written to the panel's log, so a copy outlives edits to the database.
+- Audit entries are also written to the panel's log at info level, so a copy survives edits to the database for as long as the journal or container log keeps it.
 - Stored credentials (S3 keys, Git, GitHub App and registry credentials, alert channel
   secrets, OAuth secrets,
   TOTP secrets and the copy of each project's env values in SQLite) are encrypted with
