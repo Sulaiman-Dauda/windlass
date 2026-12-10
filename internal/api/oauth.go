@@ -132,8 +132,8 @@ func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stateCookie, err := r.Cookie(oauthStateCookie)
-	if err != nil || stateCookie.Value == "" || r.URL.Query().Get("state") != stateCookie.Value {
+	state, ok := unquotedCookie(r, oauthStateCookie)
+	if !ok || r.URL.Query().Get("state") != state {
 		http.Redirect(w, r, "/?oauth_error=state_mismatch", http.StatusFound)
 		return
 	}

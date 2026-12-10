@@ -81,8 +81,8 @@ func (a *API) handleGitConnectCallback(w http.ResponseWriter, r *http.Request) {
 		fail("not_configured")
 		return
 	}
-	stateCookie, err := r.Cookie(oauthStateCookie)
-	if err != nil || stateCookie.Value == "" || r.URL.Query().Get("state") != stateCookie.Value {
+	state, ok := unquotedCookie(r, oauthStateCookie)
+	if !ok || r.URL.Query().Get("state") != state {
 		fail("state_mismatch")
 		return
 	}
