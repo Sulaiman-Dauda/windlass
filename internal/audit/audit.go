@@ -36,6 +36,21 @@ func (l *Log) Write(ctx context.Context, userID int64, action, resourceType, res
 	if t, ok := auth.TokenFrom(ctx); ok {
 		tokenID = sql.NullInt64{Int64: t.ID, Valid: true}
 	}
+	attrs := []any{
+		"action", action,
+		"resource_type", resourceType,
+		"ip", ip,
+	}
+	// Failed login IDs contain user supplied email text and may contain secrets.
+	if action != "auth.login_failed" && action != "auth.totp_failed" {
+		attrs = append(attrs, "resource_id", resourceID)
+	}
+	if userID != 0 {
+		attrs = append(attrs, "user_id", userID)
+	}
+	if tokenID.Valid {
+		attrs = append(attrs, "token_id", tokenID.Int64)
+	}
 	err := l.q.InsertAudit(ctx, db.InsertAuditParams{
 		UserID:       sql.NullInt64{Int64: userID, Valid: userID != 0},
 		TokenID:      tokenID,
@@ -46,6 +61,8 @@ func (l *Log) Write(ctx context.Context, userID int64, action, resourceType, res
 		Detail:       detailStr,
 	})
 	if err != nil {
-		l.logger.Error("audit write failed", "action", action, "error", err)
+		l.logger.Error("audit write failed", append(attrs, "error", err)...)
+		return
 	}
+	l.logger.Info("audit", attrs...)
 }
