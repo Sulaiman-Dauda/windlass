@@ -83,13 +83,16 @@ sites and routes you add to Caddy yourself are not touched. See
 - Sessions last seven days and are rows on the server, so signing out or deleting a user ends
   them at once.
 - Requests that change state are refused when a browser marks them as cross-origin.
+- Audit entries are also written to the panel's log at info level, so a copy survives edits to the database for as long as the journal or container log keeps it.
 - Stored credentials (S3 keys, Git, GitHub App and registry credentials, alert channel
   secrets, OAuth secrets,
   TOTP secrets and the copy of each project's env values in SQLite) are encrypted with
   `data/secret.key`. The key sits beside the database, so a copy of the data directory
   is a copy of every one of them. Registry credentials are also stored by `docker login`
   itself, unencrypted as Docker always keeps them, in
-  `/var/lib/windlass/.docker/config.json`.
+  `/var/lib/windlass/.docker/config.json`. Deleting a credential that has signed in runs
+  `docker logout`, which removes it from that file, and the delete fails, keeping the
+  credential, if the login is still there afterwards.
 
 - Alert webhooks are never sent to loopback, private or link-local addresses, checked after
   DNS on the address being connected to, so an alert cannot be aimed at the socket proxy or

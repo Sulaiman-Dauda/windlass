@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -431,16 +432,21 @@ func (l *Local) checkLeftover(ctx context.Context, cli *client.Client, name stri
 
 // humanBytes formats n bytes for a message.
 func humanBytes(n uint64) string {
-	const unit = 1024
-	if n < unit {
+	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB"}
+	v, i := float64(n), 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	switch {
+	case i == 0:
 		return fmt.Sprintf("%d B", n)
+	case v >= 100:
+		// toFixed rounds a half up and %f to even, so round first.
+		return fmt.Sprintf("%.0f %s", math.Round(v), units[i])
+	default:
+		return fmt.Sprintf("%.1f %s", math.Round(v*10)/10, units[i])
 	}
-	div, exp := uint64(unit), 0
-	for m := n / unit; m >= unit; m /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // putVolume is one volume a restore has changed, and how to undo it.

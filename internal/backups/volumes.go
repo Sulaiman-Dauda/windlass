@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -201,16 +202,21 @@ func (s *Service) checkRoom(ctx context.Context, project string, req agent.Archi
 
 // formatBytes formats n bytes for a message.
 func formatBytes(n uint64) string {
-	const unit = 1024
-	if n < unit {
+	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB"}
+	v, i := float64(n), 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	switch {
+	case i == 0:
 		return fmt.Sprintf("%d B", n)
+	case v >= 100:
+		// toFixed rounds a half up and %f to even, so round first.
+		return fmt.Sprintf("%.0f %s", math.Round(v), units[i])
+	default:
+		return fmt.Sprintf("%.1f %s", math.Round(v*10)/10, units[i])
 	}
-	div, exp := uint64(unit), 0
-	for m := n / unit; m >= unit; m /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // encodeVolumes is the volumes column value: a JSON array, or empty.
