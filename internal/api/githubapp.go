@@ -139,8 +139,8 @@ func (a *API) handleGitHubAppCallback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings/auth?github_app_error="+code, http.StatusFound)
 	}
 
-	stateCookie, err := r.Cookie(ghAppStateCookie)
-	if err != nil || stateCookie.Value == "" || r.URL.Query().Get("state") != stateCookie.Value {
+	state, ok := unquotedCookie(r, ghAppStateCookie)
+	if !ok || r.URL.Query().Get("state") != state {
 		fail("state_mismatch")
 		return
 	}

@@ -216,12 +216,12 @@ func (a *API) handleOAuthTOTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	ticket, err := r.Cookie(oauthTOTPCookie)
-	if err != nil || ticket.Value == "" {
+	ticket, ok := unquotedCookie(r, oauthTOTPCookie)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "totp_expired", "sign in again")
 		return
 	}
-	cookie, user, err := a.Auth.CompletePendingTOTP(r.Context(), ticket.Value, strings.TrimSpace(req.Code), remoteIP(r), r.UserAgent())
+	cookie, user, err := a.Auth.CompletePendingTOTP(r.Context(), ticket, strings.TrimSpace(req.Code), remoteIP(r), r.UserAgent())
 	switch {
 	case errors.Is(err, auth.ErrTOTPRequired):
 		writeError(w, http.StatusUnauthorized, "totp_required", "enter your authenticator code")
@@ -276,6 +276,17 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Secure:   isTLS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+// unquotedCookie returns the named cookie's value when present, non-empty, and
+// not quoted. Go strips the quotes from a double-quoted value; the browser
+// never sends one, so a quoted cookie is treated as missing.
+func unquotedCookie(r *http.Request, name string) (string, bool) {
+	c, err := r.Cookie(name)
+	if err != nil || c.Quoted || c.Value == "" {
+		return "", false
+	}
+	return c.Value, true
 }
 
 // isTLS reports whether the client reached Windlass over HTTPS, directly or
