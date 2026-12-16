@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
 	"github.com/windlass-dev/windlass/internal/agent"
@@ -32,6 +34,28 @@ const (
 )
 
 type dockerLocal struct{ l *Local }
+
+// containerIPAddress picks the address reported for a container that is on
+// several networks. The map has no order, and a macvlan or overlay address may
+// not be reachable from the host, so the choice must be the same on every call:
+// the project's default network (<project>_default) when it has an address,
+// otherwise the address on the network with the smallest name.
+func containerIPAddress(project string, networks map[string]*network.EndpointSettings) string {
+	if nw := networks[project+"_default"]; nw != nil && nw.IPAddress.IsValid() {
+		return nw.IPAddress.String()
+	}
+	names := make([]string, 0, len(networks))
+	for name := range networks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if nw := networks[name]; nw != nil && nw.IPAddress.IsValid() {
+			return nw.IPAddress.String()
+		}
+	}
+	return ""
+}
 
 func (d dockerLocal) ListContainers(ctx context.Context, filter agent.ContainerFilter) ([]agent.Container, error) {
 	cli, err := d.l.docker()
@@ -72,12 +96,7 @@ func (d dockerLocal) ListContainers(ctx context.Context, filter agent.ContainerF
 			}
 		}
 		if c.NetworkSettings != nil {
-			for _, nw := range c.NetworkSettings.Networks {
-				if nw.IPAddress.IsValid() {
-					ac.IPAddress = nw.IPAddress.String()
-					break
-				}
-			}
+			ac.IPAddress = containerIPAddress(ac.ComposeProject, c.NetworkSettings.Networks)
 		}
 		// Health and restart count need an inspect; keep the list cheap and
 		// parse health from the human status when present.
