@@ -393,7 +393,8 @@ type Container struct {
 	ImageID string `json:"image_id,omitempty"`
 	// Volumes names the Docker volumes the container mounts.
 	Volumes []string `json:"volumes,omitempty"`
-	// IPAddress is the container's address on its first network, reachable
+	// IPAddress is the container's address on one of its networks, chosen the
+	// same way every time (default network first, then by name). It is reachable
 	// from the host on standard bridge networking; used for proxy upstreams.
 	IPAddress string    `json:"ip_address,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
