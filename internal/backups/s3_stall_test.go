@@ -46,7 +46,7 @@ func TestGetFileSucceedsWhileDataKeepsMoving(t *testing.T) {
 	if err := client.GetFile(ctx, "archive.tar.gz", path); err != nil {
 		t.Fatalf("GetFile: %v", err)
 	}
-	got, err := os.ReadFile(path)
+	got, err := os.ReadFile(path) //nolint:gosec // G304: a file under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
