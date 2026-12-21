@@ -13,7 +13,8 @@ import { Tag } from "../ui/Badge";
 import { Icon } from "../ui/Icon";
 import { Segmented } from "../ui/Segmented";
 import { CopyBlock, CopyField } from "../ui/Copy";
-import { timeAgo, formatDate } from "../ui/format";
+import { timeAgo } from "../ui/format";
+import { TokenExpiry } from "../components/TokenExpiry";
 import { CLIENTS, clientSetup, curlCheck, mcpEndpoint, CHECK_PROMPT, type ClientId } from "../components/agentClients";
 
 // Tokens an agent should get: never one that can edit files or read env values.
@@ -211,7 +212,7 @@ function TokenStep({ client }: { client: ClientId }) {
               <span className="font-medium text-fg">{t.name}</span>
               <span className="font-mono text-xs text-fg3">{t.prefix}…</span>
               <Tag>{SCOPE_LABEL[t.scope]}</Tag>
-              <span className="text-xs text-fg3">Expires {formatDate(t.expires_at)}</span>
+              <TokenExpiry t={t} />
               <span className="text-xs text-fg3">{t.last_used_at ? `Used ${timeAgo(t.last_used_at)}` : "Never used"}</span>
             </li>
           ))}
