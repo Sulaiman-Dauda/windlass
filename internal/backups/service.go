@@ -177,6 +177,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	dbDumpErr := sql.NullString{String: dump.reason, Valid: dump.reason != ""}
 	skippedJSON := encodeSkipped(res.skipped)
 	volumesJSON := encodeVolumes(res.volumes)
+	leftOut := strings.Join(dump.leftOut, "\n")
 	ver := res.verify
 	verTables := sql.NullInt64{Int64: ver.tables, Valid: ver.status == verifyOK}
 	verRows := sql.NullInt64{Int64: ver.rows, Valid: ver.status == verifyOK}
@@ -196,8 +197,8 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 		VerifyStatus: ver.status, VerifyDetail: ver.detail,
 		VerifyTables: verTables, VerifyRows: verRows,
 		Sha256:      res.sha256,
-		EncryptedTo: res.encryptedTo,
-		ID:          rec.ID,
+		EncryptedTo: res.encryptedTo, DatabasesLeftOut: leftOut,
+		ID: rec.ID,
 	}); ferr != nil {
 		return db.Backup{}, ferr
 	}
@@ -217,6 +218,7 @@ func (s *Service) Run(ctx context.Context, projectName, kind, destination string
 	rec.VerifyTables, rec.VerifyRows = verTables, verRows
 	rec.Sha256 = res.sha256
 	rec.EncryptedTo = res.encryptedTo
+	rec.DatabasesLeftOut = leftOut
 	if err != nil {
 		return rec, err
 	}
@@ -558,6 +560,8 @@ type dumpResult struct {
 	service, container, engine string
 	// size is the spooled dump's length in bytes.
 	size int64
+	// leftOut are the server's databases the dump does not hold.
+	leftOut []string
 }
 
 // dumpDatabase takes a native dump from the project's database container,
@@ -646,7 +650,32 @@ func (s *Service) dumpDatabase(ctx context.Context, project string) dumpResult {
 		remove()
 		return failed("the dump produced no output")
 	}
-	return dumpResult{status: dumpIncluded, path: path, size: size, service: target.ComposeService, container: target.ID, engine: engine}
+	return dumpResult{status: dumpIncluded, path: path, size: size, service: target.ComposeService, container: target.ID, engine: engine,
+		leftOut: s.otherDatabases(ctx, project, target.ID, engine)}
+}
+
+// otherDatabasesTimeout bounds the listing, which reads only the catalog.
+const otherDatabasesTimeout = 30 * time.Second
+
+// otherDatabases names the databases the engine's dump leaves out. A list
+// that cannot be read is logged and never fails the backup.
+func (s *Service) otherDatabases(ctx context.Context, project, container, engine string) []string {
+	command := dbdetect.OtherDatabasesCommands[engine]
+	if command == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, otherDatabasesTimeout)
+	defer cancel()
+	out, err := s.runCommand(ctx, container, command, nil)
+	if err != nil {
+		s.logger.Warn("could not list the databases the dump leaves out", "project", project, "error", errorLine(err))
+		return nil
+	}
+	names := SplitKeys(out)
+	if len(names) > 0 {
+		s.logger.Warn("the database dump leaves other databases out", "project", project, "databases", names)
+	}
+	return names
 }
 
 // maxDumpReason caps the stored reason; the stderr tail a failed dump

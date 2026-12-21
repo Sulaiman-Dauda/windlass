@@ -255,6 +255,15 @@ components:
           type: array
           items: { type: string }
           description: The age public keys the archive was encrypted to. Absent when it is plain.
+        databases_left_out:
+          type: array
+          items: { type: string }
+          example: [analytics]
+          description: |
+            The Postgres server's other databases when the dump was taken,
+            which this backup does not hold. Absent when there were none, when
+            the list could not be read (the panel's log says so), and for
+            backups taken before v0.66.
         created_at: { type: string }
 
 paths:
