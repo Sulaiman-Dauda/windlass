@@ -21,6 +21,13 @@ A plugin is an optional external process installed under
 - `command` must be a relative path inside the plugin directory.
 - When enabled, Windlass chooses a loopback address and provides it in
   `WINDLASS_PLUGIN_ADDR`. The process must serve HTTP on exactly that address.
+- The process starts in the plugin directory with a small environment: `WINDLASS_PLUGIN_ADDR`,
+  and `PATH`, `HOME`, `LANG`, `TZ` and `TMPDIR` copied from Windlass when Windlass has them
+  set. Nothing else is passed, so a plugin does not see `DOCKER_HOST`, any other `WINDLASS_*`
+  setting, or anything else in the panel's service environment. This changed in v0.66:
+  before it, a plugin inherited the whole of the panel's environment. A value a plugin needs,
+  such as an API key or an address, belongs in its own configuration file under the plugin
+  directory, read relative to the working directory.
 - Requests under `/api/v1/plugins/<name>/proxy/*` are authenticated by Windlass, forwarded to
   the plugin, and have that prefix stripped.
 - Any signed-in user or API token can send `GET`, `HEAD` and `OPTIONS` requests through the
@@ -79,9 +86,11 @@ Disable it with `POST /api/v1/plugins/hello/disable`.
 ## Security and resource guidance
 
 Install only plugins you trust as much as Windlass itself. A plugin runs as the same system
-user as the panel and inherits its environment, so it can read what Windlass can read: the
-database, the encryption key, project files including `.env`, and the Docker socket proxy.
-Windlass gives it no API of its own for any of these, but it does not sandbox it either.
+user as the panel, so it can read what Windlass can read: the database, the encryption key,
+project files including `.env`, and the Docker socket proxy on its loopback port. From v0.66
+it no longer inherits the panel's environment, so it is not handed `DOCKER_HOST` or the
+panel's settings, but that removes the addresses, not the access. Windlass gives it no API of
+its own for any of these, and it does not sandbox it.
 
 Requests reach the plugin's server without the caller's credentials. The proxy removes the
 `Authorization` header and the `windlass_session` cookie, so the plugin process cannot
