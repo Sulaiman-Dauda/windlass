@@ -94,7 +94,7 @@ components:
         can_read_secrets:
           type: boolean
           description: Whether the token sees real env values. Without it, env reads come back masked.
-        expires_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time, description: Null for a token that never expires. }
         expired: { type: boolean }
         last_used_at: { type: [string, "null"], format: date-time }
         last_used_ip: { type: [string, "null"] }
@@ -539,6 +539,13 @@ paths:
                     needs a member or admin and acts as a viewer plus the five
                     deploy routes. can_read_secrets has no effect on read or deploy.
                 expires_in_days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+                never_expires:
+                  type: boolean
+                  default: false
+                  description: |
+                    The token works until it is revoked. Cannot be sent with
+                    expires_in_days, and refused when an admin has turned such
+                    tokens off.
                 can_read_secrets: { type: boolean, default: false }
       responses:
         "201":
@@ -553,7 +560,34 @@ paths:
                     properties:
                       token: { type: string, description: "The full token. Store it now." }
         "400": { description: Invalid name, scope or expiry }
-        "403": { description: Not an admin, scope above your role, or called with a token }
+        "403": { description: "Not an admin, scope above your role, called with a token, or never_expires_off: an admin turned off tokens that never expire" }
+
+  /auth/tokens/settings:
+    get:
+      summary: API token settings (admin)
+      operationId: getTokenSettings
+      security: [{ session: [] }]
+      responses:
+        "200": { description: "{allow_never_expires}" }
+        "403": { description: "Not an admin, or called with a token" }
+    put:
+      summary: Allow or refuse new tokens that never expire (admin)
+      description: Tokens that already never expire keep working until they are revoked.
+      operationId: setTokenSettings
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allow_never_expires]
+              properties:
+                allow_never_expires: { type: boolean, description: On by default. }
+      responses:
+        "200": { description: The saved settings }
+        "400": { description: allow_never_expires is missing or not a boolean }
+        "403": { description: "Not an admin, or called with a token" }
 
   /auth/tokens/{id}:
     delete:
