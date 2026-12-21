@@ -45,7 +45,10 @@ type backupDTO struct {
 	SHA256 string `json:"sha256,omitempty"`
 	// EncryptedTo are the age public keys the archive was encrypted to.
 	EncryptedTo []string `json:"encrypted_to,omitempty"`
-	CreatedAt   string   `json:"created_at"`
+	// DatabasesLeftOut are the Postgres server's other databases, which the
+	// dump does not hold.
+	DatabasesLeftOut []string `json:"databases_left_out,omitempty"`
+	CreatedAt        string   `json:"created_at"`
 }
 
 func toBackupDTO(b db.Backup) backupDTO {
@@ -58,8 +61,8 @@ func toBackupDTO(b db.Backup) backupDTO {
 		Verify:       b.VerifyStatus, VerifyDetail: b.VerifyDetail,
 		VerifyTables: nullInt(b.VerifyTables), VerifyRows: nullInt(b.VerifyRows),
 		SHA256:      b.Sha256,
-		EncryptedTo: backups.SplitKeys(b.EncryptedTo),
-		CreatedAt:   b.CreatedAt,
+		EncryptedTo: backups.SplitKeys(b.EncryptedTo), DatabasesLeftOut: backups.SplitKeys(b.DatabasesLeftOut),
+		CreatedAt: b.CreatedAt,
 	}
 }
 

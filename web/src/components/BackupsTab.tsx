@@ -31,6 +31,8 @@ interface Backup {
   verify_detail?: string;
   /** The age public keys the archive was encrypted to; absent when it is plain. */
   encrypted_to?: string[];
+  /** The Postgres server's other databases, which the dump does not hold. */
+  databases_left_out?: string[];
   created_at: string;
 }
 
@@ -205,6 +207,13 @@ export default function BackupsTab({ project }: { project: string }) {
                             Left out <code className="font-mono text-fg2">{s.path}</code>: {s.reason}
                           </div>
                         ))}
+                      {b.databases_left_out?.length ? (
+                        <div className="mt-1 max-w-72 break-words text-xs text-fg3">
+                          <span className="text-warn">Databases not backed up: </span>
+                          <code className="font-mono text-fg2">{b.databases_left_out.join(", ")}</code>. Windlass dumps one
+                          Postgres database per project.
+                        </div>
+                      ) : null}
                       {b.volumes?.map((v) => <VolumeLine key={v.key} v={v} />)}
                       {b.status === "done" && b.verify && <VerifyLine b={b} />}
                     </td>
@@ -229,6 +238,8 @@ export default function BackupsTab({ project }: { project: string }) {
                         <StatusPill tone="err">Dump did not restore</StatusPill>
                       ) : b.status === "done" && b.volumes?.some((v) => v.status === "failed") ? (
                         <StatusPill tone="warn">Volume not copied whole</StatusPill>
+                      ) : b.status === "done" && b.databases_left_out?.length ? (
+                        <StatusPill tone="warn">Some databases left out</StatusPill>
                       ) : b.status === "done" && b.skipped_paths?.some((s) => s.kind === "unreadable") ? (
                         <StatusPill tone="warn">Some files left out</StatusPill>
                       ) : b.status === "done" ? (

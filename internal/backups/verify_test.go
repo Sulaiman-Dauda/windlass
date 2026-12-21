@@ -24,6 +24,8 @@ type verifyEnv struct {
 	load         fake.ExecScript
 	counts       string
 	readyExit    int
+	// others is the listing of the server's other databases.
+	others fake.ExecScript
 	// goneAfterLoad makes the throwaway stop answering once a load ran.
 	goneAfterLoad, loaded bool
 	// onLoad runs as the load starts.
@@ -45,6 +47,8 @@ func (e *verifyEnv) install(ag *fake.Fake) {
 	ag.ExecFunc = func(id string, cmd []string) (fake.ExecScript, bool) {
 		line := strings.Join(cmd, " ")
 		switch {
+		case id == "pg" && strings.Contains(line, "pg_database"):
+			return e.others, true
 		case id == "pg" && strings.Contains(line, "pg_class") && !strings.Contains(line, "count"):
 			return fake.ExecScript{Output: e.tables}, true
 		case id == "pg" && strings.Contains(line, "pg_dump"):

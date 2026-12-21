@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,7 +174,16 @@ func TestDumpDatabaseRealContainers(t *testing.T) {
 			project := "windlass-inttest-dump-" + name
 			seed := "CREATE TABLE windlass_marker (note VARCHAR(40));\n" +
 				"INSERT INTO windlass_marker VALUES ('backup-proof');\n"
-			if !strings.HasPrefix(name, "postgres") {
+			var leftOut []string
+			if strings.HasPrefix(name, "postgres") {
+				seed += "CREATE DATABASE \"odd name\";\nCREATE DATABASE analytics;\n"
+				leftOut = []string{"analytics", "odd name"}
+				if name == "postgres-scram" {
+					// The default database counts once it has a table.
+					seed += "\\connect postgres\nCREATE TABLE kept_here (n int);\n"
+					leftOut = append(leftOut, "postgres")
+				}
+			} else {
 				seed = "USE appdb;\n" + seed
 			}
 			for file, body := range map[string]string{"compose.yaml": compose, "seed.sql": seed} {
@@ -198,6 +208,9 @@ func TestDumpDatabaseRealContainers(t *testing.T) {
 			res := s.dumpDatabase(ctx, project)
 			if res.status != dumpIncluded {
 				t.Fatalf("no dump taken: %+v", res)
+			}
+			if !slices.Equal(res.leftOut, leftOut) {
+				t.Errorf("databases left out = %q, want %q", res.leftOut, leftOut)
 			}
 			dump, err := os.ReadFile(res.path)
 			if err != nil {
