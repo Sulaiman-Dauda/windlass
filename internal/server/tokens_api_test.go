@@ -296,7 +296,7 @@ func TestOnlyAdminsCreateTokens(t *testing.T) {
 func TestTokenThatNeverExpires(t *testing.T) {
 	e := newTestEnv(t)
 	cookie := e.login(t)
-	const tokens, settings = "/api/v1/auth/tokens", "/api/v1/auth/tokens/settings"
+	const route, settings = "/api/v1/auth/tokens", "/api/v1/auth/tokens/settings"
 	never := map[string]any{"name": "ci", "scope": "read", "never_expires": true}
 
 	// Allowed on a fresh install. The API shows null, never a made-up date.
@@ -306,8 +306,8 @@ func TestTokenThatNeverExpires(t *testing.T) {
 	}
 	tok := e.createToken(t, cookie, never)
 	for _, rec := range []*httptest.ResponseRecorder{
-		e.do(t, http.MethodGet, tokens, nil, cookie),
-		e.doBearer(t, http.MethodGet, tokens+"/current", tok.Token, nil),
+		e.do(t, http.MethodGet, route, nil, cookie),
+		e.doBearer(t, http.MethodGet, route+"/current", tok.Token, nil),
 	} {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"expires_at":null,"expired":false`) {
 			t.Errorf("token shown as %d: %s", rec.Code, rec.Body.String())
@@ -322,11 +322,11 @@ func TestTokenThatNeverExpires(t *testing.T) {
 		{"name": "x", "scope": "read", "expires_in_days": 366},
 		{"name": "x", "scope": "read", "expires_in_days": 213505}, // wraps to about a day
 	} {
-		if rec := e.do(t, http.MethodPost, tokens, body, cookie); rec.Code != http.StatusBadRequest {
+		if rec := e.do(t, http.MethodPost, route, body, cookie); rec.Code != http.StatusBadRequest {
 			t.Errorf("create %v = %d: %s, want 400", body, rec.Code, rec.Body.String())
 		}
 	}
-	rec := e.do(t, http.MethodPost, tokens, map[string]any{"name": "x", "scope": "read", "expires_in_days": 0}, cookie)
+	rec := e.do(t, http.MethodPost, route, map[string]any{"name": "x", "scope": "read", "expires_in_days": 0}, cookie)
 	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), `"expires_at":null`) {
 		t.Errorf("expires_in_days 0 = %d: %s, want the 90 day default", rec.Code, rec.Body.String())
 	}
@@ -342,18 +342,18 @@ func TestTokenThatNeverExpires(t *testing.T) {
 		strings.TrimSpace(rec.Body.String()) != `{"allow_never_expires":false}` {
 		t.Fatalf("turn off = %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do(t, http.MethodPost, tokens, never, cookie); rec.Code != http.StatusForbidden ||
+	if rec := e.do(t, http.MethodPost, route, never, cookie); rec.Code != http.StatusForbidden ||
 		!strings.Contains(rec.Body.String(), "never_expires_off") {
 		t.Errorf("create while off = %d: %s, want 403 never_expires_off", rec.Code, rec.Body.String())
 	}
 	e.createToken(t, cookie, map[string]any{"name": "dated", "scope": "read", "expires_in_days": 7})
-	if rec := e.doBearer(t, http.MethodGet, tokens+"/current", tok.Token, nil); rec.Code != http.StatusOK {
+	if rec := e.doBearer(t, http.MethodGet, route+"/current", tok.Token, nil); rec.Code != http.StatusOK {
 		t.Errorf("existing token while off = %d, want 200", rec.Code)
 	}
-	if rec := e.do(t, http.MethodDelete, tokens+"/"+itoa(tok.ID), nil, cookie); rec.Code != http.StatusNoContent {
+	if rec := e.do(t, http.MethodDelete, route+"/"+itoa(tok.ID), nil, cookie); rec.Code != http.StatusNoContent {
 		t.Fatalf("revoke = %d", rec.Code)
 	}
-	if rec := e.doBearer(t, http.MethodGet, tokens+"/current", tok.Token, nil); rec.Code != http.StatusUnauthorized {
+	if rec := e.doBearer(t, http.MethodGet, route+"/current", tok.Token, nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("revoked token = %d, want 401", rec.Code)
 	}
 
