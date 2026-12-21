@@ -279,8 +279,25 @@ func TestConfigHashMatchesContainerLabel(t *testing.T) {
 		t.Error("an edited service must hash differently")
 	}
 
-	du, err := l.Docker().DiskUsage(ctx)
-	if err != nil || du.Images.Count == 0 || du.Containers.Count == 0 {
-		t.Errorf("disk usage = %+v, %v", du, err)
+	du := diskUsage(ctx, t, l)
+	if du.Images.Count == 0 || du.Containers.Count == 0 {
+		t.Errorf("disk usage = %+v", du)
+	}
+}
+
+// diskUsage reads the daemon's disk usage. Other packages run containers on
+// the same daemon, and Docker fails the whole reading when one of them
+// deletes a file while it is being measured, so that error is tried again.
+func diskUsage(ctx context.Context, t *testing.T, l *Local) agent.DiskUsage {
+	t.Helper()
+	for try := 1; ; try++ {
+		du, err := l.Docker().DiskUsage(ctx)
+		if err == nil {
+			return du
+		}
+		if try == 5 || !strings.Contains(err.Error(), "no such file or directory") {
+			t.Fatalf("disk usage, try %d: %v", try, err)
+		}
+		time.Sleep(time.Second)
 	}
 }
