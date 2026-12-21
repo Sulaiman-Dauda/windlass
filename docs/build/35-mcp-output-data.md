@@ -42,8 +42,10 @@ reports 13 of 13 standing before and after.
 
 - `get_logs` `log` and `error`; `get_deployment` event `message` and error fields;
   `get_project` `services_note` and last deployment errors; `list_deployments` errors;
-  `list_backups` `error`, `db_dump_error`, `verify_detail`, `databases_left_out`; write tool API errors. All of
+  `list_backups` `error`, `db_dump_error`, `verify_detail`; write tool API errors. All of
   these were scrubbed and now strip in the same call.
+- `list_backups` `databases_left_out` (added in unit 39): database names, stripped by
+  `toolResult` and not scrubbed.
 - `get_staging` `commits[].subject` and `author` (from `git log` of staging's checkout),
   drift file names and branches. All stripped by `toolResult`; subjects and authors are
   scrubbed too, against the env values of live and staging together.

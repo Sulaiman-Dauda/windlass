@@ -1,7 +1,7 @@
 # 39 Databases a dump leaves out
 
 Status: built 21/12/2026 on `v066/postgres-other-dbs` for v0.66, the warning in issue 192.
-Dumping the other databases stays open there. Not part of the MCP scaffold.
+Dumping the other databases stays open there. The MCP scaffold's locked surface is not touched.
 
 ## Touches
 
@@ -54,5 +54,5 @@ default, which an older binary ignores.
 ## Done when
 
 The integration test lists two extra databases on real Postgres, with trust and with password
-authentication, and none on MySQL. `go vet`, `go test -race`, `make lint`, `npm run build`,
+authentication, a `postgres` that holds a table in the second, and none on MySQL. `go vet`, `go test -race`, `make lint`, `npm run build`,
 web tests and `scaffold-check` pass.
