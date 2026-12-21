@@ -283,7 +283,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st := map[string]any{"live": "web", "staging": "web-staging", "drift": []any{},
 			"promotable": map[string]any{"number": 5, "status": "succeeded"}}
 		if f.commitSubject != "" {
-			st["commits"] = []map[string]any{{"hash": "4f2a1c9", "subject": f.commitSubject, "author": "dev\x1b[8m"}}
+			st["commits"] = []map[string]any{{"hash": "4f2a1c9", "subject": f.commitSubject, "author": "dev\x1b[8m " + plantedSecret}}
 		}
 		writeTestJSON(w, 200, st)
 	case "/projects/web/backups":

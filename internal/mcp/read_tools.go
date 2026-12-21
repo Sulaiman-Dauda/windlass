@@ -400,7 +400,42 @@ func getStaging(t *toolCtx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"project": name, "has_staging": true, "staging": raw}, nil
+	var staging object
+	if err := json.Unmarshal(raw, &staging); err != nil {
+		return nil, fmt.Errorf("unexpected answer from Windlass: %v", err)
+	}
+	if err := scrubCommits(t, staging); err != nil {
+		return nil, err
+	}
+	return map[string]any{"project": name, "has_staging": true, "staging": staging}, nil
+}
+
+// scrubCommits scrubs the subject and author of each commit in a staging
+// answer. Both branches are one repository's history, so a subject can quote
+// a value of live or of its staging.
+func scrubCommits(t *toolCtx, staging object) error {
+	if _, ok := staging["commits"]; !ok {
+		return nil
+	}
+	commits, err := decodeList(staging["commits"])
+	if err != nil {
+		return err
+	}
+	if len(commits) == 0 {
+		return nil
+	}
+	sc := t.s.scrubberOrWithhold(t, stringField(staging, "live"), stringField(staging, "staging"))
+	for _, c := range commits {
+		for _, field := range []string{"subject", "author"} {
+			setString(c, field, sc.scrub(stringField(c, field)))
+		}
+	}
+	b, err := json.Marshal(commits)
+	if err != nil {
+		return err
+	}
+	staging["commits"] = b
+	return nil
 }
 
 func listBackups(t *toolCtx) (any, error) {
