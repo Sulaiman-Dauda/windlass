@@ -470,7 +470,8 @@ func (s *Service) Restore(ctx context.Context, projectName string, backupID int6
 		if err != nil {
 			return err
 		}
-		downloaded := filepath.Join(dir, "restore-"+filepath.Base(b.Path))
+		// The prefix lets the agent clear it if the panel dies on the way.
+		downloaded := filepath.Join(dir, ".windlass-download-"+filepath.Base(b.Path))
 		archivePath = downloaded
 		if err := newS3(cfg).GetFile(ctx, b.Path, downloaded); err != nil {
 			return err

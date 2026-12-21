@@ -1385,6 +1385,13 @@ func (d dockerFake) RemoveScratch(ctx context.Context, id string) error {
 	return nil
 }
 
+func (d dockerFake) RemoveHelpers(ctx context.Context, before time.Time) ([]string, error) {
+	if err := d.f.record("docker.removehelpers("+before.UTC().Format(time.RFC3339)+")", nil); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
 func (d dockerFake) VolumeSizes(ctx context.Context) (map[string]int64, error) {
 	if err := d.f.record("docker.volumesizes", nil); err != nil {
 		return nil, err

@@ -308,7 +308,13 @@ export default function Dashboard() {
                     {update.data ? (
                       <>
                         {update.data.current_version}
-                        {update.data.update_available ? `, ${update.data.version} available` : ", latest"}
+                        {/* A failed check keeps the last answer: an update it found is
+                            still there, but "latest" may no longer be true. */}
+                        {update.data.update_available
+                          ? `, ${update.data.version} available`
+                          : update.isError
+                            ? ", update check failed"
+                            : ", latest"}
                       </>
                     ) : (
                       <Pending failed={update.isError} />
