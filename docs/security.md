@@ -212,6 +212,14 @@ it stops:
 - It trusts the repository `WINDLASS_UPDATE_REPO` names, `Sulaiman-Dauda/windlass` by
   default. Pointing it at a fork trusts that fork's `release.yaml`. A fork that releases from
   another workflow file is refused: the workflow path is fixed.
+- From v0.66 the repository is also pinned by its numeric GitHub ID, which the signing
+  certificate carries. A name can be given up and registered again by someone else; the ID
+  cannot. The default repository's ID, `1299760684`, is built in. Pointing
+  `WINDLASS_UPDATE_REPO` anywhere else needs `WINDLASS_UPDATE_REPO_ID` too, or the panel
+  refuses to check for updates and logs a warning at startup saying so.
+- GitHub keeps the ID when a repository is transferred, so a release built after the planned
+  move to `windlass-dev/windlass` is accepted under that name as well, but only with the
+  pinned ID. Any other name is refused whatever its ID.
 - It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
   push a tag and have the real workflow build it gets a valid attestation.
 - The check runs in the version you are updating from. Versions before v0.64 check the
