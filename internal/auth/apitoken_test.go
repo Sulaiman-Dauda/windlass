@@ -162,6 +162,69 @@ func TestAPITokenAuthentication(t *testing.T) {
 	}
 }
 
+func TestTokenThatNeverExpires(t *testing.T) {
+	ctx := context.Background()
+	s, q := newTokenTestService(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	admin, err := q.CreateUser(ctx, db.CreateUserParams{Email: "a@example.com", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	never, tok, err := s.CreateAPITokenNeverExpires(ctx, admin, "ci", "read", false)
+	if err != nil || tok.NeverExpires != 1 || tok.ExpiresAt != "" {
+		t.Fatalf("never-expiring token = %+v, %v", tok, err)
+	}
+	dated, _, err := s.CreateAPIToken(ctx, admin, "ci", "read", false, MaxTokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same limits apply as to any other token.
+	viewer, err := q.CreateUser(ctx, db.CreateUserParams{Email: "v@example.com", Role: "viewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CreateAPITokenNeverExpires(ctx, viewer, "ci", "write", false); !errors.Is(err, ErrScopeAbove) {
+		t.Errorf("viewer's write token err = %v", err)
+	}
+
+	now = now.AddDate(20, 0, 0)
+	if _, _, err := s.AuthenticateAPIToken(ctx, never, ""); err != nil {
+		t.Errorf("after 20 years: %v", err)
+	}
+	if _, _, err := s.AuthenticateAPIToken(ctx, dated, ""); err == nil {
+		t.Error("dated token still accepted after 20 years")
+	}
+	// Only the flag means never: an expiry that cannot be read is expired.
+	if !TokenExpired(db.ApiToken{ExpiresAt: ""}, now) {
+		t.Error("an empty expiry without the flag counts as never expiring")
+	}
+	if err := q.RevokeAPIToken(ctx, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AuthenticateAPIToken(ctx, never, ""); err == nil {
+		t.Error("revoked token accepted")
+	}
+}
+
+// A setting that cannot be read must refuse the token, not allow it.
+func TestNeverExpiresSettingFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s, q := newTokenTestService(t)
+	admin, err := q.CreateUser(ctx, db.CreateUserParams{Email: "a@example.com", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if on, err := s.NeverExpiresAllowed(ctx); err == nil || on {
+		t.Errorf("allowed = %v, %v with an unreadable setting", on, err)
+	}
+	if _, _, err := s.CreateAPITokenNeverExpires(ctx, admin, "ci", "read", false); err == nil {
+		t.Error("token created with an unreadable setting")
+	}
+}
+
 func TestAPITokenRevocationAndScopeCeiling(t *testing.T) {
 	ctx := context.Background()
 	s, q := newTokenTestService(t)

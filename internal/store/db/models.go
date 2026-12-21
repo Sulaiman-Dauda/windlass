@@ -33,6 +33,7 @@ type ApiToken struct {
 	CreatedAt      string
 	RevokedAt      sql.NullString
 	CanDeploy      int64
+	NeverExpires   int64
 }
 
 type AuditLog struct {

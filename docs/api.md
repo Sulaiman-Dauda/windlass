@@ -79,8 +79,14 @@ change compose and deploy, and a container it starts can print its environment t
 logs. Treat any token that can deploy as able to reach the project's secrets, and store it
 as carefully as the secrets themselves.
 
-Every token expires, after 90 days by default and at most 365. Tokens can be revoked at
-any time in Settings. An admin can also open a user's tokens from the Users card in
+A token expires after 90 days by default and at most 365. You can also pick **Never
+expires**, and the token then works until someone revokes it. If one leaks, whoever has it
+keeps the access until you notice, so use it only where the job cannot be given a new token.
+In the API it is `"never_expires": true` in place of `expires_in_days`, and `expires_at`
+comes back as `null`. An admin can turn the choice off under **Settings, API tokens**. Tokens
+that already never expire keep working until they are revoked.
+
+Tokens can be revoked at any time in Settings. An admin can also open a user's tokens from the Users card in
 Settings and revoke one, or call `GET /users/{id}/tokens` and
 `DELETE /users/{id}/tokens/{tokenID}`. The audit log records which token made each change.
 Signing out does not end tokens. If an account may have been compromised, revoke its
