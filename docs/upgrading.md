@@ -24,6 +24,13 @@ panel's service for a plugin to read. A plugin that needs such a value now has t
 from its own configuration under its plugin directory. The
 [plugin SDK](../plugins-sdk/README.md) has the contract.
 
+### Updates from another repository
+
+If you set `WINDLASS_UPDATE_REPO`, set `WINDLASS_UPDATE_REPO_ID` to that repository's numeric
+GitHub ID too (`gh api repos/OWNER/NAME --jq .id`). Until you do, the panel refuses to check
+for updates and says so under Settings, System. Installs on the default repository need no
+change.
+
 ## v0.64
 
 The panel now installs an update only when GitHub holds build provenance for the exact

@@ -53,13 +53,12 @@ v0.60 certificate in `testdata` carries `1299760684` there.
   is not, so this refuses nothing genuine.
 - **A changed repository without an ID refuses the check.** "Changed" compares without case,
   as GitHub does. It refuses in `Check`, before any request; the panel itself starts as
-  usual and logs the refusal as a warning at startup, because the Software updates card is
-  hidden while a check fails (unchanged; showing the reason there is left for later).
+  usual and logs the refusal as a warning at startup. The Software updates card shows why a
+  check failed, with a button to check again.
   A configured ID is parsed as a number, so leading zeros or a trailing space still match. Setting `windlass-dev/windlass`
   without an ID is refused too, as the rule says. A non-numeric ID is refused the same way.
-- **API requests still use the name.** Releases and attestations are fetched by
-  `WINDLASS_UPDATE_REPO`. After a transfer GitHub redirects the old name's API paths and Go's
-  client follows them. Not tested here; see Not done.
+- **API requests use the ID.** Releases and attestations are fetched from
+  `api.github.com/repositories/<ID>`, which cannot pass to whoever takes the old name.
 
 ## Risk
 
@@ -83,6 +82,6 @@ each check fails a test. `go vet`, `go test ./...`, `make lint` pass.
 - No real bundle from `windlass-dev/windlass` exists, so the new name passing is tested on a
   certificate summary in `checkBuild`, not through signature verification. Removing
   `movedRepo` from the subject pattern in `verifyProvenance` fails no test.
-- The redirect after a transfer is not exercised. Updating across the move should be checked
+- A transfer is not exercised. Updating across the move should be checked
   on a scratch install once the repository has moved.
 - The one-line wiring in `cmd/windlass/main.go` has no test.

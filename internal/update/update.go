@@ -40,7 +40,8 @@ const (
 	movedRepo = "windlass-dev/windlass"
 )
 
-// Repo is the GitHub repository releases are fetched from.
+// Repo is the name of the GitHub repository releases must have been built in.
+// They are fetched by its ID.
 var Repo = DefaultRepo
 
 // RepoID is the numeric ID of Repo, from WINDLASS_UPDATE_REPO_ID. Empty means
@@ -68,9 +69,19 @@ func pinnedRepoID() (string, error) {
 	return strconv.FormatUint(n, 10), nil
 }
 
+// repoAPI is the GitHub API address of the update repository, by its pinned
+// ID: a name can pass to someone else, and after a transfer it answers only
+// through a redirect.
+func repoAPI() (string, error) {
+	id, err := pinnedRepoID()
+	if err != nil {
+		return "", err
+	}
+	return "https://api.github.com/repositories/" + id, nil
+}
+
 // CheckRepoConfig reports why update checks would be refused, so the panel
-// can say so in its log at startup: the Software updates card is hidden while
-// a check fails.
+// can say so in its log at startup as well as in Settings.
 func CheckRepoConfig() error {
 	_, err := pinnedRepoID()
 	return err
@@ -124,14 +135,15 @@ type ghRelease struct {
 // Check queries the latest release.
 func (s *Service) Check(ctx context.Context) (Release, error) {
 	rel := Release{CurrentVer: version.Version, ApplySupported: supported()}
-	if _, err := pinnedRepoID(); err != nil {
+	repo, err := repoAPI()
+	if err != nil {
 		return rel, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://api.github.com/repos/"+Repo+"/releases/latest", nil)
+		repo+"/releases/latest", nil)
 	if err != nil {
 		return rel, err
 	}
@@ -145,7 +157,7 @@ func (s *Service) Check(ctx context.Context) (Release, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return rel, fmt.Errorf("github releases: %s", resp.Status)
+		return rel, fmt.Errorf("github releases for %s (%s): %s", Repo, strings.TrimPrefix(repo, "https://api.github.com/"), resp.Status)
 	}
 
 	var gh ghRelease
