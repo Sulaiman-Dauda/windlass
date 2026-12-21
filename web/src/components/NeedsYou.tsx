@@ -6,6 +6,7 @@ import { Icon, type IconName } from "../ui/Icon";
 import { Button, btn } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { CopyField } from "../ui/Copy";
+import { Skeleton } from "../ui/Skeleton";
 import { formatStamp, timeAgo } from "../ui/format";
 
 const kindIcon: Record<string, IconName> = {
@@ -44,11 +45,14 @@ export function needsYouVisible(items: AttentionItem[]): number {
 /**
  * What needs a person on this server, from /system/attention. The card is
  * absent when the list is empty or cannot be read: an empty card would be
- * noise, and the dashboard below still shows the state.
+ * noise, and the dashboard below still shows the state. While the list is
+ * on its way it holds the space of a one-row card, so the dashboard below
+ * can draw without waiting for it.
  */
 export default function NeedsYou() {
   const attention = useAttention();
   const [all, setAll] = useState(false);
+  if (attention.isPending) return <NeedsYouPending />;
   const items = attention.data?.items ?? [];
   if (items.length === 0) return null;
   const shown = all ? items : items.slice(0, needsYouVisible(items));
@@ -105,6 +109,36 @@ export default function NeedsYou() {
           </Button>
         </div>
       )}
+    </Card>
+  );
+}
+
+/**
+ * The header and one row of the card with its title and detail line, at
+ * their real heights: each bar sits on a line of the real text size (the
+ * zero-width space is a strut).
+ */
+function NeedsYouPending() {
+  return (
+    <Card aria-hidden="true">
+      <div className="flex items-center px-[18px] py-3.5 text-md">
+        {"\u200b"}
+        <Skeleton className="h-4 w-24" />
+      </div>
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-3 border-t border-hairline px-4 py-3 sm:px-[18px]">
+        <Skeleton className="h-7 w-7 self-start sm:self-center" />
+        {/* Every row has a title and a detail line. */}
+        <div className="grid min-w-0 gap-px">
+          <span className="flex items-center text-sm">
+            {"\u200b"}
+            <Skeleton className="h-3.5 w-1/2" />
+          </span>
+          <span className="flex items-center text-xs">
+            {"\u200b"}
+            <Skeleton className="h-3 w-3/4" />
+          </span>
+        </div>
+      </div>
     </Card>
   );
 }

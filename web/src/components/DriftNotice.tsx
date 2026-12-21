@@ -1,6 +1,4 @@
-import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { useDeployments } from "../api/deployments";
+import { useRecheckOnDeploy } from "../api/recheck";
 import { useProjectDrift, type ServiceDrift } from "../api/projects";
 import { Callout } from "../ui/Page";
 
@@ -21,12 +19,7 @@ function reason(r: ServiceDrift): string | null {
 export default function DriftNotice({ project }: { project: string }) {
   const drift = useProjectDrift(project).data;
   // A deploy that finishes is the usual fix, so check again at once.
-  const qc = useQueryClient();
-  const latest = useDeployments(project).data?.[0];
-  const stamp = latest ? `${latest.id}-${latest.status}` : "";
-  useEffect(() => {
-    if (stamp) void qc.invalidateQueries({ queryKey: ["projects", project, "drift"] });
-  }, [qc, project, stamp]);
+  useRecheckOnDeploy(project, "drift");
   if (!drift?.drifted) return null;
   const rows = drift.services.flatMap((r) => {
     const why = reason(r);

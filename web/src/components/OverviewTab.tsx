@@ -19,12 +19,14 @@ import { StatusPill, StatusDot, type Tone } from "../ui/Badge";
 import { Callout } from "../ui/Page";
 import { Icon } from "../ui/Icon";
 import { Skeleton } from "../ui/Skeleton";
+import { useBriefWait } from "../ui/useBriefWait";
 import { elapsed, formatBytes, formatDuration, formatStamp, timeAgo } from "../ui/format";
 import { btn } from "../ui/Button";
 import { useToast, errorText } from "../ui/Toast";
 import { repoName } from "./ProjectsTable";
 import StagingCard from "./StagingCard";
 import DriftNotice from "./DriftNotice";
+import PolicyCard from "./PolicyCard";
 import CreateStagingDialog from "./CreateStagingDialog";
 import { Button } from "../ui/Button";
 import { Steps, summaryStates } from "./Steps";
@@ -56,9 +58,13 @@ export default function OverviewTab({ project }: { project: string }) {
 
   // The Compose note and the drift notice sit above the services table and
   // the row count is unknown until compose ps answers, so the tab waits for
-  // both (a few hundred milliseconds) behind one block instead of growing
-  // piece by piece. The other reads are already loaded by the project page.
-  if (services.isPending || drift.isPending) return <Skeleton className="h-[420px] w-full rounded-card" />;
+  // compose ps (a few hundred milliseconds) behind one block instead of
+  // growing piece by piece, and for a moment for drift. Drift asks Docker
+  // about every image and can be slow: past that moment the tab draws and
+  // the drift notice keeps a space of its own. The other reads are already
+  // loaded by the project page.
+  const holding = useBriefWait(drift.isPending, project);
+  if (services.isPending || holding) return <Skeleton className="h-[420px] w-full rounded-card" />;
 
   return (
     <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
@@ -176,6 +182,7 @@ export default function OverviewTab({ project }: { project: string }) {
         <DomainsSummary project={project} />
         <SourceSummary project={project} />
         <StagingOffer project={project} />
+        <PolicyCard project={project} />
       </div>
     </div>
   );

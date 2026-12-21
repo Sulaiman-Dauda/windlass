@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,16 +38,133 @@ func (c S3Config) Configured() bool {
 	return c.Endpoint != "" && c.Bucket != "" && c.AccessKey != "" && c.SecretKey != ""
 }
 
+// s3StallLimit is how long a request body may go without moving a byte before
+// the request is cancelled. It is not a limit on the whole transfer: a slow but
+// steady download or upload of any size is not cut off.
+const s3StallLimit = 5 * time.Minute
+
+// s3HeaderWait bounds the wait for response headers. It is the bound the old
+// total timeout gave these requests: S3 can take minutes to answer a finishing
+// multipart upload before it sends anything, so it is not stall-limited.
+const s3HeaderWait = 30 * time.Minute
+
 type s3Client struct {
 	cfg  S3Config
 	http *http.Client
+	// stall is s3StallLimit; a field so tests can use milliseconds.
+	stall time.Duration
 }
 
 func newS3(cfg S3Config) *s3Client {
 	if cfg.Region == "" {
 		cfg.Region = "auto"
 	}
-	return &s3Client{cfg: cfg, http: &http.Client{Timeout: 30 * time.Minute}}
+	// A clone keeps the environment's proxy settings and the default dial and
+	// idle settings. The total request time is not capped, so the bound on
+	// waiting for response headers is what stops a server that never answers.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = s3HeaderWait
+	// HTTP/1.1 only. Go's HTTP/2 client reads the end of an upload before it
+	// sends the last of it, which would pause the stall limit too early.
+	tr.Protocols = new(http.Protocols)
+	tr.Protocols.SetHTTP1(true)
+	return &s3Client{cfg: cfg, http: &http.Client{Transport: tr}, stall: s3StallLimit}
+}
+
+// errStalled is the cancellation cause when a request stops moving data.
+var errStalled = errors.New("no data moved")
+
+// stallWatch cancels its context when no bytes have moved for the limit. It
+// covers one request, its body and its response. The limit runs only while
+// bytes are due to move: it starts when the response headers arrive or the
+// first body byte moves, and pauses when the request body ends, so the wait
+// for response headers is not stall-limited.
+type stallWatch struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	limit  time.Duration
+
+	mu    sync.Mutex // guards timer and answered
+	timer *time.Timer
+	// answered is set once the response headers arrive. The transport reads
+	// the request body from its own goroutine and can reach the end of it
+	// after that, which must not pause the limit on the response.
+	answered bool
+}
+
+func (c *s3Client) watch(parent context.Context) *stallWatch {
+	ctx, cancel := context.WithCancelCause(parent)
+	w := &stallWatch{ctx: ctx, cancel: cancel, limit: c.stall}
+	w.timer = time.AfterFunc(c.stall, func() { cancel(errStalled) })
+	w.timer.Stop() // idle until the first byte moves or the headers arrive
+	return w
+}
+
+// touch records progress, restarting the limit.
+func (w *stallWatch) touch() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.timer.Reset(w.limit)
+}
+
+// answer starts the limit on the response: its headers have arrived.
+func (w *stallWatch) answer() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.answered = true
+	w.timer.Reset(w.limit)
+}
+
+// sent pauses the limit when the request body ends, while the server prepares
+// its response headers. It does nothing once they have arrived.
+func (w *stallWatch) sent() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.answered {
+		w.timer.Stop()
+	}
+}
+
+// stop ends the watch and releases its context.
+func (w *stallWatch) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.timer.Stop()
+	w.cancel(nil)
+}
+
+// err names a stall when one caused err, so the failure says why it stopped.
+func (w *stallWatch) err(err error, what string) error {
+	if errors.Is(context.Cause(w.ctx), errStalled) {
+		return fmt.Errorf("%s: no data moved for %s: %w", what, w.limit, err)
+	}
+	return err
+}
+
+// stallReader reports each read that moves bytes to its watch.
+type stallReader struct {
+	r io.Reader
+	w *stallWatch
+}
+
+func (s stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.w.touch()
+	}
+	return n, err
+}
+
+// stallBody is a stallReader for a request body, whose end pauses the watch
+// until the response headers arrive.
+type stallBody struct{ stallReader }
+
+func (s stallBody) Read(p []byte) (int, error) {
+	n, err := s.stallReader.Read(p)
+	if err != nil {
+		s.w.sent()
+	}
+	return n, err
 }
 
 func (c *s3Client) objectURL(key string) string {
@@ -116,7 +234,9 @@ func (c *s3Client) putPart(ctx context.Context, method, url string, r *io.Sectio
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, r)
+	w := c.watch(ctx)
+	defer w.stop()
+	req, err := http.NewRequestWithContext(w.ctx, method, url, stallBody{stallReader{r, w}})
 	if err != nil {
 		return "", err
 	}
@@ -124,14 +244,15 @@ func (c *s3Client) putPart(ctx context.Context, method, url string, r *io.Sectio
 	c.sign(req, payloadHash)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", w.err(err, what)
 	}
+	w.answer()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))
 		return "", fmt.Errorf("%s: %s: %s", what, resp.Status, body)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_, _ = io.Copy(io.Discard, io.LimitReader(stallReader{resp.Body, w}, 1<<20))
 	return resp.Header.Get("ETag"), nil
 }
 
@@ -191,20 +312,31 @@ func (c *s3Client) putMultipart(ctx context.Context, key string, f *os.File, siz
 // when given. S3 can answer a finishing upload with 200 and an error in the
 // body, so an Error element fails the call whatever the status.
 func (c *s3Client) post(ctx context.Context, url string, body []byte, what string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	w := c.watch(ctx)
+	defer w.stop()
+	req, err := http.NewRequestWithContext(w.ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
+	}
+	// An empty body stays as NewRequest set it: wrapped, it would go out
+	// chunked, which S3 can refuse. A redirect sends the body again.
+	if len(body) > 0 {
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(stallBody{stallReader{bytes.NewReader(body), w}}), nil
+		}
+		req.Body, _ = req.GetBody()
 	}
 	req.ContentLength = int64(len(body))
 	c.sign(req, hashHex(body))
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return w.err(err, what)
 	}
+	w.answer()
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 1<<20))
 	if err != nil {
-		return fmt.Errorf("%s: %w", what, err)
+		return w.err(fmt.Errorf("%s: %w", what, err), what)
 	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("%s: %s: %s", what, resp.Status, clip(string(data), 2048))
@@ -227,18 +359,21 @@ func (c *s3Client) post(ctx context.Context, url string, body []byte, what strin
 
 // del sends a signed DELETE.
 func (c *s3Client) del(ctx context.Context, url, what string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	w := c.watch(ctx)
+	defer w.stop()
+	req, err := http.NewRequestWithContext(w.ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
 	}
 	c.sign(req, emptyPayloadHash)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return w.err(err, what)
 	}
+	w.answer()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))
 		return fmt.Errorf("%s: %s: %s", what, resp.Status, body)
 	}
 	return nil
@@ -263,8 +398,12 @@ func s3Encode(v string) string {
 }
 
 // GetFile downloads an object to a local file.
+// A failed or cancelled download removes its partial file, so an unfinished
+// archive is never left on disk.
 func (c *s3Client) GetFile(ctx context.Context, key, path string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.objectURL(key), nil)
+	w := c.watch(ctx)
+	defer w.stop()
+	req, err := http.NewRequestWithContext(w.ctx, http.MethodGet, c.objectURL(key), nil)
 	if err != nil {
 		return err
 	}
@@ -272,11 +411,12 @@ func (c *s3Client) GetFile(ctx context.Context, key, path string) error {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return w.err(err, "s3 get")
 	}
+	w.answer()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))
 		return fmt.Errorf("s3 get: %s: %s", resp.Status, body)
 	}
 
@@ -284,11 +424,16 @@ func (c *s3Client) GetFile(ctx context.Context, key, path string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, resp.Body); err != nil {
+	if _, err := io.Copy(out, stallReader{resp.Body, w}); err != nil {
 		_ = out.Close() // the copy's error is the one to report
+		_ = os.Remove(path)
+		return w.err(err, "s3 get")
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(path)
 		return err
 	}
-	return out.Close()
+	return nil
 }
 
 // DeleteObject removes a retained backup after a newer backup has completed.

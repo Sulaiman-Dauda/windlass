@@ -42,7 +42,7 @@ Runs on Linux, x86_64 or arm64. Claiming the instance and setting the panel doma
 
 Windlass is in production use: real projects are deployed and served with it. It is still
 0.x, so a release can contain a breaking change; when one does, its release notes say so and
-what to do. The [plugin SDK](plugins-sdk/) is held stable. Version 1.0 will mean the
+what to do. The [plugin SDK](plugins-sdk/) follows the same rule. Version 1.0 will mean the
 `/api/v1` API, the plugin SDK and the project directory layout are frozen, and an outside
 security review has been done. Until then, read [Security](docs/security.md) before putting it
 on a server you cannot rebuild.

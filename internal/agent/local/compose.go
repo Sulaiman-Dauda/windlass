@@ -505,12 +505,14 @@ func (c composeLocal) Config(ctx context.Context, project string) (agent.Resolve
 		Volumes:    map[string]agent.ResolvedVolume{},
 		Networks:   map[string]agent.ResolvedNetwork{},
 		WorkingDir: filepath.Join(c.l.cfg.ProjectsDir, project),
+		Files:      projectComposeFiles(filepath.Join(c.l.cfg.ProjectsDir, project)),
 	}
 	for key, v := range cfg.Volumes {
 		resolved.Volumes[key] = agent.ResolvedVolume{Name: v.Name, External: v.External}
 	}
+	policyFields, internal := readHostAccess(stdout.Bytes())
 	for key, n := range cfg.Networks {
-		resolved.Networks[key] = agent.ResolvedNetwork{Name: n.Name, External: n.External}
+		resolved.Networks[key] = agent.ResolvedNetwork{Name: n.Name, External: n.External, Internal: internal[key]}
 	}
 	for name, svc := range cfg.Services {
 		ports := make([]int, 0, len(svc.Expose)+len(svc.Ports))
@@ -548,6 +550,12 @@ func (c composeLocal) Config(ctx context.Context, project string) (agent.Resolve
 					rs.Environment = map[string]string{}
 				}
 				rs.Environment[key] = *value
+			}
+		}
+		hostAccess(&rs, policyFields[name], svc.Build)
+		for _, p := range svc.Ports {
+			if p.Published == "" {
+				rs.RandomPorts = append(rs.RandomPorts, agent.PublishedPort{HostIP: p.HostIP, Target: p.Target})
 			}
 		}
 		resolved.Services[name] = rs

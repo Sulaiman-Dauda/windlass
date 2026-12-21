@@ -260,3 +260,45 @@ func TestUnmatchedHashesListsEnvFileServices(t *testing.T) {
 		}
 	}
 }
+
+// Config names the files Compose loaded, so the policy check scans those
+// and not every compose-looking file in the project.
+func TestComposeConfigNamesTheFilesItLoaded(t *testing.T) {
+	root := t.TempDir()
+	docker := filepath.Join(root, "docker")
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho '{\"services\":{}}'\n"), 0o755); err != nil { //nolint:gosec // G306: a test shim must be executable
+		t.Fatal(err)
+	}
+	projects := filepath.Join(root, "projects")
+	l, err := New(Config{ProjectsDir: projects, DockerBin: docker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(projects, "app")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"compose.yaml", "compose.override.yml", "compose.prod.yaml", "compose.old.yaml"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("services: {}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		env  string
+		want []string
+	}{
+		{"", []string{"compose.yaml", "compose.override.yml"}},
+		{"COMPOSE_FILE=compose.yaml:compose.prod.yaml\n", []string{"compose.yaml", "compose.prod.yaml"}},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.env), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := l.Compose().Config(context.Background(), "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(cfg.Files, " ") != strings.Join(tc.want, " ") {
+			t.Errorf(".env %q: files = %v, want %v", tc.env, cfg.Files, tc.want)
+		}
+	}
+}

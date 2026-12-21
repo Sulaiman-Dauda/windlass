@@ -78,6 +78,12 @@ type Fake struct {
 	History map[string][]agent.GitCommit
 	// RemoteHeads is what Host().GitRemoteHead answers, keyed "url branch".
 	RemoteHeads map[string]string
+	// Tracked lists the files Git tracks in each project's checkout, as
+	// paths relative to the project directory, for Host().GitTracked.
+	Tracked map[string][]string
+	// GitTrackedHangs makes Host().GitTracked wait for its context to end,
+	// as a git ls-files on a stuck disk would.
+	GitTrackedHangs bool
 
 	// DownVolumes records the projects taken down with their volumes.
 	DownVolumes []string
@@ -332,7 +338,25 @@ func (c composeFake) Config(ctx context.Context, project string) (agent.Resolved
 	}
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
-	return c.f.Resolved[project], nil
+	cfg := c.f.Resolved[project]
+	if cfg.Files == nil {
+		// As the local agent does: the project file, compose.yml if only
+		// that exists, then the first override present.
+		cfg.Files = []string{"compose.yaml"}
+		if _, ok := c.f.Files[project]["compose.yaml"]; !ok {
+			if _, ok := c.f.Files[project]["compose.yml"]; ok {
+				cfg.Files[0] = "compose.yml"
+			}
+		}
+		for _, name := range []string{"compose.override.yml", "compose.override.yaml",
+			"docker-compose.override.yml", "docker-compose.override.yaml"} {
+			if _, ok := c.f.Files[project][name]; ok {
+				cfg.Files = append(cfg.Files, name)
+				break
+			}
+		}
+	}
+	return cfg, nil
 }
 
 func (c composeFake) ConfigHashes(ctx context.Context, project string, extraFiles []string) (map[string]string, error) {
@@ -1289,6 +1313,28 @@ func (h hostFake) GitLog(ctx context.Context, req agent.GitLogReq) (agent.GitLog
 		res.Commits = append(res.Commits, c)
 	}
 	return res, nil
+}
+
+func (h hostFake) GitTracked(ctx context.Context, project, name string) ([]string, error) {
+	if err := h.f.record(fmt.Sprintf("host.gittracked(%s,%s)", project, name), nil); err != nil {
+		return nil, err
+	}
+	h.f.mu.Lock()
+	hangs := h.f.GitTrackedHangs
+	h.f.mu.Unlock()
+	if hangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	var out []string
+	for _, p := range h.f.Tracked[project] {
+		if path.Base(p) == name {
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }
 
 func (h hostFake) GitRemoteHead(ctx context.Context, req agent.GitRemoteHeadReq) (string, error) {

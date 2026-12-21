@@ -164,7 +164,8 @@ After the HTTPS hostname works, firewall public port 8080 or add a systemd overr
 | `WINDLASS_PANEL_UPSTREAM` | Default `127.0.0.1:8080`. Address Caddy dials for the Settings-managed panel route. |
 | `WINDLASS_TRUSTED_PROXIES` | Default `127.0.0.0/8,::1/128`. Proxy IPs/CIDRs allowed to supply the client address and `X-Forwarded-Proto`. |
 | `WINDLASS_NO_SELF_UPDATE` | Unset by default. Disable binary self-update when set. |
-| `WINDLASS_UPDATE_REPO` | Default `Sulaiman-Dauda/windlass`. Repository checked for releases. |
+| `WINDLASS_UPDATE_REPO` | Default `Sulaiman-Dauda/windlass`. Repository checked for releases. From v0.66 a value other than the default needs `WINDLASS_UPDATE_REPO_ID` as well, or the panel refuses to check for updates. |
+| `WINDLASS_UPDATE_REPO_ID` | Unset by default, which means `1299760684`, the ID of `Sulaiman-Dauda/windlass`. The numeric GitHub ID of the update repository (`gh api repos/OWNER/NAME --jq .id`). From v0.66 a release is installed only when it was built in the repository with this ID. |
 | `WINDLASS_UPDATE_TOKEN` | Unset by default. GitHub token for a private update repository. From v0.64 the panel shows releases from one but refuses to install them. |
 | `DOCKER_HOST` | Defaults to the Docker client's default. The installer sets `tcp://127.0.0.1:2375` in systemd. |
 

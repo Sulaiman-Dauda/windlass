@@ -10,6 +10,7 @@ import { StatusDot } from "../ui/Badge";
 import { Icon, type IconName } from "../ui/Icon";
 import { Meter, StackedMeter, usageTone, type MeterPart, type MeterTone } from "../ui/Meter";
 import { Skeleton, skeletonClass } from "../ui/Skeleton";
+import { useBriefWait } from "../ui/useBriefWait";
 import { formatBytes, formatStamp, formatUptime, plural } from "../ui/format";
 import ProjectsTable from "../components/ProjectsTable";
 import NeedsYou from "../components/NeedsYou";
@@ -136,9 +137,12 @@ export default function Dashboard() {
   const can = useCan();
   const update = useUpdateCheck(can("admin"));
   // Needs you sits above everything and its length is unknown until it
-  // answers, so the body waits for it and for the project list (both fast
-  // reads). Slower figures fill fixed-size skeletons instead.
+  // answers, so the body waits for the project list and, for a moment, for
+  // Needs you. /system/attention can take up to 20 seconds on a busy host:
+  // past that moment the body draws and Needs you keeps a space of its own.
+  // Slower figures fill fixed-size skeletons instead.
   const attention = useAttention();
+  const holding = useBriefWait(attention.isPending);
 
   const m = metrics.data;
   const memPct = m && m.host.memory_total > 0 ? (m.host.memory_used / m.host.memory_total) * 100 : null;
@@ -152,7 +156,7 @@ export default function Dashboard() {
     <Page
       title="Overview"
       crumbs={[{ label: "Overview" }]}
-      loading={attention.isPending || projects.isPending}
+      loading={holding || projects.isPending}
       meta={
         m ? (
           <>

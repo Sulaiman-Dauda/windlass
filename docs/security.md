@@ -11,7 +11,9 @@ open a public issue for one.
 ## The short version
 
 - Anyone who can edit and deploy a project can become root on the host. A Compose file can
-  ask for a privileged container or mount `/`, and Windlass deploys what the file says.
+  ask for a privileged container or mount `/`, and Windlass deploys what the file says. The
+  [policy check](./projects-and-compose.md#the-policy-check) names, per project, which
+  services ask for that kind of access; it warns and never stops a deploy.
 - Treat the server as single-tenant. The Docker socket proxy and the Caddy admin API listen
   on loopback without authentication, so any process on the host can use them.
 - Windlass has had no outside security review. It is in production use, on servers whose
@@ -42,6 +44,11 @@ networks, builds, exec, events, system and version) and refuses the rest, such a
 services, secrets and plugins. It also allows `/auth`, which `docker login` uses to have
 Docker check registry credentials before it saves them. That call only asks a registry
 whether the username and password are good; it changes nothing on the host.
+
+Both installs run the proxy image pinned to its digest
+(`ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f30...`), so a tag moved on the
+registry cannot swap in a different image. The systemd unit pulls the image only when it is
+missing, not on every start.
 
 That narrows what the panel can ask Docker for. It does not make Docker access safe: creating
 a container is allowed, and a privileged container with the host's filesystem mounted is root
@@ -112,8 +119,11 @@ Only admins create tokens, for their own account, under **Settings, API tokens**
 | **Admin** | `admin` |
 
 A token never has more access than its owner's current role, so demoting a user demotes their
-tokens. Windlass stores only a SHA-256 of the secret and shows the token once. Every token
-expires, after 90 days unless you choose between 1 and 365. Tokens start `wl_pat_`, so
+tokens. Windlass stores only a SHA-256 of the secret and shows the token once. A token
+expires after 90 days unless you choose another length, up to 365 days, or **Never expires**.
+A token that never expires is marked in the token list and works until it is revoked. An admin
+can turn that choice off for the whole server under **Settings, API tokens**, which refuses new
+ones and leaves the old ones working. Tokens start `wl_pat_`, so
 GitHub push protection and similar scanners can spot one committed by mistake. See
 [API](./api.md#api-tokens).
 
@@ -127,9 +137,11 @@ minute per token.
 
 ## Plugins
 
-A plugin runs as the `windlass` user with the panel's environment, so it can read what the
-panel can read, the database and encryption key included, and use the Docker socket proxy.
-It is not sandboxed. Install only plugins you trust as much as Windlass itself. See the
+A plugin runs as the `windlass` user, so it can read what the panel can read, the database
+and encryption key included, and use the Docker socket proxy. From v0.66 it starts with its
+own address and `PATH`, `HOME`, `LANG`, `TZ` and `TMPDIR` only, not the panel's environment,
+so `DOCKER_HOST` and the `WINDLASS_*` settings are not handed to it. It is still not
+sandboxed. Install only plugins you trust as much as Windlass itself. See the
 [plugin SDK](https://github.com/Sulaiman-Dauda/windlass/tree/main/plugins-sdk).
 
 ## Backups
@@ -212,6 +224,15 @@ it stops:
 - It trusts the repository `WINDLASS_UPDATE_REPO` names, `Sulaiman-Dauda/windlass` by
   default. Pointing it at a fork trusts that fork's `release.yaml`. A fork that releases from
   another workflow file is refused: the workflow path is fixed.
+- From v0.66 the repository is also pinned by its numeric GitHub ID, which the signing
+  certificate carries. A name can be given up and registered again by someone else; the ID
+  cannot. The default repository's ID, `1299760684`, is built in. Pointing
+  `WINDLASS_UPDATE_REPO` anywhere else needs `WINDLASS_UPDATE_REPO_ID` too, or the panel
+  refuses to check for updates, and says so in Settings and in its log at startup. The
+  latest release and its attestations are looked up by that ID, not by the name.
+- GitHub keeps the ID when a repository is transferred, so a release built after the planned
+  move to `windlass-dev/windlass` is accepted under that name as well, but only with the
+  pinned ID. Any other name is refused whatever its ID.
 - It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
   push a tag and have the real workflow build it gets a valid attestation.
 - The check runs in the version you are updating from. Versions before v0.64 check the

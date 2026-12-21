@@ -6,7 +6,18 @@ import { meQuery, useMe, useCan } from "../api/auth";
 import { updateCheckQuery, useUpdateCheck } from "../api/system";
 import { AuditLogSection } from "../components/AuditLog";
 import { AlertChannels } from "../components/AlertChannels";
-import { SCOPE_LABEL, useTokens, type APIToken, type CreatedToken } from "../api/tokens";
+import {
+  SCOPE_LABEL,
+  expiryBody,
+  tokenSettingsQuery,
+  tokensQuery,
+  useTokens,
+  type APIToken,
+  type CreatedToken,
+  type Expiry,
+  type TokenSettings,
+} from "../api/tokens";
+import { TokenExpiry } from "../components/TokenExpiry";
 import { deleteUserToken, userTokensKey } from "../api/userTokens";
 import { Page, Callout, FormError } from "../ui/Page";
 import { Skeleton } from "../ui/Skeleton";
@@ -22,7 +33,7 @@ import { useTheme, type ThemeMode } from "../ui/theme";
 import { useConfirm } from "../ui/Modal";
 import { useToast, errorText } from "../ui/Toast";
 import { cn } from "../ui/cn";
-import { formatBytes, formatDate, formatDateTime, plural, shortKey, timeAgo } from "../ui/format";
+import { formatBytes, formatDateTime, plural, shortKey, timeAgo } from "../ui/format";
 
 interface Connection {
   id: number;
@@ -106,7 +117,12 @@ export default function Settings() {
               <OAuthAppsSection />
             </>
           )}
-          {tab === "tokens" && <APITokensSection />}
+          {tab === "tokens" && (
+            <>
+              <APITokensSection />
+              {can("admin") && <TokenSettingsSection />}
+            </>
+          )}
           {tab === "git" && <GitConnections />}
           {tab === "registries" && <RegistryCredentials />}
           {tab === "backups" && (
@@ -173,6 +189,7 @@ const deploySettingsQuery = queryOptions<DeploySettings>({
 function useSectionLoading(tab: string, admin: boolean) {
   const auth = tab === "auth";
   const system = tab === "system";
+  const tokens = tab === "tokens";
   const reads = useQueries({
     queries: [
       { ...meQuery, enabled: auth },
@@ -183,6 +200,8 @@ function useSectionLoading(tab: string, admin: boolean) {
       { ...cleanupQuery, enabled: system },
       { ...attentionSettingsQuery, enabled: system },
       { ...deploySettingsQuery, enabled: system },
+      { ...tokensQuery, enabled: tokens },
+      { ...tokenSettingsQuery(admin), enabled: tokens && admin },
     ],
   });
   return reads.some((q) => q.isLoading);
@@ -1062,7 +1081,7 @@ function TokenRow({ t, onRevoke }: { t: APIToken; onRevoke: (id: number) => void
       ) : t.expired ? (
         <Tag tone="err">Expired</Tag>
       ) : (
-        <span className="text-xs text-fg3">Expires {formatDate(t.expires_at)}</span>
+        <TokenExpiry t={t} />
       )}
       <span className="text-xs text-fg3">
         {t.last_used_at ? `Used ${timeAgo(t.last_used_at)}${t.last_used_ip ? ` from ${t.last_used_ip}` : ""}` : "Never used"}
@@ -1079,22 +1098,28 @@ function APITokensSection() {
 
   const [name, setName] = useState("");
   const [scope, setScope] = useState<APIToken["scope"]>("write");
-  const [days, setDays] = useState(90);
+  const [picked, setPicked] = useState<Expiry>(90);
   const [secrets, setSecrets] = useState(false);
   const [created, setCreated] = useState<CreatedToken | null>(null);
+  const neverAllowed = useQuery(tokenSettingsQuery(can("admin"))).data?.allow_never_expires ?? false;
+  // The choice goes when an admin turns it off, so a picked "never" falls back.
+  const expiry = picked === "never" && !neverAllowed ? 90 : picked;
 
   const create = useMutation({
     mutationFn: () =>
       api<CreatedToken>("/auth/tokens", {
         method: "POST",
-        body: JSON.stringify({ name, scope, expires_in_days: days, can_read_secrets: secrets && scopeCanReadSecrets(scope) }),
+        body: JSON.stringify({ name, scope, ...expiryBody(expiry), can_read_secrets: secrets && scopeCanReadSecrets(scope) }),
       }),
     onSuccess: (res) => {
       setCreated(res);
       setName("");
       setSecrets(false);
+      setPicked(90);
       qc.invalidateQueries({ queryKey: ["tokens"] });
     },
+    // Another admin may have just turned the choice off.
+    onError: () => qc.invalidateQueries({ queryKey: ["token-settings"] }),
   });
   const revoke = useMutation({
     mutationFn: (id: number) => api(`/auth/tokens/${id}`, { method: "DELETE" }),
@@ -1138,27 +1163,42 @@ function APITokensSection() {
               create.mutate();
             }}
           >
-            <div className="flex flex-wrap items-end gap-3">
-              <Field label="Name" className="min-w-[200px] flex-1">
-                <Input required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="deploy-bot" />
-              </Field>
-              <Field label="Access" className="w-44">
-                <Select value={scope} onChange={(e) => setScope(e.target.value as APIToken["scope"])}>
-                  <option value="read">{SCOPE_LABEL.read}</option>
-                  <option value="deploy">{SCOPE_LABEL.deploy}</option>
-                  <option value="write">{SCOPE_LABEL.write}</option>
-                  <option value="admin">{SCOPE_LABEL.admin}</option>
-                </Select>
-              </Field>
-              <Field label="Expires after" className="w-36">
-                <Select value={days} onChange={(e) => setDays(Number(e.target.value))}>
-                  {EXPIRY_DAYS.map((d) => (
-                    <option key={d} value={d}>
-                      {d} days
-                    </option>
-                  ))}
-                </Select>
-              </Field>
+            <div>
+              <div className="flex flex-wrap items-end gap-3">
+                <Field label="Name" className="min-w-[200px] flex-1">
+                  <Input required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="deploy-bot" />
+                </Field>
+                <Field label="Access" className="w-44">
+                  <Select value={scope} onChange={(e) => setScope(e.target.value as APIToken["scope"])}>
+                    <option value="read">{SCOPE_LABEL.read}</option>
+                    <option value="deploy">{SCOPE_LABEL.deploy}</option>
+                    <option value="write">{SCOPE_LABEL.write}</option>
+                    <option value="admin">{SCOPE_LABEL.admin}</option>
+                  </Select>
+                </Field>
+                <Field label="Expires after" className="w-36">
+                  <Select
+                    value={expiry}
+                    onChange={(e) => setPicked(e.target.value === "never" ? "never" : Number(e.target.value))}
+                  >
+                    {EXPIRY_DAYS.map((d) => (
+                      <option key={d} value={d}>
+                        {d} days
+                      </option>
+                    ))}
+                    {neverAllowed && <option value="never">Never expires</option>}
+                  </Select>
+                </Field>
+              </div>
+              {/* Always rendered, so a screen reader announces what appears in it. */}
+              <div role="status">
+                {expiry === "never" && (
+                  <Callout tone="warn" title="This token works until someone revokes it" className="mt-4">
+                    If it leaks, whoever has it keeps this access until you notice. Set an expiry unless the job
+                    cannot be given a new token.
+                  </Callout>
+                )}
+              </div>
             </div>
             <Switch
               checked={secrets}
@@ -1188,6 +1228,40 @@ function APITokensSection() {
       ) : (
         tokens.data && <CardFooter note="No tokens yet." />
       )}
+    </Card>
+  );
+}
+
+function TokenSettingsSection() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const query = tokenSettingsQuery(true);
+  const state = useQuery(query);
+  const save = useMutation<TokenSettings, Error, boolean>({
+    mutationFn: (allow_never_expires) =>
+      api("/auth/tokens/settings", { method: "PUT", body: JSON.stringify({ allow_never_expires }) }),
+    onSuccess: (data) => {
+      qc.setQueryData(query.queryKey, data);
+      toast.ok(data.allow_never_expires ? "Tokens that never expire are allowed" : "New tokens must expire");
+    },
+  });
+
+  if (!state.data) return null;
+  return (
+    <Card>
+      <CardHeader title="Token expiry" />
+      <div className="space-y-3 px-5 py-4">
+        <Switch
+          checked={save.isPending ? save.variables : state.data.allow_never_expires}
+          disabled={save.isPending}
+          onChange={(next) => save.mutate(next)}
+          label="Allow tokens that never expire"
+          description="Off, every new token needs an expiry of up to 365 days. Tokens that already never expire keep working until you revoke them."
+        />
+        <div className="empty:hidden">
+          <FormError error={save.error} fallback="Could not save the setting" />
+        </div>
+      </div>
     </Card>
   );
 }
@@ -1761,7 +1835,7 @@ function TagSuggestionSection() {
 
 // ---------- Updates ----------
 
-function UpdateSection() {
+export function UpdateSection() {
   const can = useCan();
   const check = useUpdateCheck(can("admin"));
   const apply = useMutation({ mutationFn: () => api("/system/update", { method: "POST" }) });
@@ -1778,27 +1852,29 @@ function UpdateSection() {
     }
   }, [location.hash]);
 
-  if (!can("admin") || check.isError) return null;
+  if (!can("admin")) return null;
 
   // A container or WINDLASS_NO_SELF_UPDATE install still learns about new
   // versions, but gets no button the server would refuse.
   const info = check.data;
-  let desc = "You're up to date.";
+  let title = info ? `Running ${info.current_version}` : "Checking for updates";
+  let desc = info ? "You're up to date." : "Asking GitHub for the latest release.";
   if (info?.update_available) {
+    // A failed recheck does not take back an update already found.
     desc = `Version ${info.version} is available.`;
     if (!info.apply_supported) {
       desc += " This install doesn't update itself, so pull the new image or replace the binary the way it was installed.";
     }
+  } else if (check.isError) {
+    title = "Could not check for updates";
+    desc = errorText(check.error, "The panel gave no reason.");
   }
 
   return (
     <div id="updates" className={cn("rounded-card transition-shadow duration-500", flash && "ring-2 ring-[var(--color-accent-fill)] ring-offset-2 ring-offset-panel")}>
       <Card>
         <CardHeader title="Software updates" description="Updating restarts the panel only. Deployed apps keep running." />
-        <Row
-          title={`Running ${check.data?.current_version ?? "…"}`}
-          desc={desc}
-        >
+        <Row title={title} desc={desc}>
           {info?.update_available ? (
             <>
               <StatusPill tone="warn">Update available</StatusPill>
@@ -1808,8 +1884,12 @@ function UpdateSection() {
                 </Button>
               )}
             </>
+          ) : check.isError ? (
+            <Button size="sm" onClick={() => void check.refetch()} loading={check.isFetching}>
+              Check again
+            </Button>
           ) : (
-            check.data && <StatusPill tone="ok">Up to date</StatusPill>
+            info && <StatusPill tone="ok">Up to date</StatusPill>
           )}
         </Row>
         {(apply.isSuccess || apply.isError) && (
