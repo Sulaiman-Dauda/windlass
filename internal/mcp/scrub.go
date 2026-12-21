@@ -102,8 +102,8 @@ func (s *Server) scrubberFor(ctx context.Context, projects ...string) (*scrubber
 	return newScrubber(values), nil
 }
 
-// stringStartRE matches what opens a terminal control string, ESC or C1.
-var stringStartRE = regexp.MustCompile(`\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}-\x{9f}]`)
+// stringEdgeRE matches what opens or ends a terminal control string, ESC or C1.
+var stringEdgeRE = regexp.MustCompile(`\x1b[\]PX^_\\]|[\x07\x{90}\x{98}\x{9c}-\x{9f}]`)
 
 func newScrubber(values map[string]string) *scrubber {
 	seen := map[string]bool{}
@@ -119,13 +119,15 @@ func newScrubber(values map[string]string) *scrubber {
 	}
 	for k, v := range values {
 		minLen := minLenFor(k)
+		// Text arrives as JSON, which holds U+FFFD for a byte that is not UTF-8.
+		v = string([]rune(v))
 		add(v, minLen)
 		// A multi-line value (a PEM key) reaches a log a line at a time.
 		for _, line := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' }) {
 			add(line, minLen)
-			// Stripping drops what follows an opener left open, so each side
-			// of one is matched too.
-			for _, part := range stringStartRE.Split(line, -1) {
+			// Stripping drops what follows an opener left open, up to an end
+			// the value itself can hold, so each side of both is matched too.
+			for _, part := range stringEdgeRE.Split(line, -1) {
 				add(part, minLen)
 			}
 		}
@@ -219,8 +221,8 @@ func hasControl(s string) bool {
 // isHidden reports whether r is a control character other than newline and
 // tab, or a Unicode format character: the bidirectional overrides,
 // zero-width characters and tags that show a person one text and a model
-// another. The rest of the tags' block goes too, since its variation
-// selectors can carry any bytes unseen. The zero-width joiner and
+// another. U+E0000 to U+E0FFF go whole, since the 240 variation selectors
+// there can carry any bytes unseen. The zero-width joiner and
 // non-joiner stay, since emoji, Persian and Indic text need them, as do the
 // format characters that are drawn, such as the Arabic number sign.
 func isHidden(r rune) bool {

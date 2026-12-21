@@ -58,7 +58,8 @@ func TestScrubSplitSecrets(t *testing.T) {
 	sc := newScrubber(map[string]string{"DB_PASSWORD": plantedSecret, "BELL": "pass\x07word-123",
 		"APP_NAME": "myapp1", "API_KEY": "myapp1-9f8e7d6c5b4a", // gitleaks:allow, a planted test value
 		"OPEN": "abc\x1b]tailsecret99", "OPEN_C1": "abc\u0090othertail88",
-		"OPEN_LINES": "abc\x1b]linetail77\nsecondline66"})
+		"OPEN_LINES": "abc\x1b]linetail77\nsecondline66",
+		"TITLE":      "abc\x1b\\esctail55", "LATIN1": "pass\xffbad-123"})
 	for in, want := range map[string]string{ //nolint:gosec // G101: planted test values
 		"url postgres://app:" + split + "@db":                     "url postgres://app:[redacted]@db",
 		"token " + testToken[:20] + "\x1b[2K" + testToken[20:]:    "token [redacted]",
@@ -69,6 +70,9 @@ func TestScrubSplitSecrets(t *testing.T) {
 		"\x1b[32mok\x1b[0m " + plantedSecret:                      "ok [redacted]",
 		"zero width s3cr3t\u200b-db\u2060-password":               "zero width [redacted]",
 		"open tailsecret99, othertail88":                          "open [redacted], [redacted]",
+		"\x1b]0;title pass\x07word-123":                           "[redacted]",
+		"\x1b]0;abc\x1b\\esctail55":                               "[redacted]",
+		"latin1 pass\ufffdbad-123":                                "latin1 [redacted]",
 		"lines linetail77, secondline66":                          "lines [redacted], [redacted]",
 		"\x1b]0;" + plantedSecret + "\x07title gone, secret gone": "title gone, secret gone",
 	} {
