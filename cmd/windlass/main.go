@@ -148,7 +148,11 @@ func run() error {
 	go backupSvc.RunScheduler(ctx)
 
 	update.Repo = cfg.UpdateRepo
+	update.RepoID = cfg.UpdateRepoID
 	update.Token = cfg.UpdateToken
+	if err := update.CheckRepoConfig(); err != nil {
+		logger.Warn("update checks are refused", "error", err)
+	}
 	updateSvc := update.New(logger, cfg.DataDir, stop)
 
 	pluginSvc := plugins.New(queries, cfg.DataDir, logger)

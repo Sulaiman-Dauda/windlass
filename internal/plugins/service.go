@@ -5,7 +5,9 @@
 //
 // Contract: Windlass starts the executable with WINDLASS_PLUGIN_ADDR set to
 // a localhost address the plugin must listen on. All HTTP traffic under
-// /api/v1/plugins/<name>/proxy/* is reverse-proxied to it.
+// /api/v1/plugins/<name>/proxy/* is reverse-proxied to it. From v0.66 the
+// plugin's environment is that address and the few variables in
+// pluginEnvKeys, nothing else from the panel's.
 package plugins
 
 import (
@@ -193,7 +195,7 @@ func (s *Service) start(m Manifest) error {
 	bin := filepath.Join(s.dir, m.Name, filepath.FromSlash(m.Command))
 	cmd := exec.CommandContext(ctx, bin)
 	cmd.Dir = filepath.Join(s.dir, m.Name)
-	cmd.Env = append(os.Environ(), "WINDLASS_PLUGIN_ADDR="+addr)
+	cmd.Env = pluginEnv(addr)
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return fmt.Errorf("start plugin: %w", err)
@@ -215,6 +217,23 @@ func (s *Service) start(m Manifest) error {
 		}
 	}()
 	return nil
+}
+
+// pluginEnvKeys are the only variables a plugin gets from the panel's
+// environment, each only when the panel has it set. The rest, DOCKER_HOST
+// and every WINDLASS_* setting among them, stays with the panel. A value a
+// plugin needs belongs in its own configuration under its directory.
+var pluginEnvKeys = []string{"PATH", "HOME", "LANG", "TZ", "TMPDIR"}
+
+// pluginEnv is the whole environment a plugin is started with.
+func pluginEnv(addr string) []string {
+	env := make([]string, 0, len(pluginEnvKeys)+1)
+	for _, key := range pluginEnvKeys {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return append(env, "WINDLASS_PLUGIN_ADDR="+addr)
 }
 
 func (s *Service) stop(name string) {

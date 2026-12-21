@@ -17,8 +17,20 @@ func TestDefaultUpdateRepositoryMatchesReleasePublisher(t *testing.T) {
 	}
 }
 
-// Compose, Git and plugins inherit the process environment, so the update
-// token must be gone from it once read.
+func TestLoadReadsUpdateRepoID(t *testing.T) {
+	t.Setenv("WINDLASS_UPDATE_REPO_ID", "42")
+	t.Setenv("WINDLASS_LOG_LEVEL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UpdateRepoID != "42" {
+		t.Fatalf("UpdateRepoID = %q", cfg.UpdateRepoID)
+	}
+}
+
+// Compose and Git inherit the process environment, so the update token
+// must be gone from it once read.
 func TestLoadKeepsUpdateTokenOutOfChildEnvironments(t *testing.T) {
 	t.Setenv("WINDLASS_UPDATE_TOKEN", "test-not-a-token")
 	t.Setenv("WINDLASS_LOG_LEVEL", "")
