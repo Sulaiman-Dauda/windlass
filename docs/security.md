@@ -43,6 +43,11 @@ services, secrets and plugins. It also allows `/auth`, which `docker login` uses
 Docker check registry credentials before it saves them. That call only asks a registry
 whether the username and password are good; it changes nothing on the host.
 
+Both installs run the proxy image pinned to its digest
+(`ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f30...`), so a tag moved on the
+registry cannot swap in a different image. The systemd unit pulls the image only when it is
+missing, not on every start.
+
 That narrows what the panel can ask Docker for. It does not make Docker access safe: creating
 a container is allowed, and a privileged container with the host's filesystem mounted is root
 on the host. So these can all become root:
