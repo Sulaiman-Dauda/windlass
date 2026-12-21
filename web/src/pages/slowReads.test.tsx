@@ -66,6 +66,37 @@ describe("Dashboard with Needs you still on its way", () => {
   });
 });
 
+describe("Dashboard version row", () => {
+  beforeEach(() => {
+    wait.over = true;
+  });
+
+  const current = { version: "v0.66", current_version: "v0.66", update_available: false, apply_supported: true };
+  const found = { ...current, version: "v0.67", update_available: true };
+
+  async function row(known: object, fail: boolean): Promise<string> {
+    const qc = client((qc) => {
+      qc.setQueryData(["projects"], [project]);
+      qc.setQueryData(["system", "update"], known, { updatedAt: fail ? 1 : Date.now() });
+    });
+    // retryOnMount off, or a render starts the failed check again.
+    qc.setDefaultOptions({ queries: { retry: false, retryOnMount: false } });
+    if (fail) await qc.prefetchQuery({ queryKey: ["system", "update"], queryFn: () => Promise.reject(new Error("no answer")) });
+    return render(qc, <Dashboard />).replaceAll("<!-- -->", "");
+  }
+
+  it("says latest only when the last check answered", async () => {
+    expect(await row(current, false)).toContain("v0.66, latest");
+    const failed = await row(current, true);
+    expect(failed).toContain("v0.66, update check failed");
+    expect(failed).not.toContain(", latest");
+  });
+
+  it("keeps an update already found when a later check fails", async () => {
+    expect(await row(found, true)).toContain("v0.66, v0.67 available");
+  });
+});
+
 describe("Overview tab with drift still on its way", () => {
   beforeEach(() => {
     wait.over = true;
