@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -11,15 +12,31 @@ type deploySettings struct {
 	TagSuggestions bool `json:"tag_suggestions"`
 }
 
-// decodeSettings reads a settings body into v, refusing fields v does not
-// have, and answers 400 itself when it cannot.
-func decodeSettings(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+// saveSwitch handles the save of one on/off setting: a body of exactly
+// field, which is required, saved with save and audited under action and
+// target. It answers any error itself and reports whether it saved.
+func (a *API) saveSwitch(w http.ResponseWriter, r *http.Request, field, action, target string,
+	save func(context.Context, bool) error) bool {
+	var body map[string]*bool
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return false
 	}
+	on := body[field]
+	if on == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", field+" is required")
+		return false
+	}
+	if len(body) > 1 {
+		writeError(w, http.StatusBadRequest, "bad_request", field+" is the only field")
+		return false
+	}
+	if err := save(r.Context(), *on); err != nil {
+		a.internalError(w, "save "+field, err)
+		return false
+	}
+	user, _ := auth.UserFrom(r.Context())
+	a.Audit.Write(r.Context(), user.ID, action, "system", target, remoteIP(r), map[string]bool{field: *on})
 	return true
 }
 
@@ -31,22 +48,7 @@ func (a *API) handleGetDeploySettings(w http.ResponseWriter, r *http.Request) {
 // handleSetDeploySettings saves whether a failed deploy looks up nearby
 // tags on Docker Hub. The field is required.
 func (a *API) handleSetDeploySettings(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		TagSuggestions *bool `json:"tag_suggestions"`
+	if a.saveSwitch(w, r, "tag_suggestions", "system.deploy_settings", "deploy", a.Deploy.SetTagSuggestEnabled) {
+		a.handleGetDeploySettings(w, r)
 	}
-	if !decodeSettings(w, r, &body) {
-		return
-	}
-	if body.TagSuggestions == nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "tag_suggestions is required")
-		return
-	}
-	if err := a.Deploy.SetTagSuggestEnabled(r.Context(), *body.TagSuggestions); err != nil {
-		a.internalError(w, "save deploy settings", err)
-		return
-	}
-	user, _ := auth.UserFrom(r.Context())
-	a.Audit.Write(r.Context(), user.ID, "system.deploy_settings", "system", "deploy", remoteIP(r),
-		deploySettings{TagSuggestions: *body.TagSuggestions})
-	a.handleGetDeploySettings(w, r)
 }

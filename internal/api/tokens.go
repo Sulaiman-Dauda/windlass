@@ -165,24 +165,9 @@ func (a *API) handleGetTokenSettings(w http.ResponseWriter, r *http.Request) {
 // handleSetTokenSettings saves whether tokens that never expire can be
 // created. The field is required.
 func (a *API) handleSetTokenSettings(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		AllowNeverExpires *bool `json:"allow_never_expires"`
+	if a.saveSwitch(w, r, "allow_never_expires", "system.token_settings", "api_tokens", a.Auth.SetNeverExpiresAllowed) {
+		a.handleGetTokenSettings(w, r)
 	}
-	if !decodeSettings(w, r, &body) {
-		return
-	}
-	if body.AllowNeverExpires == nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "allow_never_expires is required")
-		return
-	}
-	if err := a.Auth.SetNeverExpiresAllowed(r.Context(), *body.AllowNeverExpires); err != nil {
-		a.internalError(w, "save token settings", err)
-		return
-	}
-	user, _ := auth.UserFrom(r.Context())
-	a.Audit.Write(r.Context(), user.ID, "system.token_settings", "system", "api_tokens", remoteIP(r),
-		tokenSettings{AllowNeverExpires: *body.AllowNeverExpires})
-	a.handleGetTokenSettings(w, r)
 }
 
 func (a *API) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
