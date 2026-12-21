@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -96,8 +97,10 @@ func (s *Server) scrubberFor(ctx context.Context, project string) (*scrubber, er
 func newScrubber(values map[string]string) *scrubber {
 	seen := map[string]bool{}
 	var secrets []string
+	// Text is stripped of control characters before it is scrubbed, so each
+	// value is matched in its stripped form too.
 	add := func(v string, minLen int) {
-		v = strings.TrimSpace(v)
+		v = strings.TrimSpace(stripControl(v))
 		if len(v) >= minLen && !seen[v] && !notSecret[strings.ToLower(v)] {
 			seen[v] = true
 			secrets = append(secrets, v)
@@ -130,6 +133,11 @@ func newScrubber(values map[string]string) *scrubber {
 	return &scrubber{env: strings.NewReplacer(pairs...)}
 }
 
+// scrub strips terminal escapes and control characters from text an app,
+// container or repository wrote, then replaces secrets in it. Stripping
+// goes first so that an escape sequence printed inside a secret cannot
+// split it past the match; the env values are matched in stripped form
+// (newScrubber), so a value that holds a control character still matches.
 func (sc *scrubber) scrub(s string) string {
 	if sc != nil && sc.withhold {
 		if s == "" {
@@ -137,10 +145,131 @@ func (sc *scrubber) scrub(s string) string {
 		}
 		return withheldText
 	}
+	s = stripControl(s)
 	if sc != nil && sc.env != nil {
 		s = sc.env.Replace(s)
 	}
 	return scrubTokens(s)
+}
+
+// stripControl removes ANSI escape sequences and every control character
+// but newline and tab, and turns a carriage return into a newline (CRLF
+// into one), so progress frames stay on lines of their own. The 8-bit C1
+// forms of CSI, OSC, DCS, SOS, PM and APC are removed with what follows
+// them, as their ESC forms are. A terminal escape in tool output can hide
+// text from a person reading it while a model still reads it, and it is
+// noise to both.
+func stripControl(s string) string {
+	if !hasControl(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == 0x1b:
+			i += escapeLen(s[i:])
+			continue
+		case r == 0x9b:
+			i += size + csiLen(s[i+size:])
+			continue
+		case r == 0x90 || r == 0x98 || r == 0x9d || r == 0x9e || r == 0x9f:
+			i += size + stringLen(s[i+size:])
+			continue
+		case r == '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+				continue
+			}
+			b.WriteByte('\n')
+			i += size
+			continue
+		case r == '\n' || r == '\t':
+		case r == utf8.RuneError && size == 1:
+			// Not UTF-8: left for the JSON encoder to replace.
+		case unicode.IsControl(r):
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// escapeLen is the length of the escape sequence at the start of s, which
+// begins with ESC: a CSI (ESC [ ... final), a control string (OSC ESC ],
+// DCS ESC P, SOS ESC X, PM ESC ^, APC ESC _), an nF sequence such as
+// ESC ( B, or a two-byte ESC sequence.
+func escapeLen(s string) int {
+	if len(s) < 2 {
+		return len(s)
+	}
+	switch c := s[1]; {
+	case c == '[':
+		return 2 + csiLen(s[2:])
+	case c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_':
+		return 2 + stringLen(s[2:])
+	case c >= 0x20 && c <= 0x2f:
+		i := 2
+		for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+			i++
+		}
+		if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
+			i++
+		}
+		return i
+	case c >= 0x30 && c <= 0x7e:
+		return 2
+	default:
+		// ESC before a byte that starts no sequence: drop the ESC alone.
+		return 1
+	}
+}
+
+// csiLen is the length of a CSI's parameter, intermediate and final bytes
+// at the start of s, after its introducer.
+func csiLen(s string) int {
+	i := 0
+	for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3f {
+		i++
+	}
+	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+		i++
+	}
+	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
+		i++
+	}
+	return i
+}
+
+// stringLen is the length of a control string's body and terminator at the
+// start of s: up to BEL, ESC \ or the 8-bit ST. A string left open ends at
+// the next newline, so one stray ESC ] cannot swallow the rest of a log.
+func stringLen(s string) int {
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == 0x07:
+			return i + 1
+		case s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\':
+			return i + 2
+		case s[i] == 0xc2 && i+1 < len(s) && s[i+1] == 0x9c:
+			return i + 2
+		case s[i] == '\n' || s[i] == '\r':
+			return i
+		}
+	}
+	return len(s)
 }
 
 // tailLines keeps the newest lines that fit in maxLines and maxBytes,
