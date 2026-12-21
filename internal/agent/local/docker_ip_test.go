@@ -26,7 +26,7 @@ func TestContainerIPAddressIsStableAcrossNetworks(t *testing.T) {
 			project: "app",
 			networks: func() map[string]*network.EndpointSettings {
 				return map[string]*network.EndpointSettings{
-					"macvlan":     endpoint("192.168.50.7"),
+					"a_macvlan":   endpoint("192.168.50.7"),
 					"app_default": endpoint("10.0.1.2"),
 				}
 			},
