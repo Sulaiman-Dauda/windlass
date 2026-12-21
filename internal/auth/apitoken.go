@@ -42,7 +42,14 @@ var (
 	ErrScopeAbove   = errors.New("scope exceeds the user's role")
 	ErrInvalidTTL   = errors.New("expiry must be between 1 and 365 days")
 	ErrTokenName    = errors.New("name is required (at most 100 characters)")
+	// ErrNeverExpiresOff means an admin turned off tokens without an expiry.
+	ErrNeverExpiresOff = errors.New("tokens that never expire are turned off on this server")
 )
+
+// NeverExpiresSetting turns creating tokens that never expire on or off. It
+// is on unless the value is "off". Turning it off leaves tokens that already
+// exist alone: they work until someone revokes them.
+const NeverExpiresSetting = "api_tokens_never_expire"
 
 // ScopeDeploy is the scope of a token that may deploy but not edit. It is
 // stored as scope "read" with can_deploy set (migration 0011 says why).
@@ -58,6 +65,16 @@ var scopeNeeds = map[string]string{"read": "viewer", ScopeDeploy: "member", "wri
 
 // ValidScope reports whether scope is one of read, deploy, write, admin.
 func ValidScope(scope string) bool { _, ok := scopeRole[scope]; return ok }
+
+// TokenExpired reports whether t has run out at now. A token marked as never
+// expiring has not; any other whose expiry cannot be read has.
+func TokenExpired(t db.ApiToken, now time.Time) bool {
+	if t.NeverExpires != 0 {
+		return false
+	}
+	exp, err := time.Parse(timeFormat, t.ExpiresAt)
+	return err != nil || !now.Before(exp)
+}
 
 // ScopeOf is the scope a stored token shows in the API.
 func ScopeOf(t db.ApiToken) string {
@@ -148,9 +165,53 @@ func parseAPIToken(s string) (publicID, secret string, ok bool) {
 	return rest[:publicIDHexLen], rest[publicIDHexLen : publicIDHexLen+secretHexLen], true
 }
 
-// CreateAPIToken issues a token for user. The plaintext is returned once and
-// never stored. scope may not exceed the user's own role.
+// NeverExpiresAllowed reports whether tokens that never expire can be created.
+// They can until an admin says otherwise. A read that fails is an error, not a
+// yes, and a stored value that is not "on" is a no.
+func (s *Service) NeverExpiresAllowed(ctx context.Context) (bool, error) {
+	v, err := s.q.GetSetting(ctx, NeverExpiresSetting)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the token expiry setting: %w", err)
+	}
+	return v == "on", nil
+}
+
+// SetNeverExpiresAllowed stores the setting.
+func (s *Service) SetNeverExpiresAllowed(ctx context.Context, on bool) error {
+	v := "on"
+	if !on {
+		v = "off"
+	}
+	return s.q.SetSetting(ctx, db.SetSettingParams{Key: NeverExpiresSetting, Value: v})
+}
+
+// CreateAPIToken issues a token for user that expires after ttl. The
+// plaintext is returned once and never stored. scope may not exceed the
+// user's own role.
 func (s *Service) CreateAPIToken(ctx context.Context, user db.User, name, scope string, secrets bool, ttl time.Duration) (string, db.ApiToken, error) {
+	if ttl < 24*time.Hour || ttl > MaxTokenTTL {
+		return "", db.ApiToken{}, ErrInvalidTTL
+	}
+	return s.createAPIToken(ctx, user, name, scope, secrets, s.now().Add(ttl).UTC().Format(timeFormat), 0)
+}
+
+// CreateAPITokenNeverExpires issues a token that works until it is revoked,
+// unless an admin has turned such tokens off.
+func (s *Service) CreateAPITokenNeverExpires(ctx context.Context, user db.User, name, scope string, secrets bool) (string, db.ApiToken, error) {
+	allowed, err := s.NeverExpiresAllowed(ctx)
+	if err != nil {
+		return "", db.ApiToken{}, err
+	}
+	if !allowed {
+		return "", db.ApiToken{}, ErrNeverExpiresOff
+	}
+	return s.createAPIToken(ctx, user, name, scope, secrets, "", 1)
+}
+
+func (s *Service) createAPIToken(ctx context.Context, user db.User, name, scope string, secrets bool, expiresAt string, never int64) (string, db.ApiToken, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
 		return "", db.ApiToken{}, ErrTokenName
@@ -161,9 +222,6 @@ func (s *Service) CreateAPIToken(ctx context.Context, user db.User, name, scope 
 	}
 	if roleRank[need] > roleRank[user.Role] {
 		return "", db.ApiToken{}, ErrScopeAbove
-	}
-	if ttl < 24*time.Hour || ttl > MaxTokenTTL {
-		return "", db.ApiToken{}, ErrInvalidTTL
 	}
 	plaintext, publicID, hash, err := newAPIToken()
 	if err != nil {
@@ -185,7 +243,8 @@ func (s *Service) CreateAPIToken(ctx context.Context, user db.User, name, scope 
 		Scope:          stored,
 		CanReadSecrets: flag,
 		CanDeploy:      deploy,
-		ExpiresAt:      s.now().Add(ttl).UTC().Format(timeFormat),
+		ExpiresAt:      expiresAt,
+		NeverExpires:   never,
 	})
 	if err != nil {
 		return "", db.ApiToken{}, fmt.Errorf("create api token: %w", err)
@@ -213,7 +272,7 @@ func (s *Service) AuthenticateAPIToken(ctx context.Context, raw, ip string) (db.
 		return db.User{}, TokenInfo{}, ErrNotAuthenticated
 	}
 	now := s.now()
-	if exp, err := time.Parse(timeFormat, tok.ExpiresAt); err != nil || !now.Before(exp) {
+	if TokenExpired(tok, now) {
 		return db.User{}, TokenInfo{}, ErrNotAuthenticated
 	}
 	user, err := s.q.GetUserByID(ctx, tok.UserID)
