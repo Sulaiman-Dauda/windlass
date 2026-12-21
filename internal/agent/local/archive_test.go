@@ -109,8 +109,9 @@ func TestArchiveSkipsTheDumpARestoreLeft(t *testing.T) {
 }
 
 // A crash can leave a spool or half-written archive in the backups dir.
-// Old ones are removed; recent ones may belong to a backup still running.
-func TestRemoveLeftoversSparesRecentFiles(t *testing.T) {
+// Before a spool only old ones are removed, since recent ones may belong to a
+// backup still running. At startup they all go. A finished backup stays.
+func TestRemoveLeftovers(t *testing.T) {
 	f, _ := newFS(t)
 	ctx := context.Background()
 	dir, err := f.BackupsDir(ctx)
@@ -126,6 +127,9 @@ func TestRemoveLeftoversSparesRecentFiles(t *testing.T) {
 		".windlass-archive-old": old,
 		".windlass-spool-new":   time.Now(),
 		"app-20260101.tar.gz":   old,
+		// A project may be called restore-something.
+		"restore-app-20260101.tar.gz": old,
+		decryptPrefix + "new":         time.Now(),
 	} {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
@@ -135,9 +139,8 @@ func TestRemoveLeftoversSparesRecentFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A decrypted archive is plain text of an encrypted backup: before a
-	// spool it is spared like any recent file, at startup it always goes.
-	if err := os.WriteFile(filepath.Join(dir, decryptPrefix+"new"), []byte("x"), 0o600); err != nil {
+	// Only files: a folder may hold the one copy of something.
+	if err := os.Mkdir(filepath.Join(dir, ".windlass-replaced-1"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	left := func() string {
@@ -149,11 +152,14 @@ func TestRemoveLeftoversSparesRecentFiles(t *testing.T) {
 		return strings.Join(names, ",")
 	}
 	f.l.removeLeftovers(false)
-	if got := left(); got != ".windlass-decrypt-new,.windlass-spool-new,app-20260101.tar.gz" {
+	if got := left(); got != ".windlass-decrypt-new,.windlass-replaced-1,.windlass-spool-new,app-20260101.tar.gz,restore-app-20260101.tar.gz" {
 		t.Fatalf("left = %v", got)
 	}
-	f.l.removeLeftovers(true)
-	if got := left(); got != ".windlass-spool-new,app-20260101.tar.gz" {
+	// New is what runs at the panel's start.
+	if _, err := New(f.l.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := left(); got != ".windlass-replaced-1,app-20260101.tar.gz,restore-app-20260101.tar.gz" {
 		t.Fatalf("left at startup = %v", got)
 	}
 }

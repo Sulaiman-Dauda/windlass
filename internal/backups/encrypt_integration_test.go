@@ -119,7 +119,7 @@ func TestEncryptedS3BackupRestoresOnTheRealAgent(t *testing.T) {
 	// backup; the download and the decrypted copy must not.
 	left, _ := os.ReadDir(filepath.Join(root, "backups"))
 	for _, e := range left {
-		if strings.HasPrefix(e.Name(), "restore-") || strings.HasPrefix(e.Name(), ".windlass-") {
+		if strings.HasPrefix(e.Name(), ".windlass-") {
 			t.Errorf("left in the backups dir: %s", e.Name())
 		}
 	}

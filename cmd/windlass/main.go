@@ -164,6 +164,7 @@ func run() error {
 		auditLog.Write(ctx, 0, action, "system", "docker", "", detail)
 	})
 	deploySvc.OnSucceeded(cleanupSvc.AfterDeploy)
+	go cleanup.SweepHelpers(ctx, ag.Docker(), logger)
 	mcpSrv := mcp.New(mcp.Config{
 		Version:   version.Version,
 		APIPrefix: "/api/v1",

@@ -336,6 +336,11 @@ type DockerAgent interface {
 	// RemoveScratch force-removes a container StartScratch made, with its
 	// anonymous volumes. It refuses any other container.
 	RemoveScratch(ctx context.Context, id string) error
+	// RemoveHelpers force-removes the helper and scratch containers made
+	// before a time, running or not, with a scratch's anonymous volumes. It
+	// touches only containers Windlass labelled as its own, and returns the
+	// names of those it removed even when some could not be.
+	RemoveHelpers(ctx context.Context, before time.Time) ([]string, error)
 	// VolumeSizes reports the size in bytes of each volume Docker knows,
 	// keyed by volume name. A size Docker cannot tell is left out.
 	VolumeSizes(ctx context.Context) (map[string]int64, error)

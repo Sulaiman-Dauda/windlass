@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -92,12 +93,17 @@ const spoolPrefix = ".windlass-spool-"
 // its dump to the end of its archive; six hours is far beyond both.
 const leftoverAge = 6 * time.Hour
 
-// removeLeftovers deletes spool and archive temp files a crash left in the
-// backups dir; a spooled dump can run to gigabytes. It runs at startup and
-// before each spool, and spares recent files in case another process is
-// mid-backup on the same data dir. At startup a decrypted archive goes
-// whatever its age: it is a plain copy of an encrypted backup, and a restore
-// does not outlive the process that ran it.
+// removeLeftovers deletes temp files a crash left in the backups dir: a
+// spooled dump, a decrypted archive, a half-written archive, a restore's
+// copies or its download from S3. Most are plain copies of a project's data.
+//
+// At startup they all go, whatever their age: none outlives the process that
+// made it, and the data dir's lock keeps a second panel out. The lock does not
+// cover projects kept elsewhere (WINDLASS_PROJECTS): two panels whose projects
+// dirs share a parent share its backups dir, and one starting fails the other's
+// running backup or restore. Neither loses a finished backup. Before a
+// spool the ones under leftoverAge are spared, since they may belong to
+// another project's backup or restore running now.
 func (l *Local) removeLeftovers(startup bool) {
 	dir := l.backupsDir()
 	entries, err := os.ReadDir(dir)
@@ -108,13 +114,16 @@ func (l *Local) removeLeftovers(startup bool) {
 		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), ".windlass-") {
 			continue
 		}
-		if startup && strings.HasPrefix(e.Name(), decryptPrefix) {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		info, err := e.Info()
+		if err != nil || !startup && time.Since(info.ModTime()) <= leftoverAge {
 			continue
 		}
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > leftoverAge {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		path := filepath.Join(dir, e.Name())
+		if err := os.Remove(path); err != nil {
+			slog.Warn("could not remove a file an interrupted backup or restore left", "path", path, "error", err)
+			continue
 		}
+		slog.Info("removed a file an interrupted backup or restore left", "path", path, "size", info.Size())
 	}
 }
 
