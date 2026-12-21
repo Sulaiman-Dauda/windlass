@@ -470,6 +470,7 @@ func (s *Service) runStep(ctx context.Context, step string, d db.Deployment, pl 
 		if err != nil {
 			return err
 		}
+		s.logPolicy(ctx, d.ID, project, cfg)
 		if err := s.checkStaging(ctx, d.ID, project, cfg); err != nil {
 			return err
 		}

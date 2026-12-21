@@ -3,7 +3,6 @@ package projects
 import (
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -89,7 +88,7 @@ func CheckIsolation(cfg agent.ResolvedConfig, project string) (blockers, warning
 						Fix:     "Remove name: from the volume so Compose names it per project."})
 				}
 			case "bind":
-				if insideDir(cfg.WorkingDir, m.Source) {
+				if !cfg.HostBind(m) {
 					continue
 				}
 				if m.ReadOnly {
@@ -119,16 +118,6 @@ func FixedVolumes(cfg agent.ResolvedConfig, project string) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// insideDir reports whether path is dir or below it. An empty dir holds
-// nothing.
-func insideDir(dir, path string) bool {
-	if dir == "" || path == "" {
-		return false
-	}
-	dir, path = filepath.Clean(dir), filepath.Clean(path)
-	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // HealthURLsOnHosts lists the health checks whose URL names one of hosts. A

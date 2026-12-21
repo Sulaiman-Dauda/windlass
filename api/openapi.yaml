@@ -1265,6 +1265,29 @@ paths:
         "404": { description: Project not found }
         "502": { description: Compose or Docker could not be read }
 
+  /projects/{name}/policy:
+    get:
+      summary: Compose policy check (read-only)
+      description: |
+        Reads the resolved compose file for settings that give the project
+        more of the host than Docker's defaults (privileged, host
+        namespaces, risky cap_add, devices, writable host paths, the Docker
+        socket, seccomp or AppArmor unconfined, a database port open on
+        every interface), for key-shaped secrets written into the compose
+        files or build args, and for a .env tracked by Git in a Git
+        project's checkout. Every finding is advice and never stops a
+        deploy. Findings named in `.windlass.json` under `policy.allow`
+        are listed in `silenced`. Secrets are shown only as their prefix
+        and length. `notes` name what the check could not read. `blocking`
+        is true while a warning stands or a note does; deploys ignore it,
+        and it is there for checks that will refuse on it.
+      operationId: projectPolicy
+      security: [{ session: [] }, { bearerAuth: [] }]
+      responses:
+        "200": { description: "{project, findings: [{service, rule, level (warning or suggestion), message, key}], silenced: [...], notes: [what could not be read], blocking}" }
+        "404": { description: Project not found }
+        "502": { description: The compose file does not resolve }
+
   /projects/{name}/terminal:
     get:
       summary: Interactive terminal (WebSocket; member)

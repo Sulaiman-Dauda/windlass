@@ -159,7 +159,8 @@ func catalogue() []toolDef {
 				Name:  "get_project",
 				Title: "Get a project",
 				Description: "Get one project's current state: its Compose services with container state, " +
-					"health, image, ports and limits; its domains; its latest deployment; and any deploy waiting for it to finish. " +
+					"health, image, ports and limits; its domains; its latest deployment; any deploy waiting for it to finish; " +
+					"and the compose policy check's findings, which are advice and never stop a deploy. " +
 					"Use this first when asked whether something is up or healthy.",
 				Annotations: readOnly,
 			},

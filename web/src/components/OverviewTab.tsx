@@ -26,6 +26,7 @@ import { useToast, errorText } from "../ui/Toast";
 import { repoName } from "./ProjectsTable";
 import StagingCard from "./StagingCard";
 import DriftNotice from "./DriftNotice";
+import PolicyCard from "./PolicyCard";
 import CreateStagingDialog from "./CreateStagingDialog";
 import { Button } from "../ui/Button";
 import { Steps, summaryStates } from "./Steps";
@@ -181,6 +182,7 @@ export default function OverviewTab({ project }: { project: string }) {
         <DomainsSummary project={project} />
         <SourceSummary project={project} />
         <StagingOffer project={project} />
+        <PolicyCard project={project} />
       </div>
     </div>
   );
