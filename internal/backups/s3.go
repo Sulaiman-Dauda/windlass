@@ -71,8 +71,9 @@ var errStalled = errors.New("no data moved")
 
 // stallWatch cancels its context when no bytes have moved for the limit. It
 // covers one request, its body and its response. The limit runs only while
-// body bytes are due to move: it starts at the first byte and pauses when the
-// request body ends, so the wait for response headers is not stall-limited.
+// bytes are due to move: it starts when the response headers arrive or the
+// first body byte moves, and pauses when the request body ends, so the wait
+// for response headers is not stall-limited.
 type stallWatch struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -84,7 +85,7 @@ func (c *s3Client) watch(parent context.Context) *stallWatch {
 	ctx, cancel := context.WithCancelCause(parent)
 	w := &stallWatch{ctx: ctx, cancel: cancel, limit: c.stall}
 	w.timer = time.AfterFunc(c.stall, func() { cancel(errStalled) })
-	w.timer.Stop() // idle until the first byte moves
+	w.timer.Stop() // idle until the first byte moves or the headers arrive
 	return w
 }
 
@@ -206,12 +207,13 @@ func (c *s3Client) putPart(ctx context.Context, method, url string, r *io.Sectio
 	if err != nil {
 		return "", w.err(err, what)
 	}
+	w.touch()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))
 		return "", fmt.Errorf("%s: %s: %s", what, resp.Status, body)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_, _ = io.Copy(io.Discard, io.LimitReader(stallReader{resp.Body, w}, 1<<20))
 	return resp.Header.Get("ETag"), nil
 }
 
@@ -283,6 +285,7 @@ func (c *s3Client) post(ctx context.Context, url string, body []byte, what strin
 	if err != nil {
 		return w.err(err, what)
 	}
+	w.touch()
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 1<<20))
 	if err != nil {
@@ -320,6 +323,7 @@ func (c *s3Client) del(ctx context.Context, url, what string) error {
 	if err != nil {
 		return w.err(err, what)
 	}
+	w.touch()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))
@@ -362,6 +366,7 @@ func (c *s3Client) GetFile(ctx context.Context, key, path string) error {
 	if err != nil {
 		return w.err(err, "s3 get")
 	}
+	w.touch()
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(stallReader{resp.Body, w}, 2048))

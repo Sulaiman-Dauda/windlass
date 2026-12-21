@@ -3,6 +3,7 @@ package backups
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,5 +166,67 @@ func TestPutFileFailsWhenUploadStalls(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("PutFile took %s to fail, want about the stall limit", elapsed)
+	}
+}
+
+// A download whose headers arrive and then no body bytes fails about one stall
+// limit after the headers, instead of waiting for the caller's context.
+func TestGetFileFailsWhenHeadersArriveThenNoBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer server.Close()
+
+	client := stallTestClient(server, 200*time.Millisecond)
+	path := filepath.Join(t.TempDir(), "archive.tar.gz")
+	start := time.Now()
+	err := client.GetFile(context.Background(), "archive.tar.gz", path)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "no data moved") {
+		t.Fatalf("GetFile error = %v, want a stall", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("GetFile took %s to fail, want about the stall limit", elapsed)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("partial file still exists: %v", statErr)
+	}
+}
+
+// An upload whose response headers arrive and then no response body bytes
+// does not hang the call: the drain of the response is stall-limited.
+func TestPutFileReturnsWhenResponseBodyStops(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"etag"`)
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "archive.tar.gz")
+	if err := os.WriteFile(path, []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := stallTestClient(server, 200*time.Millisecond)
+	start := time.Now()
+	err := client.PutFile(context.Background(), "archive.tar.gz", path)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("PutFile took %s, want about the stall limit", elapsed)
 	}
 }
