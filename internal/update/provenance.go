@@ -91,6 +91,9 @@ func verifyProvenance(ctx context.Context, a artifact, tufDir string) error {
 	if tag == "" || a.name == "" {
 		return errors.New("build provenance: release has no tag or asset name")
 	}
+	if _, err := pinnedRepoID(); err != nil {
+		return fmt.Errorf("build provenance: %w", err)
+	}
 
 	bundles, err := fetchAttestations(ctx, digestHex)
 	if err != nil {
@@ -113,8 +116,10 @@ func verifyProvenance(ctx context.Context, a artifact, tufDir string) error {
 
 	// The certificate's subject is the workflow file and the ref it ran at.
 	// The repository compares without case because GitHub does; the tag does
-	// not, so an older genuine build cannot stand in for this release.
-	workflow := `^https://github\.com/(?i:` + regexp.QuoteMeta(Repo) + `)/` +
+	// not, so an older genuine build cannot stand in for this release. The
+	// planned name is let through here only so checkBuild can hold it to the
+	// pinned repository ID.
+	workflow := `^https://github\.com/(?i:` + regexp.QuoteMeta(Repo) + `|` + regexp.QuoteMeta(movedRepo) + `)/` +
 		regexp.QuoteMeta(releaseWorkflow) + `@refs/tags/` + regexp.QuoteMeta(tag) + `$`
 	identity, err := verify.NewShortCertificateIdentity(actionsIssuer, "", "", workflow)
 	if err != nil {
@@ -149,6 +154,11 @@ func verifyProvenance(ctx context.Context, a artifact, tufDir string) error {
 // not say: the statement is build provenance, it names these bytes as the
 // asset for this architecture, the source is this repository at this tag,
 // and the build ran on GitHub's own runners.
+//
+// The repository is pinned by its numeric ID, which Fulcio copies into the
+// certificate from GitHub's OIDC token. A name can be renamed away and
+// registered again by someone else; the ID cannot, and survives a transfer.
+// The name must still be Repo, or movedRepo once the repository moves there.
 func checkBuild(res *verify.VerificationResult, a artifact) error {
 	tag := a.tag
 	if res == nil || res.Statement == nil || res.Signature == nil || res.Signature.Certificate == nil {
@@ -170,8 +180,22 @@ func checkBuild(res *verify.VerificationResult, a artifact) error {
 		return fmt.Errorf("attestation does not name these bytes as %s", a.name)
 	}
 	cert := res.Signature.Certificate
-	if want := "https://github.com/" + Repo; !strings.EqualFold(cert.SourceRepositoryURI, want) {
-		return fmt.Errorf("built from %q, not %s", cert.SourceRepositoryURI, want)
+	id, err := pinnedRepoID()
+	if err != nil {
+		return err
+	}
+	if cert.SourceRepositoryIdentifier != id {
+		return fmt.Errorf("built from repository ID %q, not %s", cert.SourceRepositoryIdentifier, id)
+	}
+	if !strings.EqualFold(cert.SourceRepositoryURI, "https://github.com/"+Repo) &&
+		!strings.EqualFold(cert.SourceRepositoryURI, "https://github.com/"+movedRepo) {
+		return fmt.Errorf("built from %q, not https://github.com/%s", cert.SourceRepositoryURI, Repo)
+	}
+	// The workflow that signed must live in that same repository, so the two
+	// names accepted above cannot be mixed in one certificate.
+	if !strings.HasPrefix(strings.ToLower(cert.SubjectAlternativeName),
+		strings.ToLower(cert.SourceRepositoryURI)+"/") {
+		return fmt.Errorf("signed by %q, a workflow outside %s", cert.SubjectAlternativeName, cert.SourceRepositoryURI)
 	}
 	if want := "refs/tags/" + tag; cert.SourceRepositoryRef != want {
 		return fmt.Errorf("built from %q, not %s", cert.SourceRepositoryRef, want)

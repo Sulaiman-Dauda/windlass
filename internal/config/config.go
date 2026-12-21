@@ -28,6 +28,10 @@ type Config struct {
 	// UpdateRepo is the GitHub repository ("owner/name") self-update checks
 	// for releases.
 	UpdateRepo string
+	// UpdateRepoID is the numeric GitHub ID of UpdateRepo. Releases must be
+	// built from the repository with this ID. Empty means the built-in ID,
+	// which the update package allows only for the default repository.
+	UpdateRepoID string
 	// UpdateToken optionally authenticates release checks and downloads,
 	// required when UpdateRepo is private.
 	UpdateToken string
@@ -39,7 +43,8 @@ type Config struct {
 // Load reads the configuration from the environment. It then removes
 // WINDLASS_UPDATE_TOKEN, the one secret held there, so no child process
 // inherits it: Compose would substitute ${WINDLASS_UPDATE_TOKEN} into a
-// project a member can edit, and neither Git nor plugins need it.
+// project a member can edit, and Git does not need it. Plugins get only
+// the few variables the plugins package passes them.
 func Load() (Config, error) {
 	defer os.Unsetenv("WINDLASS_UPDATE_TOKEN")
 	cfg := Config{
@@ -49,6 +54,7 @@ func Load() (Config, error) {
 		PanelUpstream:  envOr("WINDLASS_PANEL_UPSTREAM", "127.0.0.1:8080"),
 		CaddyAdmin:     envOr("WINDLASS_CADDY_ADMIN", "http://127.0.0.1:2019"),
 		UpdateRepo:     envOr("WINDLASS_UPDATE_REPO", "Sulaiman-Dauda/windlass"),
+		UpdateRepoID:   os.Getenv("WINDLASS_UPDATE_REPO_ID"),
 		UpdateToken:    os.Getenv("WINDLASS_UPDATE_TOKEN"),
 		TrustedProxies: envOr("WINDLASS_TRUSTED_PROXIES", "127.0.0.0/8,::1/128"),
 	}

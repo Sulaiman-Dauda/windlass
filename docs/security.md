@@ -43,6 +43,11 @@ services, secrets and plugins. It also allows `/auth`, which `docker login` uses
 Docker check registry credentials before it saves them. That call only asks a registry
 whether the username and password are good; it changes nothing on the host.
 
+Both installs run the proxy image pinned to its digest
+(`ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f30...`), so a tag moved on the
+registry cannot swap in a different image. The systemd unit pulls the image only when it is
+missing, not on every start.
+
 That narrows what the panel can ask Docker for. It does not make Docker access safe: creating
 a container is allowed, and a privileged container with the host's filesystem mounted is root
 on the host. So these can all become root:
@@ -127,9 +132,11 @@ minute per token.
 
 ## Plugins
 
-A plugin runs as the `windlass` user with the panel's environment, so it can read what the
-panel can read, the database and encryption key included, and use the Docker socket proxy.
-It is not sandboxed. Install only plugins you trust as much as Windlass itself. See the
+A plugin runs as the `windlass` user, so it can read what the panel can read, the database
+and encryption key included, and use the Docker socket proxy. From v0.66 it starts with its
+own address and `PATH`, `HOME`, `LANG`, `TZ` and `TMPDIR` only, not the panel's environment,
+so `DOCKER_HOST` and the `WINDLASS_*` settings are not handed to it. It is still not
+sandboxed. Install only plugins you trust as much as Windlass itself. See the
 [plugin SDK](https://github.com/Sulaiman-Dauda/windlass/tree/main/plugins-sdk).
 
 ## Backups
@@ -212,6 +219,14 @@ it stops:
 - It trusts the repository `WINDLASS_UPDATE_REPO` names, `Sulaiman-Dauda/windlass` by
   default. Pointing it at a fork trusts that fork's `release.yaml`. A fork that releases from
   another workflow file is refused: the workflow path is fixed.
+- From v0.66 the repository is also pinned by its numeric GitHub ID, which the signing
+  certificate carries. A name can be given up and registered again by someone else; the ID
+  cannot. The default repository's ID, `1299760684`, is built in. Pointing
+  `WINDLASS_UPDATE_REPO` anywhere else needs `WINDLASS_UPDATE_REPO_ID` too, or the panel
+  refuses to check for updates and logs a warning at startup saying so.
+- GitHub keeps the ID when a repository is transferred, so a release built after the planned
+  move to `windlass-dev/windlass` is accepted under that name as well, but only with the
+  pinned ID. Any other name is refused whatever its ID.
 - It trusts GitHub Actions, Sigstore and the release workflow at that tag. Someone who can
   push a tag and have the real workflow build it gets a valid attestation.
 - The check runs in the version you are updating from. Versions before v0.64 check the

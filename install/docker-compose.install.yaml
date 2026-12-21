@@ -11,7 +11,9 @@
 #   want to hand-edit compose files from the host.
 services:
   docker-proxy:
-    image: ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
+    # Pinned to the multi-arch index digest; keep in step with PROXY_IMAGE in
+    # install.sh.
+    image: ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f303320723d199d2316a3e82b2e2685d86c275d5e3deeaf182573b47476
     restart: unless-stopped
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
