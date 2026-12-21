@@ -119,8 +119,11 @@ Only admins create tokens, for their own account, under **Settings, API tokens**
 | **Admin** | `admin` |
 
 A token never has more access than its owner's current role, so demoting a user demotes their
-tokens. Windlass stores only a SHA-256 of the secret and shows the token once. Every token
-expires, after 90 days unless you choose between 1 and 365. Tokens start `wl_pat_`, so
+tokens. Windlass stores only a SHA-256 of the secret and shows the token once. A token
+expires after 90 days unless you choose another length, up to 365 days, or **Never expires**.
+A token that never expires is marked in the token list and works until it is revoked. An admin
+can turn that choice off for the whole server under **Settings, API tokens**, which refuses new
+ones and leaves the old ones working. Tokens start `wl_pat_`, so
 GitHub push protection and similar scanners can spot one committed by mistake. See
 [API](./api.md#api-tokens).
 

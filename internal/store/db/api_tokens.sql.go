@@ -11,9 +11,9 @@ import (
 )
 
 const createAPIToken = `-- name: CreateAPIToken :one
-INSERT INTO api_tokens (public_id, user_id, name, secret_hash, scope, can_read_secrets, can_deploy, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy
+INSERT INTO api_tokens (public_id, user_id, name, secret_hash, scope, can_read_secrets, can_deploy, expires_at, never_expires)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy, never_expires
 `
 
 type CreateAPITokenParams struct {
@@ -25,6 +25,7 @@ type CreateAPITokenParams struct {
 	CanReadSecrets int64
 	CanDeploy      int64
 	ExpiresAt      string
+	NeverExpires   int64
 }
 
 func (q *Queries) CreateAPIToken(ctx context.Context, arg CreateAPITokenParams) (ApiToken, error) {
@@ -37,6 +38,7 @@ func (q *Queries) CreateAPIToken(ctx context.Context, arg CreateAPITokenParams) 
 		arg.CanReadSecrets,
 		arg.CanDeploy,
 		arg.ExpiresAt,
+		arg.NeverExpires,
 	)
 	var i ApiToken
 	err := row.Scan(
@@ -53,12 +55,13 @@ func (q *Queries) CreateAPIToken(ctx context.Context, arg CreateAPITokenParams) 
 		&i.CreatedAt,
 		&i.RevokedAt,
 		&i.CanDeploy,
+		&i.NeverExpires,
 	)
 	return i, err
 }
 
 const getAPIToken = `-- name: GetAPIToken :one
-SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy FROM api_tokens WHERE id = ?
+SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy, never_expires FROM api_tokens WHERE id = ?
 `
 
 func (q *Queries) GetAPIToken(ctx context.Context, id int64) (ApiToken, error) {
@@ -78,12 +81,13 @@ func (q *Queries) GetAPIToken(ctx context.Context, id int64) (ApiToken, error) {
 		&i.CreatedAt,
 		&i.RevokedAt,
 		&i.CanDeploy,
+		&i.NeverExpires,
 	)
 	return i, err
 }
 
 const getAPITokenByPublicID = `-- name: GetAPITokenByPublicID :one
-SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy FROM api_tokens WHERE public_id = ?
+SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy, never_expires FROM api_tokens WHERE public_id = ?
 `
 
 func (q *Queries) GetAPITokenByPublicID(ctx context.Context, publicID string) (ApiToken, error) {
@@ -103,12 +107,13 @@ func (q *Queries) GetAPITokenByPublicID(ctx context.Context, publicID string) (A
 		&i.CreatedAt,
 		&i.RevokedAt,
 		&i.CanDeploy,
+		&i.NeverExpires,
 	)
 	return i, err
 }
 
 const listAPITokens = `-- name: ListAPITokens :many
-SELECT t.id, t.public_id, t.user_id, t.name, t.secret_hash, t.scope, t.can_read_secrets, t.expires_at, t.last_used_at, t.last_used_ip, t.created_at, t.revoked_at, t.can_deploy, u.email AS user_email
+SELECT t.id, t.public_id, t.user_id, t.name, t.secret_hash, t.scope, t.can_read_secrets, t.expires_at, t.last_used_at, t.last_used_ip, t.created_at, t.revoked_at, t.can_deploy, t.never_expires, u.email AS user_email
 FROM api_tokens t JOIN users u ON u.id = t.user_id
 ORDER BY t.id DESC
 `
@@ -127,6 +132,7 @@ type ListAPITokensRow struct {
 	CreatedAt      string
 	RevokedAt      sql.NullString
 	CanDeploy      int64
+	NeverExpires   int64
 	UserEmail      string
 }
 
@@ -153,6 +159,7 @@ func (q *Queries) ListAPITokens(ctx context.Context) ([]ListAPITokensRow, error)
 			&i.CreatedAt,
 			&i.RevokedAt,
 			&i.CanDeploy,
+			&i.NeverExpires,
 			&i.UserEmail,
 		); err != nil {
 			return nil, err
@@ -169,7 +176,7 @@ func (q *Queries) ListAPITokens(ctx context.Context) ([]ListAPITokensRow, error)
 }
 
 const listAPITokensForUser = `-- name: ListAPITokensForUser :many
-SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy FROM api_tokens WHERE user_id = ? ORDER BY id DESC
+SELECT id, public_id, user_id, name, secret_hash, scope, can_read_secrets, expires_at, last_used_at, last_used_ip, created_at, revoked_at, can_deploy, never_expires FROM api_tokens WHERE user_id = ? ORDER BY id DESC
 `
 
 func (q *Queries) ListAPITokensForUser(ctx context.Context, userID int64) ([]ApiToken, error) {
@@ -195,6 +202,7 @@ func (q *Queries) ListAPITokensForUser(ctx context.Context, userID int64) ([]Api
 			&i.CreatedAt,
 			&i.RevokedAt,
 			&i.CanDeploy,
+			&i.NeverExpires,
 		); err != nil {
 			return nil, err
 		}
