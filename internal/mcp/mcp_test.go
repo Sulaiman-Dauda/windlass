@@ -31,6 +31,13 @@ type fakeAPI struct {
 	events   int
 	doneMsg  string // the last event's message; "failed" when empty
 	staging  bool
+	// commitSubject, when set, adds one commit with it to the staging answer.
+	commitSubject string
+	// checkDetail, when set, replaces the domain check's detail.
+	checkDetail string
+	// policyDown makes the policy check answer 502, as an invalid compose
+	// file does.
+	policyDown bool
 
 	// What /auth/tokens/current reports, and whether the write routes
 	// accept the token. refuseWrites makes them 403 even so, as the router
@@ -230,6 +237,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, 200, []map[string]any{{"hostname": "web.example.com", "service": "app", "status": "active"}})
 	case "/projects/web/deployments":
 		writeTestJSON(w, 200, []map[string]any{deployment})
+	case "/projects/web/policy":
+		if f.policyDown {
+			writeTestJSON(w, 502, map[string]any{"error": map[string]string{"code": "policy_unavailable", "message": "compose file invalid"}})
+			return
+		}
+		writeTestJSON(w, 200, map[string]any{"project": "web", "blocking": true, "silenced": []any{},
+			"notes": []string{"big.yaml is over 1 MiB, so it was not checked for keys. " + plantedSecret},
+			"findings": []map[string]any{{"service": "app", "rule": "privileged", "level": "warning",
+				"key": "privileged:app", "message": "runs privileged " + plantedSecret}}})
 	case "/projects/web/deployments/waiting":
 		if f.busy {
 			writeTestJSON(w, 200, map[string]any{"waiting": fakeWaiting})
@@ -264,8 +280,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeTestJSON(w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "project has no staging"}})
 			return
 		}
-		writeTestJSON(w, 200, map[string]any{"live": "web", "staging": "web-staging", "drift": []any{},
-			"promotable": map[string]any{"number": 5, "status": "succeeded"}})
+		st := map[string]any{"live": "web", "staging": "web-staging", "drift": []any{},
+			"promotable": map[string]any{"number": 5, "status": "succeeded"}}
+		if f.commitSubject != "" {
+			st["commits"] = []map[string]any{{"hash": "4f2a1c9", "subject": f.commitSubject, "author": "dev\x1b[8m " + plantedSecret}}
+		}
+		writeTestJSON(w, 200, st)
 	case "/projects/web/backups":
 		list := []map[string]any{{"id": 1, "kind": "volume", "destination": "local", "status": "failed",
 			"error": "pg_dump: " + plantedSecret},
@@ -278,8 +298,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeTestJSON(w, 200, list)
 	case "/projects/web/domains/check":
+		detail := "Points at this server."
+		if f.checkDetail != "" {
+			detail = f.checkDetail
+		}
 		writeTestJSON(w, 200, []map[string]any{{"hostname": "web.example.com", "result": "ok",
-			"checks": []map[string]string{{"name": "dns", "result": "ok", "detail": "Points at this server."}}}})
+			"checks": []map[string]string{{"name": "dns", "result": "ok", "detail": detail}}}})
 	case "/projects/web/backups/schedule":
 		writeTestJSON(w, 200, map[string]any{"interval": "daily", "destination": "local", "retention_count": 7, "enabled": true})
 	default:

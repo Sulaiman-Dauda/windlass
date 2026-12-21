@@ -27,7 +27,7 @@ func stubReleases(t *testing.T) {
 		`{"name":"checksums.txt","browser_download_url":"https://example.invalid/sums"}]}`
 	prev := http.DefaultClient.Transport
 	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
+		if r.URL.String() != "https://api.github.com/repositories/"+DefaultRepoID+"/releases/latest" {
 			t.Errorf("unexpected request %s", r.URL)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
@@ -42,6 +42,16 @@ func asRelease(t *testing.T, v string) {
 	prev := version.Version
 	version.Version = v
 	t.Cleanup(func() { version.Version = prev })
+}
+
+// The releases asked about are those of the pinned ID, not of the name.
+func TestCheckAsksByRepoID(t *testing.T) {
+	setRepoID(t, "someone/windlass-fork", "424242")
+	asRelease(t, "v0.62")
+	stubGitHub(t, map[string]string{"/repositories/424242/releases/latest": `{"tag_name":"v0.62"}`})
+	if _, err := New(slog.New(slog.DiscardHandler), t.TempDir(), func() {}).Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func checkJSON(t *testing.T) map[string]any {

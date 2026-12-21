@@ -15,7 +15,9 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -186,6 +188,24 @@ type ResolvedConfig struct {
 	// WorkingDir is the project directory on the node. Bind mounts inside it
 	// belong to the project; anything outside it is shared with the host.
 	WorkingDir string `json:"working_dir,omitempty"`
+	// Files are the compose files Compose loaded, as it names them: from
+	// COMPOSE_FILE, or the project file and its override. Relative ones
+	// are relative to WorkingDir.
+	Files []string `json:"-"`
+}
+
+// HostBind reports whether m binds a host path outside the project
+// directory: a path the project shares with the rest of the host. With no
+// WorkingDir every bind counts.
+func (c ResolvedConfig) HostBind(m Mount) bool {
+	if m.Type != "bind" {
+		return false
+	}
+	if c.WorkingDir == "" || m.Source == "" {
+		return true
+	}
+	dir, path := filepath.Clean(c.WorkingDir), filepath.Clean(m.Source)
+	return path != dir && !strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // ResolvedVolume is a top-level volume. Name is the Docker volume name:
@@ -199,6 +219,8 @@ type ResolvedVolume struct {
 type ResolvedNetwork struct {
 	Name     string `json:"name"`
 	External bool   `json:"external,omitempty"`
+	// Internal is internal: true, a network with no route out of the host.
+	Internal bool `json:"internal,omitempty"`
 }
 
 // Mount is one entry of a service's volumes. Source is the volume key for
@@ -242,6 +264,24 @@ type ResolvedService struct {
 	// Environment is what the container gets, env_file values included. It
 	// holds secrets, so it is never encoded.
 	Environment map[string]string `json:"-"`
+
+	// The settings below give a container more of the host than Docker's
+	// defaults. The compose policy check reads them.
+	Privileged bool     `json:"privileged,omitempty"`
+	CapAdd     []string `json:"cap_add,omitempty"`
+	// Devices are the host paths of the devices the service is given.
+	Devices     []string `json:"devices,omitempty"`
+	Pid         string   `json:"pid,omitempty"`
+	Ipc         string   `json:"ipc,omitempty"`
+	UsernsMode  string   `json:"userns_mode,omitempty"`
+	SecurityOpt []string `json:"security_opt,omitempty"`
+	// RandomPorts are ports published on a host port Docker picks, as a
+	// ports entry with only the container port does. PublishedPorts leaves
+	// them out.
+	RandomPorts []PublishedPort `json:"random_ports,omitempty"`
+	// BuildArgs are the build's args after interpolation. They can hold
+	// secrets, so they are never encoded.
+	BuildArgs map[string]string `json:"-"`
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +433,8 @@ type Container struct {
 	ImageID string `json:"image_id,omitempty"`
 	// Volumes names the Docker volumes the container mounts.
 	Volumes []string `json:"volumes,omitempty"`
-	// IPAddress is the container's address on its first network, reachable
+	// IPAddress is the container's address on one of its networks, chosen the
+	// same way every time (default network first, then by name). It is reachable
 	// from the host on standard bridge networking; used for proxy upstreams.
 	IPAddress string    `json:"ip_address,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
@@ -737,6 +778,10 @@ type HostAgent interface {
 	// GitRemoteHead reads the commit a branch points at on the remote,
 	// without touching any checkout.
 	GitRemoteHead(ctx context.Context, req GitRemoteHeadReq) (string, error)
+	// GitTracked lists the files named name, at any depth, that Git tracks
+	// in a project's checkout in src/, as paths relative to the project
+	// directory. A project with no checkout tracks none.
+	GitTracked(ctx context.Context, project, name string) ([]string, error)
 	// ProbeDomain looks a hostname up in DNS, says which answers are this
 	// server's own addresses, checks Caddy's listeners on 80 and 443, and
 	// reads the certificate Caddy serves for the hostname. Every check runs

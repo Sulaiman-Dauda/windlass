@@ -167,7 +167,42 @@ func getProject(t *toolCtx) (any, error) {
 	}
 	// waiting is null when no deploy waits.
 	out["waiting_deploy"] = queue.Waiting
+	addPolicy(t, name, out, sc)
 	return out, nil
+}
+
+// addPolicy adds the compose policy check's findings, and policy_notes for
+// what it could not read. They are advice, so a check that cannot run
+// leaves a note instead of failing get_project.
+func addPolicy(t *toolCtx, name string, out map[string]any, sc *scrubber) {
+	raw, err := t.getJSON(projectPath(name, "policy"), nil)
+	var policy struct {
+		Findings []object `json:"findings"`
+		Notes    []string `json:"notes"`
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &policy)
+	}
+	if err != nil {
+		out["policy_note"] = sc.scrub("the compose policy check did not run: " + err.Error())
+		return
+	}
+	if policy.Findings == nil {
+		policy.Findings = []object{}
+	}
+	for _, f := range policy.Findings {
+		setString(f, "message", sc.scrub(stringField(f, "message")))
+	}
+	out["policy_findings"] = policy.Findings
+	// Notes name what the check could not read; without them an empty
+	// list would read as a clean project.
+	if len(policy.Notes) > 0 {
+		notes := make([]string, len(policy.Notes))
+		for i, n := range policy.Notes {
+			notes[i] = sc.scrub(n)
+		}
+		out["policy_notes"] = notes
+	}
 }
 
 func listDeployments(t *toolCtx) (any, error) {
@@ -365,7 +400,42 @@ func getStaging(t *toolCtx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"project": name, "has_staging": true, "staging": raw}, nil
+	var staging object
+	if err := json.Unmarshal(raw, &staging); err != nil {
+		return nil, fmt.Errorf("unexpected answer from Windlass: %v", err)
+	}
+	if err := scrubCommits(t, staging); err != nil {
+		return nil, err
+	}
+	return map[string]any{"project": name, "has_staging": true, "staging": staging}, nil
+}
+
+// scrubCommits scrubs the subject and author of each commit in a staging
+// answer. Both branches are one repository's history, so a subject can quote
+// a value of live or of its staging.
+func scrubCommits(t *toolCtx, staging object) error {
+	if _, ok := staging["commits"]; !ok {
+		return nil
+	}
+	commits, err := decodeList(staging["commits"])
+	if err != nil {
+		return err
+	}
+	if len(commits) == 0 {
+		return nil
+	}
+	sc := t.s.scrubberOrWithhold(t, stringField(staging, "live"), stringField(staging, "staging"))
+	for _, c := range commits {
+		for _, field := range []string{"subject", "author"} {
+			setString(c, field, sc.scrub(stringField(c, field)))
+		}
+	}
+	b, err := json.Marshal(commits)
+	if err != nil {
+		return err
+	}
+	staging["commits"] = b
+	return nil
 }
 
 func listBackups(t *toolCtx) (any, error) {

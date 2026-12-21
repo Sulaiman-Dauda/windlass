@@ -57,9 +57,15 @@ func snapshotRoot(t *testing.T) {
 
 func setRepo(t *testing.T, repo string) {
 	t.Helper()
-	prev := Repo
-	Repo = repo
-	t.Cleanup(func() { Repo = prev })
+	setRepoID(t, repo, "")
+}
+
+// setRepoID sets the update repository and WINDLASS_UPDATE_REPO_ID's value.
+func setRepoID(t *testing.T, repo, id string) {
+	t.Helper()
+	prev, prevID := Repo, RepoID
+	Repo, RepoID = repo, id
+	t.Cleanup(func() { Repo, RepoID = prev, prevID })
 }
 
 // stubGitHub answers every request from routes, keyed by a URL path suffix.
@@ -96,7 +102,8 @@ func serveAttestations(t *testing.T, body string) {
 	t.Helper()
 	prev := http.DefaultClient.Transport
 	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if !strings.Contains(r.URL.Path, "/attestations/sha256:") {
+		id, err := pinnedRepoID()
+		if err != nil || !strings.HasPrefix(r.URL.Path, "/repositories/"+id+"/attestations/sha256:") {
 			t.Errorf("unexpected request %s", r.URL)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
@@ -143,11 +150,39 @@ func TestProvenanceRefusesAnotherTag(t *testing.T) {
 func TestProvenanceRefusesAnotherRepository(t *testing.T) {
 	snapshotRoot(t)
 	serveAttestations(t, realAttestations(t))
-	for _, repo := range []string{"someone-else/windlass", "Sulaiman-Dauda/windlass-fork", "Sulaiman-Dauda/windlas."} {
-		setRepo(t, repo)
-		if err := verifyV060(v060Digest, v060Tag); err == nil {
+	// The ID is the right one, so only the name check can refuse these.
+	for _, repo := range []string{"someone-else/windlass", "Sulaiman-Dauda/windlass-fork", "Sulaiman-Dauda/windlas.", movedRepo} {
+		setRepoID(t, repo, DefaultRepoID)
+		err := verifyV060(v060Digest, v060Tag)
+		if err == nil {
 			t.Errorf("a Sulaiman-Dauda/windlass build was accepted for %s", repo)
+		} else if strings.Contains(err.Error(), "WINDLASS_UPDATE_REPO_ID") {
+			t.Errorf("%s: refused for the missing ID, not the name: %v", repo, err)
 		}
+	}
+}
+
+// The real v0.60 certificate names Sulaiman-Dauda/windlass with ID
+// 1299760684. A repository of that name with any other ID is someone who
+// took the name over, and must be refused.
+func TestProvenanceRefusesTheRightNameWithAnotherID(t *testing.T) {
+	snapshotRoot(t)
+	serveAttestations(t, realAttestations(t))
+	setRepoID(t, DefaultRepo, "1299760685")
+	err := verifyV060(v060Digest, v060Tag)
+	if err == nil || !strings.Contains(err.Error(), "repository ID") {
+		t.Fatalf("verifyProvenance = %v, want a refusal by repository ID", err)
+	}
+}
+
+// The default repository needs no ID set: the built-in one is the ID in the
+// real v0.60 certificate.
+func TestProvenanceDefaultIDMatchesTheRelease(t *testing.T) {
+	snapshotRoot(t)
+	serveAttestations(t, realAttestations(t))
+	setRepoID(t, DefaultRepo, DefaultRepoID)
+	if err := verifyV060(v060Digest, v060Tag); err != nil {
+		t.Fatalf("the genuine v0.60 binary was refused with the ID given: %v", err)
 	}
 }
 
@@ -250,10 +285,12 @@ func TestCheckBuild(t *testing.T) {
 				},
 			},
 			Signature: &verify.SignatureVerificationResult{Certificate: &certificate.Summary{
+				SubjectAlternativeName: "https://github.com/Sulaiman-Dauda/windlass/.github/workflows/release.yaml@refs/tags/v0.60",
 				Extensions: certificate.Extensions{
-					SourceRepositoryURI: "https://github.com/Sulaiman-Dauda/windlass",
-					SourceRepositoryRef: "refs/tags/v0.60",
-					RunnerEnvironment:   "github-hosted",
+					SourceRepositoryURI:        "https://github.com/Sulaiman-Dauda/windlass",
+					SourceRepositoryIdentifier: DefaultRepoID,
+					SourceRepositoryRef:        "refs/tags/v0.60",
+					RunnerEnvironment:          "github-hosted",
 				},
 			}},
 		}
@@ -267,6 +304,24 @@ func TestCheckBuild(t *testing.T) {
 		},
 		"another source repository": func(r *verify.VerificationResult) {
 			r.Signature.Certificate.SourceRepositoryURI = "https://github.com/someone-else/windlass"
+		},
+		"the right name with another ID": func(r *verify.VerificationResult) {
+			r.Signature.Certificate.SourceRepositoryIdentifier = "1299760685"
+		},
+		"no repository ID": func(r *verify.VerificationResult) {
+			r.Signature.Certificate.SourceRepositoryIdentifier = ""
+		},
+		"the right ID with another name": func(r *verify.VerificationResult) {
+			r.Signature.Certificate.SourceRepositoryURI = "https://github.com/someone-else/windlass"
+			r.Signature.Certificate.SubjectAlternativeName = "https://github.com/someone-else/windlass/.github/workflows/release.yaml@refs/tags/v0.60"
+		},
+		"the new name with another ID": func(r *verify.VerificationResult) {
+			r.Signature.Certificate.SourceRepositoryURI = "https://github.com/" + movedRepo
+			r.Signature.Certificate.SubjectAlternativeName = "https://github.com/" + movedRepo + "/.github/workflows/release.yaml@refs/tags/v0.60"
+			r.Signature.Certificate.SourceRepositoryIdentifier = "1299760685"
+		},
+		"a workflow in the other accepted repository": func(r *verify.VerificationResult) {
+			r.Signature.Certificate.SubjectAlternativeName = "https://github.com/" + movedRepo + "/.github/workflows/release.yaml@refs/tags/v0.60"
 		},
 		"a branch": func(r *verify.VerificationResult) {
 			r.Signature.Certificate.SourceRepositoryRef = "refs/heads/main"
@@ -289,6 +344,78 @@ func TestCheckBuild(t *testing.T) {
 	}
 	if err := checkBuild(nil, a); err == nil {
 		t.Error("nil result accepted")
+	}
+
+	// After the planned move the certificate names the new organisation and
+	// keeps the ID, and that passes.
+	moved := good()
+	moved.Signature.Certificate.SourceRepositoryURI = "https://github.com/" + movedRepo
+	moved.Signature.Certificate.SubjectAlternativeName = "https://github.com/" + movedRepo + "/.github/workflows/release.yaml@refs/tags/v0.60"
+	if err := checkBuild(moved, a); err != nil {
+		t.Errorf("the right ID under %s was refused: %v", movedRepo, err)
+	}
+
+	// A fork with its ID given is held to that ID, not the built-in one.
+	setRepoID(t, "someone-else/windlass", "42")
+	fork := good()
+	fork.Signature.Certificate.SourceRepositoryURI = "https://github.com/someone-else/windlass"
+	fork.Signature.Certificate.SubjectAlternativeName = "https://github.com/someone-else/windlass/.github/workflows/release.yaml@refs/tags/v0.60"
+	if err := checkBuild(fork, a); err == nil {
+		t.Error("a fork build carrying the default ID was accepted for a fork pinned to 42")
+	}
+	fork.Signature.Certificate.SourceRepositoryIdentifier = "42"
+	if err := checkBuild(fork, a); err != nil {
+		t.Errorf("the fork's own build was refused: %v", err)
+	}
+}
+
+func TestPinnedRepoID(t *testing.T) {
+	for _, c := range []struct {
+		repo, id string
+		want     string
+		refuse   string
+	}{
+		{DefaultRepo, "", DefaultRepoID, ""},
+		{"sulaiman-dauda/WINDLASS", "", DefaultRepoID, ""},
+		{DefaultRepo, "42", "42", ""},
+		{"someone-else/windlass", "42", "42", ""},
+		{"someone-else/windlass", "", "", "WINDLASS_UPDATE_REPO_ID must be set"},
+		{movedRepo, "", "", "WINDLASS_UPDATE_REPO_ID must be set"},
+		{DefaultRepo, "12ab", "", "not a numeric"},
+		{DefaultRepo, "-1", "", "not a numeric"},
+		{DefaultRepo, "+42", "", "not a numeric"},
+		{DefaultRepo, "0", "", "not a numeric"},
+		{DefaultRepo, "01299760684", DefaultRepoID, ""},
+		{DefaultRepo, " 42\n", "42", ""},
+	} {
+		setRepoID(t, c.repo, c.id)
+		got, err := pinnedRepoID()
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("%s with ID %q: %q, %v; want a refusal with %q", c.repo, c.id, got, err, c.refuse)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%s with ID %q: %q, %v; want %q", c.repo, c.id, got, err, c.want)
+		}
+	}
+}
+
+// A changed WINDLASS_UPDATE_REPO without its ID refuses the check itself,
+// before any request, and says what to set.
+func TestCheckRefusesAChangedRepoWithoutItsID(t *testing.T) {
+	stubGitHub(t, nil) // any request fails the test
+	setRepoID(t, "someone-else/windlass", "")
+	svc := New(slog.New(slog.DiscardHandler), t.TempDir(), func() {})
+	_, err := svc.Check(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "WINDLASS_UPDATE_REPO_ID") {
+		t.Fatalf("Check = %v, want a refusal naming WINDLASS_UPDATE_REPO_ID", err)
+	}
+	snapshotRoot(t)
+	serveAttestations(t, realAttestations(t))
+	if err := verifyV060(v060Digest, v060Tag); err == nil || !strings.Contains(err.Error(), "WINDLASS_UPDATE_REPO_ID") {
+		t.Fatalf("verifyProvenance = %v, want a refusal naming WINDLASS_UPDATE_REPO_ID", err)
 	}
 }
 

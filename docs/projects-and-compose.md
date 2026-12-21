@@ -155,6 +155,60 @@ services:
 
 See [Deployments](./deployments.md#git-deployments) for connecting a repository.
 
+## The policy check
+
+Each deploy reads the compose files for settings that let a container reach past itself into
+the server, and writes what it finds to the deploy log as warnings while it prepares. The
+project's Overview shows the same findings, and so do `GET /api/v1/projects/{name}/policy`
+and the MCP `get_project` tool. The check is advice: a deploy goes ahead whatever it finds.
+
+| Rule | Warns when a service |
+| --- | --- |
+| `privileged` | sets `privileged: true` |
+| `host-network`, `host-pid`, `host-ipc`, `host-userns` | sets `network_mode`, `pid`, `ipc` or `userns_mode` to `host` |
+| `cap-add` | adds `ALL`, `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`, `SYS_MODULE` or `DAC_READ_SEARCH`. Other capabilities, such as `NET_BIND_SERVICE`, are not reported |
+| `devices` | is given a host device |
+| `host-path` | bind-mounts a host path outside the project directory. A read-only mount is reported too, as it can still read the path, and the message says it is read-only. The time zone (`/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`), CA certificates (`/etc/ssl/certs`, `/etc/pki/ca-trust`) and `/etc/machine-id`, or a file under them, mounted read-only are not reported |
+| `docker-socket` | mounts `docker.sock` or `podman.sock`, or a directory that holds one (`/`, `/var`, `/var/run`, `/run`), read-only or not: read-only does not stop a program connecting to a socket |
+| `unconfined` | sets `seccomp` or `apparmor` to `unconfined` in `security_opt` |
+| `database-port` | runs a Postgres, MySQL, MariaDB, Redis, Valkey or MongoDB image and publishes its port on every interface rather than on `127.0.0.1` |
+| `secret` | has a build arg that holds a key, or a compose file Compose loads holds one written out, a `${NAME:-default}` default included |
+| `env-in-git` | (a Git project) its repository tracks a file named `.env` |
+
+Keys are recognised by their published formats only: AWS access key IDs (`AKIA` and the
+temporary `ASIA`), GitHub tokens, Slack bot, user and app tokens, Stripe live keys, OpenAI
+keys and Anthropic keys. A finding names the kind of
+key and its first few characters, never the key itself. `${NAME}` references are not keys;
+moving the value to `.env` and writing `${NAME}` in its place is the fix.
+
+The files scanned for keys are the ones Compose loads: those `COMPOSE_FILE` names, or else
+`compose.yaml` and its override file. One that cannot be read, or is over 1 MiB (the most the
+panel's editor saves), is skipped and noted under the findings, and the rest of the check
+stands. So is a Git project whose `git ls-files` fails or takes over 10 seconds, and a
+project with no compose file named. A note names the file and why, never the server's paths
+or raw errors, which go to the server log.
+
+A database image on a network that can reach the internet also gets a suggestion, `egress`,
+shown in plain text rather than as a warning: putting it on a network with `internal: true`
+means a database that is broken into cannot send its data anywhere.
+
+To silence a finding you have weighed, name it in `.windlass.json` under `policy.allow`. An
+entry is the finding's key, shown under it on the Overview: the rule and the service joined by
+a colon (`privileged:web`), `secret:` and the file for a key written in a compose file
+(`secret:compose.yaml`), or `env-in-git:` and the path for a tracked `.env`
+(`env-in-git:src/.env`). A rule alone silences it everywhere:
+
+```json
+{
+  "version": 1,
+  "source": "manual",
+  "policy": { "allow": ["privileged:web", "docker-socket"] }
+}
+```
+
+The deploy log then says how many findings were silenced. A staging copy starts without the
+live project's allow list.
+
 ## Templates
 
 ![The Templates screen: one-click apps and databases](./screenshots/templates-light.png)

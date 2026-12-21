@@ -88,10 +88,7 @@ func TestCleanupRealDocker(t *testing.T) {
 		t.Fatal("the second build made the same image")
 	}
 
-	before, err := l.Docker().DiskUsage(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := diskUsage(ctx, t, l)
 	if before.BuildCache.Bytes <= 0 {
 		t.Fatalf("build cache = %+v after two builds, want it counted wherever BuildKit keeps it", before.BuildCache)
 	}
@@ -138,10 +135,7 @@ func TestCleanupRealDocker(t *testing.T) {
 	if len(cache.Errors) != 0 || cache.ReclaimedBytes <= 0 {
 		t.Fatalf("build cache prune = %+v", cache)
 	}
-	after, err := l.Docker().DiskUsage(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	after := diskUsage(ctx, t, l)
 	t.Logf("build cache %d -> %d bytes daemon-wide, %d reported freed", before.BuildCache.Bytes, after.BuildCache.Bytes, cache.ReclaimedBytes)
 	recordsAfter := cacheRecords(ctx, t, l)
 	if proxied {

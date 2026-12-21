@@ -26,8 +26,66 @@ import (
 	"github.com/windlass-dev/windlass/internal/version"
 )
 
-// Repo is the GitHub repository releases are fetched from.
-var Repo = "Sulaiman-Dauda/windlass"
+const (
+	// DefaultRepo is the repository releases come from unless
+	// WINDLASS_UPDATE_REPO names another.
+	DefaultRepo = "Sulaiman-Dauda/windlass"
+	// DefaultRepoID is GitHub's numeric ID for DefaultRepo. A name can be
+	// renamed away and registered again by someone else; the ID cannot, and
+	// GitHub keeps it when a repository is transferred.
+	DefaultRepoID = "1299760684"
+	// movedRepo is the name the repository is planned to move to, matching
+	// the Go module path. A release built there is accepted only when its
+	// certificate carries the pinned ID, so this name alone trusts nothing.
+	movedRepo = "windlass-dev/windlass"
+)
+
+// Repo is the name of the GitHub repository releases must have been built in.
+// They are fetched by its ID.
+var Repo = DefaultRepo
+
+// RepoID is the numeric ID of Repo, from WINDLASS_UPDATE_REPO_ID. Empty means
+// DefaultRepoID, which pinnedRepoID allows only while Repo is DefaultRepo.
+var RepoID = ""
+
+// pinnedRepoID returns the repository ID a release must have been built from.
+// A repository other than the default needs its ID given as well, or every
+// update check is refused: trusting a name alone would trust whoever holds
+// that name next.
+func pinnedRepoID() (string, error) {
+	if RepoID == "" {
+		if strings.EqualFold(Repo, DefaultRepo) {
+			return DefaultRepoID, nil
+		}
+		return "", fmt.Errorf("WINDLASS_UPDATE_REPO is set to %s, so WINDLASS_UPDATE_REPO_ID must be set too, "+
+			"to that repository's numeric ID (gh api repos/%s --jq .id); update checks are refused until it is", Repo, Repo)
+	}
+	// Parsed and written back so "01299760684" or a trailing space from an
+	// env file compares equal to the certificate's "1299760684".
+	n, err := strconv.ParseUint(strings.TrimSpace(RepoID), 10, 64)
+	if err != nil || n == 0 {
+		return "", fmt.Errorf("WINDLASS_UPDATE_REPO_ID is %q, not a numeric GitHub repository ID; update checks are refused until it is fixed", RepoID)
+	}
+	return strconv.FormatUint(n, 10), nil
+}
+
+// repoAPI is the GitHub API address of the update repository, by its pinned
+// ID: a name can pass to someone else, and after a transfer it answers only
+// through a redirect.
+func repoAPI() (string, error) {
+	id, err := pinnedRepoID()
+	if err != nil {
+		return "", err
+	}
+	return "https://api.github.com/repositories/" + id, nil
+}
+
+// CheckRepoConfig reports why update checks would be refused, so the panel
+// can say so in its log at startup as well as in Settings.
+func CheckRepoConfig() error {
+	_, err := pinnedRepoID()
+	return err
+}
 
 // Token optionally authenticates GitHub API requests. Required when Repo is
 // private; a fine-grained PAT with read access to the repository contents is
@@ -77,11 +135,15 @@ type ghRelease struct {
 // Check queries the latest release.
 func (s *Service) Check(ctx context.Context) (Release, error) {
 	rel := Release{CurrentVer: version.Version, ApplySupported: supported()}
+	repo, err := repoAPI()
+	if err != nil {
+		return rel, err
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://api.github.com/repos/"+Repo+"/releases/latest", nil)
+		repo+"/releases/latest", nil)
 	if err != nil {
 		return rel, err
 	}
@@ -95,7 +157,7 @@ func (s *Service) Check(ctx context.Context) (Release, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return rel, fmt.Errorf("github releases: %s", resp.Status)
+		return rel, fmt.Errorf("github releases for %s (%s): %s", Repo, strings.TrimPrefix(repo, "https://api.github.com/"), resp.Status)
 	}
 
 	var gh ghRelease
