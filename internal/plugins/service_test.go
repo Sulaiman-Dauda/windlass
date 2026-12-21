@@ -370,7 +370,7 @@ func TestPluginGetsOnlyItsOwnEnvironment(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var err error
-		raw, err = os.ReadFile(filepath.Join(dir, "env.txt"))
+		raw, err = os.ReadFile(filepath.Join(dir, "env.txt")) // #nosec G304 -- path is inside the test's t.TempDir
 		if err == nil {
 			break
 		}
