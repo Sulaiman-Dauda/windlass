@@ -225,7 +225,8 @@ it stops:
   certificate carries. A name can be given up and registered again by someone else; the ID
   cannot. The default repository's ID, `1299760684`, is built in. Pointing
   `WINDLASS_UPDATE_REPO` anywhere else needs `WINDLASS_UPDATE_REPO_ID` too, or the panel
-  refuses to check for updates and logs a warning at startup saying so.
+  refuses to check for updates, and says so in Settings and in its log at startup. The
+  latest release and its attestations are looked up by that ID, not by the name.
 - GitHub keeps the ID when a repository is transferred, so a release built after the planned
   move to `windlass-dev/windlass` is accepted under that name as well, but only with the
   pinned ID. Any other name is refused whatever its ID.
