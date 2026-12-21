@@ -16,6 +16,7 @@ of the MCP scaffold.
 - `internal/agent/local/sweep_test.go`
 - `internal/backups/encrypt_integration_test.go`
 - `internal/backups/service.go`
+- `internal/backups/service_test.go`
 - `internal/cleanup/helpers.go`
 - `internal/cleanup/helpers_test.go`
 
@@ -34,7 +35,10 @@ of the MCP scaffold.
 ## Decisions
 
 - Files go whatever their age because the data directory's lock is held before `local.New`
-  runs, so no other process is using them. Containers keep a 6 hour guard, since another
+  runs, so no second panel is using them. The lock does not cover a `WINDLASS_PROJECTS` outside
+  the data directory: two panels whose projects directories share a parent share its backups
+  directory, and one starting fails the other's running job. No finished backup is touched.
+  Containers keep a 6 hour guard, since another
   Windlass on the same Docker leaves the same label and nothing says whose a container is.
 - The sweep runs beside startup, so Docker being slow or down never holds the panel up.
 - Only a scratch database's anonymous volumes go with it. The other helpers mount a

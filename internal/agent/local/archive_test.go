@@ -155,7 +155,10 @@ func TestRemoveLeftovers(t *testing.T) {
 	if got := left(); got != ".windlass-decrypt-new,.windlass-replaced-1,.windlass-spool-new,app-20260101.tar.gz,restore-app-20260101.tar.gz" {
 		t.Fatalf("left = %v", got)
 	}
-	f.l.removeLeftovers(true)
+	// New is what runs at the panel's start.
+	if _, err := New(f.l.cfg); err != nil {
+		t.Fatal(err)
+	}
 	if got := left(); got != ".windlass-replaced-1,app-20260101.tar.gz,restore-app-20260101.tar.gz" {
 		t.Fatalf("left at startup = %v", got)
 	}

@@ -167,10 +167,11 @@ decrypted archive, a half-written archive or a download from S3. It also removes
 containers that copy files and volumes, and the throwaway database of a restore check. A
 container is removed at once if it is over 6 hours old, and 6 hours after the start if it is
 younger, because another Windlass on the same Docker may still be using it. Each removal is in
-the panel's log. Folders whose names start with `.windlass-restore-` or `.windlass-replaced-`,
-which an interrupted restore can leave in the projects directory or in a volume, are kept,
+the panel's log. Folders whose names start with `.windlass-restore-`, `.windlass-replaced-` or
+`.windlass-carry-`, which an interrupted restore can leave in the projects directory or in a volume, are kept,
 because they may hold the only copy of what they replaced
-([#191](https://github.com/Sulaiman-Dauda/windlass/issues/191)).
+([#191](https://github.com/Sulaiman-Dauda/windlass/issues/191)). A download from S3 that v0.65 or
+earlier left is named `restore-` and then the archive's name, and stays until you delete it.
 
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
 they are secrets at rest wherever they land, unless you encrypt them (below).

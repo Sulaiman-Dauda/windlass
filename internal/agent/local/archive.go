@@ -97,8 +97,11 @@ const leftoverAge = 6 * time.Hour
 // spooled dump, a decrypted archive, a half-written archive, a restore's
 // copies or its download from S3. Most are plain copies of a project's data.
 //
-// At startup they all go, whatever their age: the panel holds the data dir's
-// lock by then, and none of them outlives the process that made it. Before a
+// At startup they all go, whatever their age: none outlives the process that
+// made it, and the data dir's lock keeps a second panel out. The lock does not
+// cover projects kept elsewhere (WINDLASS_PROJECTS): two panels whose projects
+// dirs share a parent share its backups dir, and one starting fails the other's
+// running backup or restore. Neither loses a finished backup. Before a
 // spool the ones under leftoverAge are spared, since they may belong to
 // another project's backup or restore running now.
 func (l *Local) removeLeftovers(startup bool) {

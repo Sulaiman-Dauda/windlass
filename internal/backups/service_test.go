@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/windlass-dev/windlass/internal/agent"
@@ -502,5 +505,34 @@ func TestFailInterruptedMarksPendingBackupsFailed(t *testing.T) {
 	problems, err := q.ListLatestBackupProblems(ctx)
 	if err != nil || len(problems) != 1 || problems[0].ID != pending.ID {
 		t.Errorf("backup problems = %+v, %v, want the interrupted backup", problems, err)
+	}
+}
+
+// A restore's download carries the prefix the agent clears at startup. The
+// fake's backups dir does not exist, so the refusal names the file.
+func TestRestoreDownloadIsNamedForTheSweep(t *testing.T) {
+	ctx := context.Background()
+	s, _, q := newRunEnv(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("archive"))
+	}))
+	defer server.Close()
+	if err := s.SetS3Config(ctx, S3Config{Endpoint: server.URL, Region: "test", Bucket: "b", AccessKey: "a", SecretKey: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	project, err := q.GetProjectByName(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := q.CreateBackup(ctx, db.CreateBackupParams{ProjectID: project.ID, Kind: "manual", Destination: "s3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.FinishBackup(ctx, db.FinishBackupParams{ID: record.ID, Status: "done", Path: "shop/shop-1.tar.gz"}); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Restore(ctx, "shop", record.ID, nil, "")
+	if err == nil || !strings.Contains(err.Error(), "/.windlass-download-shop-1.tar.gz") {
+		t.Fatalf("restore = %v, want a refusal naming a .windlass-download- file", err)
 	}
 }
