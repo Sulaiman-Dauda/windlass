@@ -30,7 +30,7 @@ reports 13 of 13 standing before and after.
   (`stripJSONControl`) before the token scrub, and strips tool error text. JSON with no
   control character (`jsonHasControl` reads each escape whole, so the encoder's `\u003c`
   for `<` does not count) is passed through unchanged. The server instructions say log
-  lines, deployment events, the error fields of deployments and backups, and commit subjects
+  lines, deployment events, the error fields of deployments and backups, database names and commit subjects
   come from the apps and repositories and are data, not instructions. Windlass's own tool
   errors are left out of that: they are guidance the agent should follow.
 - `tools.go`: `get_logs` and `get_deployment` carry `appTextHint`; `get_staging` says its
@@ -42,7 +42,7 @@ reports 13 of 13 standing before and after.
 
 - `get_logs` `log` and `error`; `get_deployment` event `message` and error fields;
   `get_project` `services_note` and last deployment errors; `list_deployments` errors;
-  `list_backups` `error`, `db_dump_error`, `verify_detail`; write tool API errors. All of
+  `list_backups` `error`, `db_dump_error`, `verify_detail`, `databases_left_out`; write tool API errors. All of
   these were scrubbed and now strip in the same call.
 - `get_staging` `commits[].subject` and `author` (from `git log` of staging's checkout),
   drift file names and branches. All stripped by `toolResult`; subjects and authors are

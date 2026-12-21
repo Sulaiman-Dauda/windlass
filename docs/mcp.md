@@ -193,8 +193,8 @@ curl -sS https://panel.example/api/v1/mcp \
   subjects and authors of the commits `get_staging` lists are scrubbed the same way, against
   the values of live and of staging. See [What scrubbing misses](#what-scrubbing-misses).
 - **Terminal escapes and control characters.** Text an app, a container or a repository
-  wrote (log lines, deployment events, the error fields of deployments and backups, commit
-  subjects) reaches the agent with ANSI escape sequences and control characters removed,
+  wrote (log lines, deployment events, the error fields of deployments and backups, database
+  names, commit subjects) reaches the agent with ANSI escape sequences and control characters removed,
   keeping newline and tab, and without the Unicode characters that hide or reorder text
   (bidirectional overrides, zero-width spaces, tags); a carriage return becomes a newline, so progress bars come out a
   frame a line. The escapes go before the secrets are scrubbed, and each secret is matched

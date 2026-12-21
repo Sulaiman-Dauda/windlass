@@ -203,12 +203,15 @@ var DumpTrailers = map[string]string{
 // OtherDatabasesCommands list the server's databases that DumpCommands leaves
 // out, one per line. MySQL has none: its dump takes every database. Postgres
 // always has a database called postgres, so that one is listed only when it
-// holds a table no extension made; a server without it is not an error.
+// holds a table no extension made; a server without it is not an error, one
+// that cannot be read is.
 var OtherDatabasesCommands = map[string]string{
 	"postgres": pgUser + `q() { psql -X -q -A -t -w -v ON_ERROR_STOP=1 -U "$u" -d "$1"; }; ` +
 		`q "$db" <<'SQL' || exit 1` + "\n" +
-		`SELECT datname FROM pg_database WHERE NOT datistemplate AND datname NOT IN (current_database(), 'postgres') ORDER BY 1;` +
-		"\nSQL\n" + `[ "$db" = postgres ] || q postgres 2>/dev/null <<'SQL' || true` + "\n" +
+		`SELECT replace(datname, chr(10), ' ') FROM pg_database WHERE NOT datistemplate AND datname NOT IN (current_database(), 'postgres') ORDER BY 1;` +
+		"\nSQL\n" + `[ "$db" = postgres ] && exit 0` + "\n" +
+		`found=$(echo "SELECT 1 FROM pg_database WHERE datname = 'postgres'" | q "$db") || exit 1` + "\n" +
+		`[ -z "$found" ] || q postgres <<'SQL'` + "\n" +
 		`SELECT 'postgres' WHERE EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ` +
 		`WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') ` +
 		`AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ` +

@@ -83,9 +83,8 @@ one read from a secrets file, cannot be dumped this way.
 **Only one Postgres database is dumped.** If the server holds others, the backup is marked
 **Some databases left out** and its row names them. Nothing in the backup holds them, because a
 database's volume is left out when its dump is taken. The panel's log names them too. The
-default `postgres` database counts only when it has tables of its own. Roles other than
-`POSTGRES_USER`, and their passwords, are not in the dump either, and nothing warns of
-those. To keep the rest, run `pg_dumpall` in the container yourself, or give each database its
+default `postgres` database counts only when it has tables of its own. Roles
+and their passwords are not in the dump either, and nothing warns of those. To keep the rest, run `pg_dumpall` in the container yourself, or give each database its
 own project ([#192](https://github.com/Sulaiman-Dauda/windlass/issues/192)). A staging copies
 the same one database.
 

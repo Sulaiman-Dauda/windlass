@@ -9,6 +9,7 @@ Dumping the other databases stays open there. Not part of the MCP scaffold.
 - `docs/backups-and-restore.md`
 - `docs/build/39-databases-left-out.md`
 - `internal/api/backups.go`
+- `internal/api/backups_test.go`
 - `internal/backups/integration_test.go`
 - `internal/backups/leftout_test.go`
 - `internal/backups/service.go`
@@ -17,6 +18,11 @@ Dumping the other databases stays open there. Not part of the MCP scaffold.
 - `internal/store/db/backups.sql.go`
 - `internal/store/db/models.go`
 - `internal/store/queries/backups.sql`
+- `docs/build/35-mcp-output-data.md`
+- `docs/mcp.md`
+- `internal/mcp/output_data_test.go`
+- `internal/mcp/protocol.go`
+- `internal/mcp/tools.go`
 - `migrations/0020_backup_databases_left_out.sql`
 - `web/src/components/BackupsTab.test.tsx`
 - `web/src/components/BackupsTab.tsx`
@@ -35,8 +41,9 @@ Dumping the other databases stays open there. Not part of the MCP scaffold.
 - Warning only. The backup still succeeds, and no alert is sent.
 - Templates are never listed. The default `postgres` database is listed only when it holds a
   table that no extension made, or every install would warn.
-- A listing that fails, or takes over 30 seconds, is logged and recorded as nothing. The
-  backup carries on.
+- A listing that fails, or takes over 30 seconds, is logged and the backup carries on. Names
+  already listed are kept, so failing to read `postgres` does not hide the others.
+- The names are app text to an MCP agent, and the server's instructions say so.
 - MySQL and MariaDB have no command, because their dump takes every database.
 
 ## Risk

@@ -261,9 +261,9 @@ components:
           example: [analytics]
           description: |
             The Postgres server's other databases when the dump was taken,
-            which this backup does not hold. Absent when there were none, when
-            the list could not be read (the panel's log says so), and for
-            backups taken before v0.66.
+            which this backup does not hold. Absent when there were none and
+            for backups taken before v0.66. If the list could not be read
+            whole, names are missing here and the panel's log says so.
         created_at: { type: string }
 
 paths:

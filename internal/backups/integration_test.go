@@ -178,6 +178,11 @@ func TestDumpDatabaseRealContainers(t *testing.T) {
 			if strings.HasPrefix(name, "postgres") {
 				seed += "CREATE DATABASE \"odd name\";\nCREATE DATABASE analytics;\n"
 				leftOut = []string{"analytics", "odd name"}
+				if name == "postgres-scram" {
+					// The default database counts once it has a table.
+					seed += "\\connect postgres\nCREATE TABLE kept_here (n int);\n"
+					leftOut = append(leftOut, "postgres")
+				}
 			} else {
 				seed = "USE appdb;\n" + seed
 			}

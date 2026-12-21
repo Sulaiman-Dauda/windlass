@@ -19,7 +19,8 @@ func TestBackupRecordsTheDatabasesItLeavesOut(t *testing.T) {
 	}{
 		{"two others", fake.ExecScript{Output: "analytics\nodd name\n"}, "analytics\nodd name"},
 		{"none", fake.ExecScript{Output: "\n"}, ""},
-		{"listing fails", fake.ExecScript{Output: "analytics\n", Exit: 2}, ""},
+		{"listing fails", fake.ExecScript{Exit: 2}, ""},
+		{"listing fails part way", fake.ExecScript{Output: "analytics\n", Exit: 2}, "analytics"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s, ag, q := newRunEnv(t)

@@ -657,8 +657,8 @@ func (s *Service) dumpDatabase(ctx context.Context, project string) dumpResult {
 // otherDatabasesTimeout bounds the listing, which reads only the catalog.
 const otherDatabasesTimeout = 30 * time.Second
 
-// otherDatabases names the databases the engine's dump leaves out. A list
-// that cannot be read is logged and never fails the backup.
+// otherDatabases names the databases the engine's dump leaves out. Failing to
+// list them is logged and never fails the backup; what was listed is kept.
 func (s *Service) otherDatabases(ctx context.Context, project, container, engine string) []string {
 	command := dbdetect.OtherDatabasesCommands[engine]
 	if command == "" {
@@ -668,8 +668,11 @@ func (s *Service) otherDatabases(ctx context.Context, project, container, engine
 	defer cancel()
 	out, err := s.runCommand(ctx, container, command, nil)
 	if err != nil {
-		s.logger.Warn("could not list the databases the dump leaves out", "project", project, "error", errorLine(err))
-		return nil
+		reason := errorLine(err)
+		if ctx.Err() != nil {
+			reason = "it was stopped or took over " + otherDatabasesTimeout.String()
+		}
+		s.logger.Warn("could not list every database the dump leaves out", "project", project, "error", reason)
 	}
 	names := SplitKeys(out)
 	if len(names) > 0 {
