@@ -4,6 +4,8 @@ What to check when you move to a new version. A version not listed here needs no
 
 ## v0.66
 
+### Docker socket proxy
+
 The Docker socket proxy now runs from an image pinned to its digest, and the systemd unit
 pulls it only when it is missing instead of on every start. Updating from the panel does not
 change the proxy. On a systemd install, rerun the installer with the options you installed
@@ -12,6 +14,15 @@ while deployed apps keep running. On the container install, set the `docker-prox
 `image` to the one in the current
 [`docker-compose.install.yaml`](https://github.com/Sulaiman-Dauda/windlass/blob/main/install/docker-compose.install.yaml)
 and run `docker compose up -d`.
+
+### Plugins
+
+A plugin no longer inherits the panel's environment. It starts with `WINDLASS_PLUGIN_ADDR`
+and with `PATH`, `HOME`, `LANG`, `TZ` and `TMPDIR` when the panel has them, and nothing else:
+not `DOCKER_HOST`, not the other `WINDLASS_*` settings, and not a variable you added to the
+panel's service for a plugin to read. A plugin that needs such a value now has to read it
+from its own configuration under its plugin directory. The
+[plugin SDK](../plugins-sdk/README.md) has the contract.
 
 ## v0.64
 

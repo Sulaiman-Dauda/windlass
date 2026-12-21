@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/windlass-dev/windlass/internal/store"
 	"github.com/windlass-dev/windlass/internal/store/db"
@@ -333,5 +334,84 @@ func TestProxyDropsForwardingTrailers(t *testing.T) {
 		}
 	default:
 		t.Fatal("the plugin got no request")
+	}
+}
+
+// A plugin gets PATH and the few other variables in pluginEnvKeys, plus its
+// address, and nothing else from the panel: not DOCKER_HOST, not a
+// WINDLASS_* setting, and not any other variable the panel has. The plugin here is a real process started through
+// Enable, which writes the environment it was given to a file.
+func TestPluginGetsOnlyItsOwnEnvironment(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("needs /bin/sh")
+	}
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+	t.Setenv("WINDLASS_TEST_SECRET", "not-for-plugins")
+	t.Setenv("PANEL_OTHER", "not-for-plugins")
+	pass := map[string]string{"TZ": "Europe/London", "HOME": "/home/panel", "LANG": "en_GB.UTF-8", "TMPDIR": t.TempDir()}
+	for key, value := range pass {
+		t.Setenv(key, value)
+	}
+
+	s, root := newService(t)
+	writePlugin(t, root, "envdump", `{"name":"envdump","version":"1.0","command":"run.sh"}`)
+	dir := filepath.Join(root, "plugins", "envdump")
+	script := "#!/bin/sh\nenv > env.tmp && mv env.tmp env.txt\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte(script), 0o755); err != nil { //nolint:gosec // G306: the test plugin must be executable
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := s.Enable(ctx, "envdump"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.StopAll)
+
+	var raw []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		raw, err = os.ReadFile(filepath.Join(dir, "env.txt"))
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the plugin never wrote its environment: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			env[key] = value
+		}
+	}
+
+	for _, key := range []string{"DOCKER_HOST", "WINDLASS_TEST_SECRET", "PANEL_OTHER"} {
+		if value, ok := env[key]; ok {
+			t.Errorf("plugin sees %s=%q, want it absent", key, value)
+		}
+	}
+	for key := range env {
+		if strings.HasPrefix(key, "WINDLASS_") && key != "WINDLASS_PLUGIN_ADDR" {
+			t.Errorf("plugin sees %s, want no WINDLASS_* but its address", key)
+		}
+	}
+	if env["PATH"] != os.Getenv("PATH") {
+		t.Errorf("PATH = %q, want the panel's %q", env["PATH"], os.Getenv("PATH"))
+	}
+	for key, value := range pass {
+		if env[key] != value {
+			t.Errorf("%s = %q, want the panel's %q", key, env[key], value)
+		}
+	}
+	s.mu.Lock()
+	inst := s.running["envdump"]
+	s.mu.Unlock()
+	if inst == nil {
+		t.Fatal("the plugin is not running")
+	}
+	addr := inst.addr
+	if env["WINDLASS_PLUGIN_ADDR"] != addr || !strings.HasPrefix(addr, "127.0.0.1:") {
+		t.Errorf("WINDLASS_PLUGIN_ADDR = %q, want the loopback address %q", env["WINDLASS_PLUGIN_ADDR"], addr)
 	}
 }

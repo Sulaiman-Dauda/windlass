@@ -132,9 +132,11 @@ minute per token.
 
 ## Plugins
 
-A plugin runs as the `windlass` user with the panel's environment, so it can read what the
-panel can read, the database and encryption key included, and use the Docker socket proxy.
-It is not sandboxed. Install only plugins you trust as much as Windlass itself. See the
+A plugin runs as the `windlass` user, so it can read what the panel can read, the database
+and encryption key included, and use the Docker socket proxy. From v0.66 it starts with its
+own address and `PATH`, `HOME`, `LANG`, `TZ` and `TMPDIR` only, not the panel's environment,
+so `DOCKER_HOST` and the `WINDLASS_*` settings are not handed to it. It is still not
+sandboxed. Install only plugins you trust as much as Windlass itself. See the
 [plugin SDK](https://github.com/Sulaiman-Dauda/windlass/tree/main/plugins-sdk).
 
 ## Backups

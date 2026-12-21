@@ -29,8 +29,8 @@ func TestLoadReadsUpdateRepoID(t *testing.T) {
 	}
 }
 
-// Compose, Git and plugins inherit the process environment, so the update
-// token must be gone from it once read.
+// Compose and Git inherit the process environment, so the update token
+// must be gone from it once read.
 func TestLoadKeepsUpdateTokenOutOfChildEnvironments(t *testing.T) {
 	t.Setenv("WINDLASS_UPDATE_TOKEN", "test-not-a-token")
 	t.Setenv("WINDLASS_LOG_LEVEL", "")

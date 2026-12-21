@@ -43,7 +43,8 @@ type Config struct {
 // Load reads the configuration from the environment. It then removes
 // WINDLASS_UPDATE_TOKEN, the one secret held there, so no child process
 // inherits it: Compose would substitute ${WINDLASS_UPDATE_TOKEN} into a
-// project a member can edit, and neither Git nor plugins need it.
+// project a member can edit, and Git does not need it. Plugins get only
+// the few variables the plugins package passes them.
 func Load() (Config, error) {
 	defer os.Unsetenv("WINDLASS_UPDATE_TOKEN")
 	cfg := Config{
