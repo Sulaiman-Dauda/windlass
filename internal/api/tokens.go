@@ -168,10 +168,7 @@ func (a *API) handleSetTokenSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AllowNeverExpires *bool `json:"allow_never_expires"`
 	}
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+	if !decodeSettings(w, r, &body) {
 		return
 	}
 	if body.AllowNeverExpires == nil {
