@@ -79,8 +79,6 @@ describe("Dashboard version row", () => {
       qc.setQueryData(["projects"], [project]);
       qc.setQueryData(["system", "update"], known, { updatedAt: fail ? 1 : Date.now() });
     });
-    // retryOnMount off, or a render starts the failed check again.
-    qc.setDefaultOptions({ queries: { retry: false, retryOnMount: false } });
     if (fail) await qc.prefetchQuery({ queryKey: ["system", "update"], queryFn: () => Promise.reject(new Error("no answer")) });
     return render(qc, <Dashboard />).replaceAll("<!-- -->", "");
   }
