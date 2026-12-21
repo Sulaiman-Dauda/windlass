@@ -166,7 +166,8 @@ func parseAPIToken(s string) (publicID, secret string, ok bool) {
 }
 
 // NeverExpiresAllowed reports whether tokens that never expire can be created.
-// A read that fails is an error, not a yes.
+// They can until an admin says otherwise. A read that fails is an error, not a
+// yes, and a stored value that is not "on" is a no.
 func (s *Service) NeverExpiresAllowed(ctx context.Context) (bool, error) {
 	v, err := s.q.GetSetting(ctx, NeverExpiresSetting)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -175,7 +176,7 @@ func (s *Service) NeverExpiresAllowed(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read the token expiry setting: %w", err)
 	}
-	return strings.TrimSpace(v) != "off", nil
+	return v == "on", nil
 }
 
 // SetNeverExpiresAllowed stores the setting.

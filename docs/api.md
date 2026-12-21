@@ -135,7 +135,7 @@ A hundred and seven paths in the OpenAPI spec, grouped roughly as:
 | Backups | `GET/POST /projects/{name}/backups`, `POST /projects/{name}/backups/{id}/restore`, `GET/PUT /projects/{name}/backups/schedule`, `GET/PUT/DELETE /system/backups/encryption`, `POST /system/backups/encryption/check`, `GET/PUT /system/backups/settings` |
 | Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/drift`, `GET /projects/{name}/policy`, `GET /projects/{name}/terminal` |
 | Platform | `GET /system/metrics`, `GET /system/attention`, `GET/PUT /system/docker/cleanup`, `GET /system/preflight`, `GET/POST /system/update`, `GET /proxy/status`, `GET /events` |
-| Access | `GET/POST /users`, `PUT /users/{id}/role`, `POST /auth/totp/setup`, `GET/POST /auth/tokens` |
+| Access | `GET/POST /users`, `PUT /users/{id}/role`, `POST /auth/totp/setup`, `GET/POST /auth/tokens`, `GET/PUT /auth/tokens/settings` |
 | Git | `GET/POST /git/connections`, `PUT /projects/{name}/git`, `POST /webhooks/{provider}/{project}` |
 | Templates | `GET /templates`, `POST /templates/{key}` |
 | Plugins | `GET /plugins`, `POST /plugins/{name}/enable`, `/plugins/{name}/proxy/{path}` |

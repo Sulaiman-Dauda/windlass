@@ -560,6 +560,7 @@ paths:
       security: [{ session: [] }]
       responses:
         "200": { description: "{allow_never_expires}" }
+        "403": { description: "Not an admin, or called with a token" }
     put:
       summary: Allow or refuse new tokens that never expire (admin)
       description: Tokens that already never expire keep working until they are revoked.
@@ -577,6 +578,7 @@ paths:
       responses:
         "200": { description: The saved settings }
         "400": { description: allow_never_expires is missing or not a boolean }
+        "403": { description: "Not an admin, or called with a token" }
 
   /auth/tokens/{id}:
     delete:

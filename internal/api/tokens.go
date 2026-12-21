@@ -94,7 +94,7 @@ func (a *API) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name           string `json:"name"`
 		Scope          string `json:"scope"`
-		ExpiresInDays  int    `json:"expires_in_days"`
+		ExpiresInDays  *int   `json:"expires_in_days"`
 		NeverExpires   bool   `json:"never_expires"`
 		CanReadSecrets bool   `json:"can_read_secrets"`
 	}
@@ -102,7 +102,7 @@ func (a *API) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	if req.NeverExpires && req.ExpiresInDays != 0 {
+	if req.NeverExpires && req.ExpiresInDays != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "send expires_in_days or never_expires, not both")
 		return
 	}
@@ -114,10 +114,10 @@ func (a *API) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		plaintext, tok, err = a.Auth.CreateAPITokenNeverExpires(r.Context(), user, req.Name, req.Scope, req.CanReadSecrets)
 	} else {
 		ttl := auth.DefaultTokenTTL
-		if req.ExpiresInDays != 0 {
+		if req.ExpiresInDays != nil && *req.ExpiresInDays != 0 {
 			// Clamped first: a huge number of days overflows a Duration and
 			// can wrap round to a length that passes the check.
-			ttl = time.Duration(min(max(req.ExpiresInDays, 0), maxTokenDays+1)) * 24 * time.Hour
+			ttl = time.Duration(min(max(*req.ExpiresInDays, 0), maxTokenDays+1)) * 24 * time.Hour
 		}
 		plaintext, tok, err = a.Auth.CreateAPIToken(r.Context(), user, req.Name, req.Scope, req.CanReadSecrets, ttl)
 	}

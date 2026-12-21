@@ -45,6 +45,8 @@ export const tokenSettingsQuery = (admin: boolean) =>
     queryKey: ["token-settings"],
     queryFn: () => api("/auth/tokens/settings"),
     retry: false,
+    // Another admin may have changed it while this tab was in the background.
+    refetchOnWindowFocus: true,
     enabled: admin,
   });
 

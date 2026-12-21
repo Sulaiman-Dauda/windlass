@@ -1163,39 +1163,42 @@ function APITokensSection() {
               create.mutate();
             }}
           >
-            <div className="flex flex-wrap items-end gap-3">
-              <Field label="Name" className="min-w-[200px] flex-1">
-                <Input required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="deploy-bot" />
-              </Field>
-              <Field label="Access" className="w-44">
-                <Select value={scope} onChange={(e) => setScope(e.target.value as APIToken["scope"])}>
-                  <option value="read">{SCOPE_LABEL.read}</option>
-                  <option value="deploy">{SCOPE_LABEL.deploy}</option>
-                  <option value="write">{SCOPE_LABEL.write}</option>
-                  <option value="admin">{SCOPE_LABEL.admin}</option>
-                </Select>
-              </Field>
-              <Field label="Expires after" className="w-36">
-                <Select
-                  value={expiry}
-                  onChange={(e) => setPicked(e.target.value === "never" ? "never" : Number(e.target.value))}
-                >
-                  {EXPIRY_DAYS.map((d) => (
-                    <option key={d} value={d}>
-                      {d} days
-                    </option>
-                  ))}
-                  {neverAllowed && <option value="never">Never expires</option>}
-                </Select>
-              </Field>
-            </div>
-            <div role="status" className="empty:hidden">
-              {expiry === "never" && (
-                <Callout tone="warn" title="This token works until someone revokes it">
-                  If it leaks, whoever has it keeps this access until you notice. Set an expiry unless the job
-                  cannot be given a new token.
-                </Callout>
-              )}
+            <div>
+              <div className="flex flex-wrap items-end gap-3">
+                <Field label="Name" className="min-w-[200px] flex-1">
+                  <Input required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="deploy-bot" />
+                </Field>
+                <Field label="Access" className="w-44">
+                  <Select value={scope} onChange={(e) => setScope(e.target.value as APIToken["scope"])}>
+                    <option value="read">{SCOPE_LABEL.read}</option>
+                    <option value="deploy">{SCOPE_LABEL.deploy}</option>
+                    <option value="write">{SCOPE_LABEL.write}</option>
+                    <option value="admin">{SCOPE_LABEL.admin}</option>
+                  </Select>
+                </Field>
+                <Field label="Expires after" className="w-36">
+                  <Select
+                    value={expiry}
+                    onChange={(e) => setPicked(e.target.value === "never" ? "never" : Number(e.target.value))}
+                  >
+                    {EXPIRY_DAYS.map((d) => (
+                      <option key={d} value={d}>
+                        {d} days
+                      </option>
+                    ))}
+                    {neverAllowed && <option value="never">Never expires</option>}
+                  </Select>
+                </Field>
+              </div>
+              {/* Always rendered, so a screen reader announces what appears in it. */}
+              <div role="status">
+                {expiry === "never" && (
+                  <Callout tone="warn" title="This token works until someone revokes it" className="mt-4">
+                    If it leaks, whoever has it keeps this access until you notice. Set an expiry unless the job
+                    cannot be given a new token.
+                  </Callout>
+                )}
+              </div>
             </div>
             <Switch
               checked={secrets}

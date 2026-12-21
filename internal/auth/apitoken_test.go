@@ -216,6 +216,12 @@ func TestNeverExpiresSettingFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := q.SetSetting(ctx, db.SetSettingParams{Key: NeverExpiresSetting, Value: "false"}); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := s.NeverExpiresAllowed(ctx); err != nil || on {
+		t.Errorf("allowed = %v, %v with a stored value that is not on", on, err)
+	}
 	cancel()
 	if on, err := s.NeverExpiresAllowed(ctx); err == nil || on {
 		t.Errorf("allowed = %v, %v with an unreadable setting", on, err)

@@ -317,6 +317,7 @@ func TestTokenThatNeverExpires(t *testing.T) {
 	// It has to be asked for by name: no number of days means never.
 	for _, body := range []map[string]any{
 		{"name": "x", "scope": "read", "never_expires": true, "expires_in_days": 30},
+		{"name": "x", "scope": "read", "never_expires": true, "expires_in_days": 0},
 		{"name": "x", "scope": "read", "expires_in_days": -1},
 		{"name": "x", "scope": "read", "expires_in_days": 366},
 		{"name": "x", "scope": "read", "expires_in_days": 213505}, // wraps to about a day

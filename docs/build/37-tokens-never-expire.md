@@ -17,6 +17,7 @@ Not part of the MCP scaffold.
 - `internal/store/migrate_test.go`
 - `internal/store/queries/api_tokens.sql`
 - `migrations/0019_token_never_expires.sql`
+- `web/e2e/token-expiry.spec.ts`
 - `web/src/api/tokens.test.ts`
 - `web/src/api/tokens.ts`
 - `web/src/components/TokenExpiry.tsx`
@@ -40,7 +41,7 @@ Not part of the MCP scaffold.
 - **Only the flag means never.** A token without it whose expiry cannot be read is expired.
 - **Turning the setting off leaves existing tokens alone.** Cutting them off would stop jobs that
   an admin may not know about; they are marked in the list and can be revoked there.
-- **The setting fails closed.** If it cannot be read, the token is refused.
+- **The setting fails closed.** If it cannot be read, or holds anything but `on`, the token is refused.
 - **The Agents page keeps its fixed length.** It already points to Settings for other expiries.
 - A number of days large enough to overflow a duration could wrap round to a valid length, so
   213505 days made a token lasting about one. It is now a 400.
