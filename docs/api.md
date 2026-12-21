@@ -125,7 +125,7 @@ is sent back to the panel with a five-minute ticket and finishes at
 
 ## Shape of it
 
-A hundred and seven paths in the OpenAPI spec, grouped roughly as:
+A hundred and eight paths in the OpenAPI spec, grouped roughly as:
 
 | Group | Examples |
 | --- | --- |
