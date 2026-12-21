@@ -102,7 +102,8 @@ func serveAttestations(t *testing.T, body string) {
 	t.Helper()
 	prev := http.DefaultClient.Transport
 	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if !strings.Contains(r.URL.Path, "/attestations/sha256:") {
+		id, err := pinnedRepoID()
+		if err != nil || !strings.HasPrefix(r.URL.Path, "/repositories/"+id+"/attestations/sha256:") {
 			t.Errorf("unexpected request %s", r.URL)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil

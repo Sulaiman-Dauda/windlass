@@ -91,11 +91,12 @@ func verifyProvenance(ctx context.Context, a artifact, tufDir string) error {
 	if tag == "" || a.name == "" {
 		return errors.New("build provenance: release has no tag or asset name")
 	}
-	if _, err := pinnedRepoID(); err != nil {
+	repo, err := repoAPI()
+	if err != nil {
 		return fmt.Errorf("build provenance: %w", err)
 	}
 
-	bundles, err := fetchAttestations(ctx, digestHex)
+	bundles, err := fetchAttestations(ctx, repo, digestHex)
 	if err != nil {
 		return err
 	}
@@ -207,12 +208,13 @@ func checkBuild(res *verify.VerificationResult, a artifact) error {
 }
 
 // fetchAttestations returns the Sigstore bundles GitHub holds for a digest in
-// Repo. The API answers without a token for a public repository.
-func fetchAttestations(ctx context.Context, digestHex string) ([]json.RawMessage, error) {
+// the repository at the API address repo. The API answers without a token for
+// a public repository.
+func fetchAttestations(ctx context.Context, repo, digestHex string) ([]json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://api.github.com/repos/"+Repo+"/attestations/sha256:"+digestHex+"?per_page=100", nil)
+		repo+"/attestations/sha256:"+digestHex+"?per_page=100", nil)
 	if err != nil {
 		return nil, err
 	}
