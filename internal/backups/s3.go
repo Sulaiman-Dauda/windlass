@@ -318,7 +318,14 @@ func (c *s3Client) post(ctx context.Context, url string, body []byte, what strin
 	if err != nil {
 		return err
 	}
-	req.Body = io.NopCloser(stallBody{stallReader{req.Body, w}})
+	// An empty body stays as NewRequest set it: wrapped, it would go out
+	// chunked, which S3 can refuse. A redirect sends the body again.
+	if len(body) > 0 {
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(stallBody{stallReader{bytes.NewReader(body), w}}), nil
+		}
+		req.Body, _ = req.GetBody()
+	}
 	req.ContentLength = int64(len(body))
 	c.sign(req, hashHex(body))
 	resp, err := c.http.Do(req)

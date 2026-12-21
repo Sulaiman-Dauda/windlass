@@ -281,20 +281,41 @@ func TestS3SpeaksHTTP1(t *testing.T) {
 }
 
 // Finishing a large upload posts a list of its parts, which can be too big for
-// the connection's buffers, so the limit covers that body too.
+// the connection's buffers, so the limit covers that body too, redirected or not.
 func TestPostFailsWhenItsBodyStalls(t *testing.T) {
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release
 	}))
-	defer server.Close()
+	defer stuck.Close()
 	defer close(release)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, stuck.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
 
-	client := stallTestClient(server, 200*time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	err := client.post(ctx, client.objectURL("key"), make([]byte, 32<<20), "finish", nil)
-	if err == nil || !strings.Contains(err.Error(), "no data moved") {
-		t.Fatalf("post = %v, want the stall limit to end it", err)
+	for name, server := range map[string]*httptest.Server{"direct": stuck, "redirected": redirect} {
+		client := stallTestClient(server, 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := client.post(ctx, client.objectURL("key"), make([]byte, 32<<20), "finish", nil)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "no data moved") {
+			t.Errorf("%s: post = %v, want the stall limit to end it", name, err)
+		}
+	}
+}
+
+// Starting a multipart upload posts nothing, and S3 can refuse a chunked body.
+func TestEmptyPostIsNotChunked(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			t.Errorf("Content-Length %d, Transfer-Encoding %v, want 0 and none", r.ContentLength, r.TransferEncoding)
+		}
+	}))
+	defer server.Close()
+	client := stallTestClient(server, time.Second)
+	if err := client.post(context.Background(), client.objectURL("key")+"?uploads=", nil, "start", nil); err != nil {
+		t.Fatal(err)
 	}
 }
