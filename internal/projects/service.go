@@ -49,6 +49,14 @@ type Manifest struct {
 	Domains    []DomainConfig `json:"domains"`
 	// Staging is set only on a staging project, naming the live one.
 	Staging *StagingConfig `json:"staging,omitempty"`
+	// Policy is set by hand; the panel only reads it and keeps it.
+	Policy *PolicyConfig `json:"policy,omitempty"`
+}
+
+// PolicyConfig silences compose policy findings the owner has accepted.
+// Each allow entry is a finding's key, "privileged:web", or a rule alone.
+type PolicyConfig struct {
+	Allow []string `json:"allow,omitempty"`
 }
 
 type DomainConfig struct {

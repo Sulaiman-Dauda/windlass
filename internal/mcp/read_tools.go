@@ -167,7 +167,42 @@ func getProject(t *toolCtx) (any, error) {
 	}
 	// waiting is null when no deploy waits.
 	out["waiting_deploy"] = queue.Waiting
+	addPolicy(t, name, out, sc)
 	return out, nil
+}
+
+// addPolicy adds the compose policy check's findings, and policy_notes for
+// what it could not read. They are advice, so a check that cannot run
+// leaves a note instead of failing get_project.
+func addPolicy(t *toolCtx, name string, out map[string]any, sc *scrubber) {
+	raw, err := t.getJSON(projectPath(name, "policy"), nil)
+	var policy struct {
+		Findings []object `json:"findings"`
+		Notes    []string `json:"notes"`
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &policy)
+	}
+	if err != nil {
+		out["policy_note"] = sc.scrub("the compose policy check did not run: " + err.Error())
+		return
+	}
+	if policy.Findings == nil {
+		policy.Findings = []object{}
+	}
+	for _, f := range policy.Findings {
+		setString(f, "message", sc.scrub(stringField(f, "message")))
+	}
+	out["policy_findings"] = policy.Findings
+	// Notes name what the check could not read; without them an empty
+	// list would read as a clean project.
+	if len(policy.Notes) > 0 {
+		notes := make([]string, len(policy.Notes))
+		for i, n := range policy.Notes {
+			notes[i] = sc.scrub(n)
+		}
+		out["policy_notes"] = notes
+	}
 }
 
 func listDeployments(t *toolCtx) (any, error) {

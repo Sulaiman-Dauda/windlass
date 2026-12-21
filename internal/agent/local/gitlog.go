@@ -100,3 +100,32 @@ func (h hostLocal) GitRemoteHead(ctx context.Context, req agent.GitRemoteHeadReq
 	}
 	return "", agent.ErrBranchNotFound
 }
+
+// GitTracked runs git ls-files in the checkout for files named name. The
+// name is a plain file name, never a pattern or an option.
+func (h hostLocal) GitTracked(ctx context.Context, project, name string) ([]string, error) {
+	if name == "" || strings.ContainsAny(name, `/\*?[]:`) || strings.HasPrefix(name, "-") {
+		return nil, fmt.Errorf("invalid file name %q", name)
+	}
+	target, err := fsLocal(h).resolve(project, "src")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(filepath.Join(target, ".git")); err != nil {
+		return nil, nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--", name, ":(glob)**/"+name) //nolint:gosec // G204: name is checked above
+	cmd.Dir = target
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+	var paths []string
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p != "" {
+			paths = append(paths, "src/"+p)
+		}
+	}
+	return paths, nil
+}

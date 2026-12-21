@@ -35,6 +35,9 @@ type fakeAPI struct {
 	commitSubject string
 	// checkDetail, when set, replaces the domain check's detail.
 	checkDetail string
+	// policyDown makes the policy check answer 502, as an invalid compose
+	// file does.
+	policyDown bool
 
 	// What /auth/tokens/current reports, and whether the write routes
 	// accept the token. refuseWrites makes them 403 even so, as the router
@@ -234,6 +237,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, 200, []map[string]any{{"hostname": "web.example.com", "service": "app", "status": "active"}})
 	case "/projects/web/deployments":
 		writeTestJSON(w, 200, []map[string]any{deployment})
+	case "/projects/web/policy":
+		if f.policyDown {
+			writeTestJSON(w, 502, map[string]any{"error": map[string]string{"code": "policy_unavailable", "message": "compose file invalid"}})
+			return
+		}
+		writeTestJSON(w, 200, map[string]any{"project": "web", "blocking": true, "silenced": []any{},
+			"notes": []string{"big.yaml is over 1 MiB, so it was not checked for keys. " + plantedSecret},
+			"findings": []map[string]any{{"service": "app", "rule": "privileged", "level": "warning",
+				"key": "privileged:app", "message": "runs privileged " + plantedSecret}}})
 	case "/projects/web/deployments/waiting":
 		if f.busy {
 			writeTestJSON(w, 200, map[string]any{"waiting": fakeWaiting})

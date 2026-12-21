@@ -164,7 +164,7 @@ curl -sS https://panel.example/api/v1/mcp \
 | Tool | Needs | What it does |
 | --- | --- | --- |
 | `list_projects` | any | The projects the token can see |
-| `get_project` | any | Services with container state and exit code, health, domains, last deployment, any deploy waiting |
+| `get_project` | any | Services with container state and exit code, health, domains, last deployment, any deploy waiting, and the [policy check](./projects-and-compose.md#the-policy-check) findings with notes on anything it could not read |
 | `list_deployments` | any | Deployments newest first: number, status, trigger, commit |
 | `get_deployment` | any | One deployment and its event log, where a failure's reason is |
 | `get_logs` | any | The newest log lines of one service, scrubbed (below) |

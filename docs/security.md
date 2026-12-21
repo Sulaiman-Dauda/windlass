@@ -11,7 +11,9 @@ open a public issue for one.
 ## The short version
 
 - Anyone who can edit and deploy a project can become root on the host. A Compose file can
-  ask for a privileged container or mount `/`, and Windlass deploys what the file says.
+  ask for a privileged container or mount `/`, and Windlass deploys what the file says. The
+  [policy check](./projects-and-compose.md#the-policy-check) names, per project, which
+  services ask for that kind of access; it warns and never stops a deploy.
 - Treat the server as single-tenant. The Docker socket proxy and the Caddy admin API listen
   on loopback without authentication, so any process on the host can use them.
 - Windlass has had no outside security review. It is in production use, on servers whose

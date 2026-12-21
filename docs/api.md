@@ -119,7 +119,7 @@ is sent back to the panel with a five-minute ticket and finishes at
 
 ## Shape of it
 
-A hundred and six paths in the OpenAPI spec, grouped roughly as:
+A hundred and seven paths in the OpenAPI spec, grouped roughly as:
 
 | Group | Examples |
 | --- | --- |
@@ -127,7 +127,7 @@ A hundred and six paths in the OpenAPI spec, grouped roughly as:
 | Deployments | `GET/POST /projects/{name}/deployments`, `POST /projects/{name}/deployments/{number}/rollback` |
 | Domains | `GET/POST /projects/{name}/domains`, `GET /projects/{name}/domains/check`, `DELETE /projects/{name}/domains/{hostname}` |
 | Backups | `GET/POST /projects/{name}/backups`, `POST /projects/{name}/backups/{id}/restore`, `GET/PUT /projects/{name}/backups/schedule`, `GET/PUT/DELETE /system/backups/encryption`, `POST /system/backups/encryption/check`, `GET/PUT /system/backups/settings` |
-| Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/drift`, `GET /projects/{name}/terminal` |
+| Runtime | `GET /projects/{name}/services`, `GET /projects/{name}/logs`, `GET /projects/{name}/drift`, `GET /projects/{name}/policy`, `GET /projects/{name}/terminal` |
 | Platform | `GET /system/metrics`, `GET /system/attention`, `GET/PUT /system/docker/cleanup`, `GET /system/preflight`, `GET/POST /system/update`, `GET /proxy/status`, `GET /events` |
 | Access | `GET/POST /users`, `PUT /users/{id}/role`, `POST /auth/totp/setup`, `GET/POST /auth/tokens` |
 | Git | `GET/POST /git/connections`, `PUT /projects/{name}/git`, `POST /webhooks/{provider}/{project}` |
@@ -151,6 +151,13 @@ one stream, ordered by time, with up to 5000 lines of history (`?tail=N`). `?fol
 sends the history and closes, which is the bounded read. `GET /projects/{name}/drift`
 compares the running containers with the compose file and says which services changed,
 are missing or no longer in it; the panel does not show it yet.
+
+`GET /projects/{name}/policy` runs the compose policy check described in
+[Projects and Compose](./projects-and-compose.md#the-policy-check). Its findings are advice
+and never stop a deploy. `blocking` says whether a warning stands that `.windlass.json` has
+not silenced, or the check could not read something (listed in `notes`), as an incomplete
+check cannot call a project clean. Deploys ignore it; it is there for checks that will
+refuse on it.
 
 `GET /projects/{name}/terminal` is a WebSocket.
 
