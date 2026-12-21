@@ -22,6 +22,10 @@ WANT_CADDY=1
 WANT_DOCKER=1
 LOCAL_BINARY=""
 ONLY_CADDY_RESUME=0
+# The Docker socket proxy image, pinned to its multi-arch index digest so the
+# image cannot change under a tag. Bump the tag and digest together, and the
+# image in docker-compose.install.yaml with them.
+PROXY_IMAGE="ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f303320723d199d2316a3e82b2e2685d86c275d5e3deeaf182573b47476"
 
 log()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m ✓ \033[0m%s\n' "$*"; }
@@ -280,7 +284,7 @@ if [ -d /etc/systemd/system ]; then
   # changes the unit restarts it below. Kept to compare after writing.
   PROXY_UNIT=/etc/systemd/system/windlass-docker-proxy.service
   PROXY_BEFORE=$(cat "$PROXY_UNIT" 2>/dev/null || true)
-  cat > "$PROXY_UNIT" <<'PROXYUNIT'
+  cat > "$PROXY_UNIT" <<PROXYUNIT
 [Unit]
 Description=Restricted Docker API proxy for Windlass
 After=docker.service
@@ -289,8 +293,8 @@ Requires=docker.service
 [Service]
 Type=simple
 ExecStartPre=-/usr/bin/docker rm -f windlass-docker-proxy
-ExecStartPre=-/usr/bin/docker pull ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
-ExecStart=/usr/bin/docker run --rm --name windlass-docker-proxy --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:2375:2375 -v /var/run/docker.sock:/var/run/docker.sock:ro -e POST=1 -e BUILD=1 -e CONTAINERS=1 -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e AUTH=1 -e EVENTS=1 -e EXEC=1 -e IMAGES=1 -e INFO=1 -e NETWORKS=1 -e SYSTEM=1 -e VERSION=1 -e VOLUMES=1 ghcr.io/tecnativa/docker-socket-proxy:v0.4.2
+ExecStartPre=-/bin/sh -c '/usr/bin/docker image inspect $PROXY_IMAGE >/dev/null 2>&1 || /usr/bin/docker pull $PROXY_IMAGE'
+ExecStart=/usr/bin/docker run --rm --name windlass-docker-proxy --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:2375:2375 -v /var/run/docker.sock:/var/run/docker.sock:ro -e POST=1 -e BUILD=1 -e CONTAINERS=1 -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e AUTH=1 -e EVENTS=1 -e EXEC=1 -e IMAGES=1 -e INFO=1 -e NETWORKS=1 -e SYSTEM=1 -e VERSION=1 -e VOLUMES=1 $PROXY_IMAGE
 ExecStartPost=/bin/sh -c 'timeout 90 sh -c "until /usr/bin/docker -H tcp://127.0.0.1:2375 version >/dev/null 2>&1; do sleep 1; done"'
 ExecStop=-/usr/bin/docker stop -t 10 windlass-docker-proxy
 Restart=always
