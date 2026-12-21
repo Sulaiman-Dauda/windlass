@@ -3,6 +3,8 @@ package backups
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -228,5 +230,71 @@ func TestPutFileReturnsWhenResponseBodyStops(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("PutFile took %s, want about the stall limit", elapsed)
+	}
+}
+
+// The transport can reach the end of the request body after the response
+// headers have arrived. That must not stop the limit on the response, or a
+// server that then goes quiet holds the upload until its caller gives up.
+func TestLateEndOfUploadKeepsResponseLimit(t *testing.T) {
+	client := &s3Client{stall: 50 * time.Millisecond}
+	w := client.watch(context.Background())
+	defer w.stop()
+	w.answer()
+	if _, err := (stallBody{stallReader{strings.NewReader(""), w}}).Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("Read = %v, want EOF", err)
+	}
+	select {
+	case <-w.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the end of the upload switched the stall limit off")
+	}
+	if !errors.Is(context.Cause(w.ctx), errStalled) {
+		t.Fatalf("cause = %v, want a stall", context.Cause(w.ctx))
+	}
+}
+
+// Over HTTP/2 the end of an upload is read before the last of it is sent, so
+// the stall limit would pause too early. The client never speaks it.
+func TestS3SpeaksHTTP1(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("request used %s, want HTTP/1.1", r.Proto)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"etag"`)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := newS3(S3Config{Endpoint: server.URL, Bucket: "backups"})
+	roots := server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	client.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	path := filepath.Join(t.TempDir(), "archive.tar.gz")
+	if err := os.WriteFile(path, []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PutFile(context.Background(), "archive.tar.gz", path); err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+}
+
+// Finishing a large upload posts a list of its parts, which can be too big for
+// the connection's buffers, so the limit covers that body too.
+func TestPostFailsWhenItsBodyStalls(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	client := stallTestClient(server, 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := client.post(ctx, client.objectURL("key"), make([]byte, 32<<20), "finish", nil)
+	if err == nil || !strings.Contains(err.Error(), "no data moved") {
+		t.Fatalf("post = %v, want the stall limit to end it", err)
 	}
 }
