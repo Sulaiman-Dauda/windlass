@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -118,4 +119,38 @@ func (d dockerLocal) removeOldScratch(ctx context.Context, cli *client.Client) {
 		}
 		_ = removeScratch(ctx, cli, c.ID)
 	}
+}
+
+func (d dockerLocal) RemoveHelpers(ctx context.Context, before time.Time) ([]string, error) {
+	cli, err := d.l.docker()
+	if err != nil {
+		return nil, err
+	}
+	list, err := cli.ContainerList(ctx, client.ContainerListOptions{
+		All: true, Filters: make(client.Filters).Add("label", labelScratch),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for _, c := range list.Items {
+		if c.Labels[labelScratch] == "" || !time.Unix(c.Created, 0).Before(before) {
+			continue
+		}
+		name := c.ID
+		if len(c.Names) > 0 {
+			name = strings.TrimPrefix(c.Names[0], "/")
+		}
+		// Only a scratch has anonymous volumes of its own. The volumes a
+		// helper mounts are a project's.
+		if _, err := cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{
+			Force: true, RemoveVolumes: c.Labels[labelScratch] == labelScratchValue,
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("remove %s: %w", name, err))
+			continue
+		}
+		removed = append(removed, name)
+	}
+	return removed, errors.Join(errs...)
 }

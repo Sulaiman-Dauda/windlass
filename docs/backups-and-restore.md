@@ -159,8 +159,17 @@ A scheduled run that finds a backup or restore of the same project already runni
 off, not skipped: it is tried again each minute until it can run, and the schedule's next
 run counts from then. A backup the panel was stopped in the middle of, for example by a
 restart or a crash, is marked failed when the panel next starts, with the reason "the panel
-stopped during the backup", so it raises `backup_failed` like any other failure. Files the
-interrupted backup left behind are not removed yet
+stopped during the backup", so it raises `backup_failed` like any other failure.
+
+An interrupted backup or restore can also leave a copy of your data on the server. When the
+panel starts it removes the temporary files in the backups directory: a database dump, a
+decrypted archive, a half-written archive or a download from S3. It also removes the helper
+containers that copy files and volumes, and the throwaway database of a restore check. A
+container is removed at once if it is over 6 hours old, and 6 hours after the start if it is
+younger, because another Windlass on the same Docker may still be using it. Each removal is in
+the panel's log. Folders whose names start with `.windlass-restore-` or `.windlass-replaced-`,
+which an interrupted restore can leave in the projects directory or in a volume, are kept,
+because they may hold the only copy of what they replaced
 ([#191](https://github.com/Sulaiman-Dauda/windlass/issues/191)).
 
 Pick a retention that matches what the archives cost you: they contain your `.env`, so
