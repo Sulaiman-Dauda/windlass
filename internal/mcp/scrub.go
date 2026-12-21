@@ -68,8 +68,8 @@ func withholdingScrubber() *scrubber { return &scrubber{withhold: true} }
 
 // scrubberOrWithhold is scrubberFor for fields that can be blanked rather
 // than failing the whole tool.
-func (s *Server) scrubberOrWithhold(t *toolCtx, project string) *scrubber {
-	sc, err := s.scrubberFor(t.r.Context(), project)
+func (s *Server) scrubberOrWithhold(t *toolCtx, projects ...string) *scrubber {
+	sc, err := s.scrubberFor(t.r.Context(), projects...)
 	if err != nil {
 		return withholdingScrubber()
 	}
@@ -80,19 +80,30 @@ func (s *Server) scrubberOrWithhold(t *toolCtx, project string) *scrubber {
 // be read. Failing closed is the point: a log is never worth a leaked key.
 var errNoScrub = errors.New("output withheld: Windlass could not read this project's env values to scrub them from it")
 
-// scrubberFor reads the project's env values through Config.EnvValues.
-// Call it only after an API call for the project has succeeded, so the
-// caller is known to be allowed to see the project.
-func (s *Server) scrubberFor(ctx context.Context, project string) (*scrubber, error) {
+// scrubberFor reads the env values of the projects a text can come from
+// through Config.EnvValues. Call it only after an API call for them has
+// succeeded, so the caller is known to be allowed to see them. Two projects
+// share one scrubber, not one after the other, so that a value of one cannot
+// break up a longer value of the other.
+func (s *Server) scrubberFor(ctx context.Context, projects ...string) (*scrubber, error) {
 	if s.cfg.EnvValues == nil {
 		return nil, errNoScrub
 	}
-	values, err := s.cfg.EnvValues(ctx, project)
-	if err != nil {
-		return nil, errNoScrub
+	values := map[string]string{}
+	for _, project := range projects {
+		env, err := s.cfg.EnvValues(ctx, project)
+		if err != nil {
+			return nil, errNoScrub
+		}
+		for k, v := range env {
+			values[project+":"+k] = v
+		}
 	}
 	return newScrubber(values), nil
 }
+
+// stringEdgeRE matches what opens or ends a terminal control string, ESC or C1.
+var stringEdgeRE = regexp.MustCompile(`\x1b[\]PX^_\\]|[\x07\x{90}\x{98}\x{9c}-\x{9f}]`)
 
 func newScrubber(values map[string]string) *scrubber {
 	seen := map[string]bool{}
@@ -108,11 +119,16 @@ func newScrubber(values map[string]string) *scrubber {
 	}
 	for k, v := range values {
 		minLen := minLenFor(k)
+		// Text arrives as JSON, which holds U+FFFD for a byte that is not UTF-8.
+		v = string([]rune(v))
 		add(v, minLen)
 		// A multi-line value (a PEM key) reaches a log a line at a time.
-		if strings.ContainsAny(v, "\r\n") {
-			for _, line := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' }) {
-				add(line, minLen)
+		for _, line := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' }) {
+			add(line, minLen)
+			// Stripping drops what follows an opener left open, up to an end
+			// the value itself can hold, so each side of both is matched too.
+			for _, part := range stringEdgeRE.Split(line, -1) {
+				add(part, minLen)
 			}
 		}
 	}
@@ -133,7 +149,7 @@ func newScrubber(values map[string]string) *scrubber {
 	return &scrubber{env: strings.NewReplacer(pairs...)}
 }
 
-// scrub strips terminal escapes and control characters from text an app,
+// scrub strips terminal escapes and hidden characters from text an app,
 // container or repository wrote, then replaces secrets in it. Stripping
 // goes first so that an escape sequence printed inside a secret cannot
 // split it past the match; the env values are matched in stripped form
@@ -152,8 +168,8 @@ func (sc *scrubber) scrub(s string) string {
 	return scrubTokens(s)
 }
 
-// stripControl removes ANSI escape sequences and every control character
-// but newline and tab, and turns a carriage return into a newline (CRLF
+// stripControl removes ANSI escape sequences and every hidden character
+// (isHidden), and turns a carriage return into a newline (CRLF
 // into one), so progress frames stay on lines of their own. The 8-bit C1
 // forms of CSI, OSC, DCS, SOS, PM and APC are removed with what follows
 // them, as their ESC forms are. A terminal escape in tool output can hide
@@ -188,7 +204,7 @@ func stripControl(s string) string {
 		case r == '\n' || r == '\t':
 		case r == utf8.RuneError && size == 1:
 			// Not UTF-8: left for the JSON encoder to replace.
-		case unicode.IsControl(r):
+		case isHidden(r):
 			i += size
 			continue
 		}
@@ -199,12 +215,22 @@ func stripControl(s string) string {
 }
 
 func hasControl(s string) bool {
-	for _, r := range s {
-		if r != '\n' && r != '\t' && unicode.IsControl(r) {
-			return true
-		}
+	return strings.ContainsFunc(s, isHidden)
+}
+
+// isHidden reports whether r is a control character other than newline and
+// tab, or a Unicode format character: the bidirectional overrides,
+// zero-width characters and tags that show a person one text and a model
+// another. U+E0000 to U+E0FFF go whole, since the 240 variation selectors
+// there can carry any bytes unseen. The zero-width joiner and
+// non-joiner stay, since emoji, Persian and Indic text need them, as do the
+// format characters that are drawn, such as the Arabic number sign.
+func isHidden(r rune) bool {
+	if r < utf8.RuneSelf {
+		return r != '\n' && r != '\t' && unicode.IsControl(r)
 	}
-	return false
+	return unicode.IsControl(r) || r >= 0xe0000 && r <= 0xe0fff || unicode.Is(unicode.Cf, r) &&
+		r != '\u200c' && r != '\u200d' && !unicode.Is(unicode.Prepended_Concatenation_Mark, r)
 }
 
 // escapeLen is the length of the escape sequence at the start of s, which

@@ -189,11 +189,14 @@ curl -sS https://panel.example/api/v1/mcp \
   inline (`environment` and build `args`, the default in `${NAME:-value}` included, and in
   config `content` each line's value and each long line with no spaces, such as a key's
   body). If Windlass cannot read those values, or a Compose file will not parse, it withholds
-  the log text rather than send it unscrubbed. See [What scrubbing misses](#what-scrubbing-misses).
+  the log text rather than send it unscrubbed. The
+  subjects and authors of the commits `get_staging` lists are scrubbed the same way, against
+  the values of live and of staging. See [What scrubbing misses](#what-scrubbing-misses).
 - **Terminal escapes and control characters.** Text an app, a container or a repository
   wrote (log lines, deployment events, the error fields of deployments and backups, commit
   subjects) reaches the agent with ANSI escape sequences and control characters removed,
-  keeping newline and tab; a carriage return becomes a newline, so progress bars come out a
+  keeping newline and tab, and without the Unicode characters that hide or reorder text
+  (bidirectional overrides, zero-width spaces, tags); a carriage return becomes a newline, so progress bars come out a
   frame a line. The escapes go before the secrets are scrubbed, and each secret is matched
   with its own control characters removed, so an escape sequence printed inside a secret
   does not let it through. The server's instructions and these tools' descriptions tell the agent

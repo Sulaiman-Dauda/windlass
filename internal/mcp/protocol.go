@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // JSON-RPC and MCP error codes. -32020 to -32099 belong to the MCP
@@ -397,7 +398,7 @@ func (s *Server) toolsCall(c *call) (map[string]any, *protoErr) {
 
 // toolResult shapes a tool's output: structuredContent plus the same JSON
 // as text for clients that read only text. Whatever the tool, every string
-// in it has control characters stripped (stripControl), since commit
+// in it has hidden characters stripped (stripControl), since commit
 // subjects, check details and the like come from apps and repositories
 // too, and then API tokens are scrubbed from the JSON, which is safe on
 // encoded JSON because a token is plain ASCII letters, digits and
@@ -425,7 +426,7 @@ func toolResult(out any, err error) map[string]any {
 }
 
 // stripJSONControl applies stripControl to every string value in encoded
-// JSON. Numbers are kept as written. JSON with no control character is
+// JSON. Numbers are kept as written. JSON with nothing to strip is
 // returned as it is; JSON with one is decoded and encoded again, which may
 // reorder object keys.
 func stripJSONControl(b []byte) ([]byte, error) {
@@ -441,33 +442,38 @@ func stripJSONControl(b []byte) ([]byte, error) {
 	return json.Marshal(stripValue(v))
 }
 
-// jsonHasControl reports whether encoded JSON holds a control character
-// other than newline and tab: escaped by the encoder as \u0000 to \u001f,
-// \r, \b or \f, or raw as DEL or a C1 character. It reads each escape whole,
-// so \u003c (<) and \\r (a backslash and an r) do not count.
+// jsonHasControl reports whether encoded JSON may hold a character
+// stripControl removes, raw or escaped. It reads each escape whole, so \\r (a
+// backslash and an r) does not count, and passes the \u escapes Go's encoder
+// writes for characters that stay. Any other \u escape counts: decoding it
+// settles the matter.
 func jsonHasControl(b []byte) bool {
-	for i := 0; i < len(b); i++ {
-		switch b[i] {
-		case '\\':
-			if i+1 >= len(b) {
-				return false
-			}
-			switch b[i+1] {
-			case 'r', 'b', 'f':
+	for i := 0; i < len(b); {
+		if b[i] != '\\' {
+			r, size := utf8.DecodeRune(b[i:])
+			if isHidden(r) {
 				return true
-			case 'u':
-				if i+5 < len(b) && b[i+2] == '0' && b[i+3] == '0' && (b[i+4] == '0' || b[i+4] == '1') {
-					return true
-				}
 			}
-			i++
-		case 0x7f:
+			i += size
+			continue
+		}
+		if i+1 >= len(b) {
+			return false
+		}
+		switch b[i+1] {
+		case 'r', 'b', 'f':
 			return true
-		case 0xc2:
-			if i+1 < len(b) && b[i+1] >= 0x80 && b[i+1] <= 0x9f {
+		case 'u':
+			if i+6 > len(b) {
+				return true
+			}
+			switch string(b[i+2 : i+6]) {
+			case "003c", "003e", "0026", "2028", "2029", "fffd":
+			default:
 				return true
 			}
 		}
+		i += 2
 	}
 	return false
 }
