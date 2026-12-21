@@ -2,6 +2,17 @@
 
 What to check when you move to a new version. A version not listed here needs nothing.
 
+## v0.66
+
+The Docker socket proxy now runs from an image pinned to its digest, and the systemd unit
+pulls it only when it is missing instead of on every start. Updating from the panel does not
+change the proxy. On a systemd install, rerun the installer with the options you installed
+with, such as `--no-caddy`: it rewrites the proxy unit and restarts the proxy and the panel,
+while deployed apps keep running. On the container install, set the `docker-proxy` service's
+`image` to the one in the current
+[`docker-compose.install.yaml`](https://github.com/Sulaiman-Dauda/windlass/blob/main/install/docker-compose.install.yaml)
+and run `docker compose up -d`.
+
 ## v0.64
 
 The panel now installs an update only when GitHub holds build provenance for the exact
