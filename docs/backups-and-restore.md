@@ -198,6 +198,10 @@ against. Until a bucket is set, S3 backups fail with a message saying so. An arc
 5 GiB, which volumes make likely, is uploaded in parts of at least 64 MiB; if a part fails,
 the upload is cancelled so the bucket keeps no stray parts.
 
+A large archive over a slow link has no time limit as long as data keeps moving. An upload or
+download stops when nothing has moved for 5 minutes, and the error says so. Before v0.66 a
+single transfer was cut off at 30 minutes.
+
 Backups on a server are a hedge against a mistake. Backups off the server are a hedge
 against losing the server. If the data matters, use the second kind.
 

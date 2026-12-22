@@ -7,7 +7,7 @@
 Windlass gives one server Git deployments, HTTPS domains, logs, a terminal, metrics,
 backups and users, and does all of it by running the real `docker compose` CLI on your own
 `compose.yaml`. No Swarm, no Postgres, no Redis: one Go binary, one SQLite file and Caddy.
-The process idles at about 24 MB, and CI fails any build that reaches 40 MB.
+The process idles at about 34 MB, and CI fails any build that reaches 40 MB.
 
 ![Creating a project in Windlass, deploying it, and watching the log stream until nginx reports healthy](docs/screenshots/deploy.gif)
 
@@ -55,7 +55,7 @@ Checked against each project's own docs and source on 13/11/2026. Corrections we
 |---|---|---|---|---|---|
 | Deploys your compose file with | `docker compose`, file unchanged | its own labels, networks and volume names added ("Raw" mode leaves it mostly alone) | `docker compose`, Traefik labels written into the file for domains set in the panel | converted into CapRover apps; `build`, `networks`, `deploy` and more ignored | no compose support; git push, image or archive |
 | Runs alongside | Caddy and a restricted Docker socket proxy; SQLite is built in | Postgres, Redis, Traefik or Caddy | Docker Swarm, Postgres, Traefik | Docker Swarm, nginx | nginx (other proxies optional) |
-| Stated server minimum | none; the panel idles at about 24 MB | 2 GB RAM | 2 GB RAM | 1 GB RAM | 1 GB RAM |
+| Stated server minimum | none; the panel idles at about 34 MB | 2 GB RAM | 2 GB RAM | 1 GB RAM | 1 GB RAM |
 | Licence | Apache-2.0 | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 with added terms | MIT |
 
 If you want a Heroku-style git push workflow, Dokku is the better fit. If you already write
@@ -121,6 +121,8 @@ accounts require a platform backup.
 - Personal API tokens for scripts and CI: read only, deploy only, deploy and edit, or admin
 - An [MCP server](docs/mcp.md) for AI agents: Claude Code, Cursor, VS Code or Codex can read
   projects, logs and deployments, and deploy with a deploy only token
+- A [policy check](docs/projects-and-compose.md#the-policy-check) on each deploy that warns about
+  privileged containers, host mounts, open database ports and keys in compose files
 - Private registry credentials, applied to the host with a real `docker login`
 - Optional external-process plugins
 

@@ -34,7 +34,7 @@ up front when piping:
 curl -fsSL https://get.windlass.run | sudo sh -s -- --yes
 ```
 
-Supported flags are `--yes`, `--version v0.61` (any release tag), `--no-caddy`, `--no-docker`,
+Supported flags are `--yes`, `--version v0.66` (any release tag), `--no-caddy`, `--no-docker`,
 `--binary PATH` (local/CI installation), and `--caddy-resume`, which does only the Caddy resume
 step and exits.
 
@@ -55,10 +55,11 @@ checksums on their own: `checksums.txt` ships in the same release as the binarie
 anyone able to rewrite one could rewrite the other. The attestation is stored outside the
 release, where a release write cannot reach it.
 
-To check a binary before installing it:
+To check the latest release's binary before installing it (put a tag such as `v0.66` after
+`download` for another release):
 
 ```sh
-gh release download v0.61 --repo Sulaiman-Dauda/windlass --pattern 'windlass-linux-amd64'
+gh release download --repo Sulaiman-Dauda/windlass --pattern 'windlass-linux-amd64'
 gh attestation verify windlass-linux-amd64 --repo Sulaiman-Dauda/windlass
 ```
 
@@ -246,6 +247,10 @@ owner, with the command that fixes it: rerunning the installer
 writes the new hook, and removes the older `windlass.service.d/self-update.conf` drop-in if
 the server has one. It also makes an older `windlass.previous` root-owned, so a rollback
 never puts back a file the `windlass` user could have changed. Deployed apps keep running.
+
+When a check for updates fails, the panel says so instead of showing the last answer as the
+latest. [Troubleshooting](./troubleshooting.md#the-panel-cannot-check-for-updates) has the usual
+causes.
 
 The hook reads the staged file as the `windlass` user, so a link placed there cannot make
 root copy a file that user may not read. If the swap fails, for example on a full disk, the

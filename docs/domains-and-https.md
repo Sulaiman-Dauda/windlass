@@ -13,7 +13,9 @@ to route to. Caddy connects to the container on its Docker network, so the port 
 need to be published on the host.
 
 Windlass writes the route once the service has a running container, and moves it when the
-container restarts with a new address. The tab shows where each domain stands:
+container restarts with a new address. For a container on several networks it uses the
+project's default network when the container is on it, and otherwise the first network by name,
+so the choice is the same every time. The tab shows where each domain stands:
 
 - **Active**: the route is in Caddy.
 - **Waiting for container**: the service has no running container yet, so there is

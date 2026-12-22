@@ -75,6 +75,25 @@ sudo systemctl status windlass
 sudo systemctl restart windlass
 ```
 
+## A domain works, then answers 502, then works again
+
+Before v0.66, a container on several Docker networks could be routed to a different one of its
+addresses each time Windlass wrote the route, and some of those cannot be reached from the
+server. From v0.66 the choice is always the same: the project's default network when the
+container is on it, otherwise the first network by name. If the domain now fails every time, that
+network cannot be reached from the server, as with `macvlan`. Put the service on the project's
+default network too, by adding `default` to its `networks`, and deploy.
+
+## The panel cannot check for updates
+
+**Settings, System** shows **Could not check for updates** with the reason and a **Check again**
+button, and the Dashboard shows "update check failed" beside the version. The running version is
+not affected. The usual causes:
+
+- The server cannot reach `api.github.com`.
+- `WINDLASS_UPDATE_REPO` names another repository and `WINDLASS_UPDATE_REPO_ID` is not set. See
+  [Upgrading](./upgrading.md#updates-from-another-repository).
+
 ## Docker is not reachable
 
 The service talks to Docker through a restricted socket proxy on loopback, not through the
