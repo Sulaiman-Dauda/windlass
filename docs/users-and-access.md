@@ -80,6 +80,8 @@ person sign in.
 Scripts, CI jobs and AI agents use API tokens rather than a password. Only admins create
 them, under **Settings, API tokens**, and every token is limited to the access chosen
 when it was made and to its owner's current role. Anyone can see and revoke their own.
+A token lasts 90 days unless you choose another length, up to 365 days, or **Never expires**, which
+an admin can turn off for new tokens.
 Deleting a user deletes their tokens. See [the API guide](./api.md#api-tokens) for what a
 token can and cannot do.
 

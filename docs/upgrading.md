@@ -26,10 +26,17 @@ from its own configuration under its plugin directory. The
 
 ### Updates from another repository
 
-If you set `WINDLASS_UPDATE_REPO`, set `WINDLASS_UPDATE_REPO_ID` to that repository's numeric
-GitHub ID too (`gh api repos/OWNER/NAME --jq .id`). Until you do, the panel refuses to check
+If `WINDLASS_UPDATE_REPO` names a repository other than `Sulaiman-Dauda/windlass`, set
+`WINDLASS_UPDATE_REPO_ID` to that repository's numeric GitHub ID too
+(`gh api repos/OWNER/NAME --jq .id`). Until you do, the panel refuses to check
 for updates and says so under Settings, System. Installs on the default repository need no
 change.
+
+### Going back to v0.65
+
+v0.65 refuses a token that never expires, so whatever uses one stops working until you move
+forward again or give it a token with an end date. Tokens with an end date keep working, and
+your data needs no change.
 
 ## v0.64
 
