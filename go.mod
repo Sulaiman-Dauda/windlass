@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	filippo.io/age v1.4.0
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/containerd/errdefs v1.0.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/in-toto/attestation v1.2.0
